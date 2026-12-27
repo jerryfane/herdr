@@ -17,12 +17,27 @@ const INI_IPV4: u8 = 0x1;
 const INI_IPV6: u8 = 0x2;
 const TSI_S_LISTEN: i32 = 1;
 
+#[allow(dead_code)] // Kept for direct single-pane callers and tests.
 pub(crate) fn discover_pane_loopback_listeners(query: &PaneSiteQuery<'_>) -> Vec<LoopbackListener> {
+    discover_panes_loopback_listeners(std::slice::from_ref(query))
+        .into_iter()
+        .next()
+        .unwrap_or_default()
+}
+
+/// Discovers loopback TCP listeners for all `queries` using a single PID and
+/// socket snapshot (avoiding O(panes × procs × fds) scanning).
+pub(crate) fn discover_panes_loopback_listeners(
+    queries: &[PaneSiteQuery<'_>],
+) -> Vec<Vec<LoopbackListener>> {
+    if queries.is_empty() {
+        return Vec::new();
+    }
     let my_pid = std::process::id();
     let my_uid = unsafe { libc::geteuid() };
     let pids = list_all_pids();
-    let mut out = Vec::new();
-    let mut seen: HashSet<(u32, IpAddr, u16)> = HashSet::new();
+    let mut results: Vec<Vec<LoopbackListener>> = vec![Vec::new(); queries.len()];
+    let mut seen: Vec<HashSet<(u32, IpAddr, u16)>> = vec![HashSet::new(); queries.len()];
     let mut parent_cache: HashMap<u32, Option<u32>> = HashMap::new();
 
     for pid in pids {
@@ -41,38 +56,51 @@ pub(crate) fn discover_pane_loopback_listeners(query: &PaneSiteQuery<'_>) -> Vec
         }
         parent_cache.insert(pid, Some(bsd.pbi_ppid));
 
-        let source = if query.pane_root_pid.is_some_and(|root| {
-            root != my_pid && is_in_process_tree(pid, root, my_pid, &mut parent_cache)
-        }) {
-            Some(SiteSource::ProcessTree)
-        } else if matches_pane_env(pid, query.site_token, query.socket_path) {
-            Some(SiteSource::PaneEnv)
-        } else {
-            None
-        };
-
-        let Some(source) = source else {
-            continue;
-        };
-
         let start_time_token = start_time_from_bsd(&bsd);
         let process_name = comm_from_bsd(&bsd);
-        for (addr, port) in listeners {
-            if seen.insert((pid, addr, port)) {
-                out.push(LoopbackListener {
-                    pid,
-                    start_time_token,
-                    addr,
-                    port,
-                    process_name: process_name.clone(),
-                    source,
-                });
+        let mut procargs_cache: Option<Option<Vec<u8>>> = None;
+
+        for (idx, query) in queries.iter().enumerate() {
+            let source = if query.pane_root_pid.is_some_and(|root| {
+                root != my_pid && is_in_process_tree(pid, root, my_pid, &mut parent_cache)
+            }) {
+                Some(SiteSource::ProcessTree)
+            } else if let (Some(token), Some(sock)) = (
+                query.site_token.filter(|s| !s.is_empty()),
+                query.socket_path.filter(|s| !s.is_empty()),
+            ) {
+                let buf_opt = procargs_cache.get_or_insert_with(|| read_procargs2(pid));
+                buf_opt
+                    .as_deref()
+                    .is_some_and(|buf| procargs2_env_matches(buf, token, sock))
+                    .then_some(SiteSource::PaneEnv)
+            } else {
+                None
+            };
+
+            let Some(source) = source else {
+                continue;
+            };
+
+            for &(addr, port) in &listeners {
+                if seen[idx].insert((pid, addr, port)) {
+                    results[idx].push(LoopbackListener {
+                        pid,
+                        start_time_token,
+                        addr,
+                        port,
+                        process_name: process_name.clone(),
+                        source,
+                    });
+                }
             }
         }
     }
 
-    out.sort_by_key(|l| (l.port, l.pid, l.addr));
-    out
+    for out in &mut results {
+        out.sort_by_key(|l| (l.port, l.pid, l.addr));
+    }
+    results
 }
 
 pub(crate) fn verify_loopback_listener(
@@ -278,13 +306,7 @@ fn is_in_process_tree(
     false
 }
 
-fn matches_pane_env(pid: u32, site_token: Option<&str>, socket_path: Option<&str>) -> bool {
-    let (Some(token), Some(sock)) = (
-        site_token.filter(|s| !s.is_empty()),
-        socket_path.filter(|s| !s.is_empty()),
-    ) else {
-        return false;
-    };
+fn read_procargs2(pid: u32) -> Option<Vec<u8>> {
     let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as libc::c_int];
     let mut size: libc::size_t = 0;
     if unsafe {
@@ -300,7 +322,7 @@ fn matches_pane_env(pid: u32, site_token: Option<&str>, socket_path: Option<&str
         || size < 4
         || size > 512 * 1024
     {
-        return false;
+        return None;
     }
     let mut buf = vec![0u8; size];
     if unsafe {
@@ -314,9 +336,22 @@ fn matches_pane_env(pid: u32, site_token: Option<&str>, socket_path: Option<&str
         )
     } != 0
     {
-        return false;
+        return None;
     }
     buf.truncate(size);
+    Some(buf)
+}
+
+fn matches_pane_env(pid: u32, site_token: Option<&str>, socket_path: Option<&str>) -> bool {
+    let (Some(token), Some(sock)) = (
+        site_token.filter(|s| !s.is_empty()),
+        socket_path.filter(|s| !s.is_empty()),
+    ) else {
+        return false;
+    };
+    let Some(buf) = read_procargs2(pid) else {
+        return false;
+    };
     procargs2_env_matches(&buf, token, sock)
 }
 

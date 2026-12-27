@@ -2102,6 +2102,9 @@ impl App {
                 data: EventData::TabCreated { tab: tab.clone() },
             });
         }
+        if previous_pane_id != pane.id {
+            self.state.close_pane_sites([previous_pane_id.clone()]);
+        }
         self.emit_event(EventEnvelope {
             event: EventKind::PaneMoved,
             data: EventData::PaneMoved {
@@ -3000,6 +3003,7 @@ impl App {
             };
             ws.close_pane(pane_id)
         };
+        self.state.close_pane_sites([public_pane_id.clone()]);
         self.state.remove_plugin_pane_records([pane_id]);
         if should_close_workspace {
             self.state.selected = ws_idx;

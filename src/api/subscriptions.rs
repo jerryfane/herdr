@@ -388,9 +388,11 @@ impl ActiveSubscription {
             Subscription::SiteListChanged { pane_id } => Ok(Self::Event(ActiveEventSubscription {
                 event_kind: EventKind::SiteListChanged,
                 last_sequence: event_start_sequence,
-                pane_id_filter: pane_id,
+                pane_id_filter: pane_id.clone(),
                 _interest: None,
-                _site_interest: Some(crate::api::server::site_proxy::SiteWatchInterest::new()),
+                _site_interest: Some(crate::api::server::site_proxy::SiteWatchInterest::new(
+                    pane_id,
+                )),
                 _files_interest: None,
             })),
             Subscription::AgentFilesChanged {} => {

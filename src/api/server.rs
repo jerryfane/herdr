@@ -3472,7 +3472,22 @@ fn handle_request_with_input_guarded(
     }
 
     if let Method::SiteHttp(params) = request.method {
-        return site_proxy::handle_site_http(request.id, params, api_tx);
+        let running = AtomicBool::new(true);
+        let mut stop_guard = |_: bool| {
+            server_stop.is_some_and(ServerStop::is_requested).then(|| {
+                (
+                    "site_closed".to_string(),
+                    "server shutting down".to_string(),
+                )
+            })
+        };
+        return site_proxy::handle_site_http(
+            request.id,
+            params,
+            api_tx,
+            &running,
+            Some(&mut stop_guard),
+        );
     }
 
     if matches!(&request.method, Method::ClientShellSurfaceSet(_)) {

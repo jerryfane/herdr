@@ -6,17 +6,25 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::ptr::null_mut;
 
-use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, INVALID_HANDLE_VALUE};
+use widestring::U16CStr;
+use windows_sys::Win32::Foundation::{
+    CloseHandle, LocalFree, FILETIME, HANDLE, INVALID_HANDLE_VALUE,
+};
+use windows_sys::Win32::Security::{
+    Authorization::ConvertSidToStringSidW, GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER,
+};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 use windows_sys::Win32::System::Threading::{
-    GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentProcess, GetProcessTimes, OpenProcess, OpenProcessToken,
+    PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
 use crate::api::schema::SiteSource;
-use crate::platform::{LoopbackListener, PaneSiteQuery};
+use crate::platform::{walk_process_tree_checked, LoopbackListener, PaneSiteQuery};
 
 const AF_INET: u32 = 2;
 const AF_INET6: u32 = 23;
@@ -58,44 +66,76 @@ extern "system" {
     ) -> u32;
 }
 
+#[allow(dead_code)] // Kept for direct single-pane callers and tests.
 pub(crate) fn discover_pane_loopback_listeners(query: &PaneSiteQuery<'_>) -> Vec<LoopbackListener> {
-    let my_pid = std::process::id();
-    let Some(root_pid) = query.pane_root_pid.filter(|p| *p != 0 && *p != my_pid) else {
+    discover_panes_loopback_listeners(std::slice::from_ref(query))
+        .into_iter()
+        .next()
+        .unwrap_or_default()
+}
+
+/// Discovers loopback TCP listeners for all `queries` using a single TCP table
+/// and process snapshot, verifying both user SID and parent creation-time
+/// ordering to defeat PID reuse.
+pub(crate) fn discover_panes_loopback_listeners(
+    queries: &[PaneSiteQuery<'_>],
+) -> Vec<Vec<LoopbackListener>> {
+    if queries.is_empty() {
         return Vec::new();
+    }
+    let my_pid = std::process::id();
+    let Some(my_sid) = current_user_sid() else {
+        return vec![Vec::new(); queries.len()];
     };
     let sockets = enumerate_tcp_listeners(true);
     if sockets.is_empty() {
-        return Vec::new();
+        return vec![Vec::new(); queries.len()];
     }
     let proc_map = snapshot_processes();
-    let mut out = Vec::new();
-    let mut seen: HashSet<(u32, IpAddr, u16)> = HashSet::new();
+    let mut time_cache: HashMap<u32, Option<u64>> = HashMap::new();
+    let mut sid_match_cache: HashMap<u32, bool> = HashMap::new();
+    let mut results: Vec<Vec<LoopbackListener>> = vec![Vec::new(); queries.len()];
+    let mut seen: Vec<HashSet<(u32, IpAddr, u16)>> = vec![HashSet::new(); queries.len()];
 
     for (pid, addr, port) in sockets {
         if pid == 0 || pid == my_pid {
             continue;
         }
-        if !is_in_process_tree(pid, root_pid, my_pid, &proc_map) {
+        let same_user = *sid_match_cache
+            .entry(pid)
+            .or_insert_with(|| process_user_sid_matches(pid, &my_sid));
+        if !same_user {
             continue;
         }
-        let Some(start_time_token) = process_creation_time(pid) else {
+        let Some(start_time_token) = process_creation_time_cached(pid, &mut time_cache) else {
             continue;
         };
         let process_name = proc_map.get(&pid).map(|(_, name)| name.clone());
-        if seen.insert((pid, addr, port)) {
-            out.push(LoopbackListener {
-                pid,
-                start_time_token,
-                addr,
-                port,
-                process_name,
-                source: SiteSource::ProcessTree,
-            });
+
+        for (idx, query) in queries.iter().enumerate() {
+            let Some(root_pid) = query.pane_root_pid.filter(|p| *p != 0 && *p != my_pid) else {
+                continue;
+            };
+            if !is_in_process_tree(pid, root_pid, my_pid, &proc_map, &mut time_cache) {
+                continue;
+            }
+            if seen[idx].insert((pid, addr, port)) {
+                results[idx].push(LoopbackListener {
+                    pid,
+                    start_time_token,
+                    addr,
+                    port,
+                    process_name: process_name.clone(),
+                    source: SiteSource::ProcessTree,
+                });
+            }
         }
     }
 
-    out.sort_by_key(|l| (l.port, l.pid, l.addr));
-    out
+    for out in &mut results {
+        out.sort_by_key(|l| (l.port, l.pid, l.addr));
+    }
+    results
 }
 
 pub(crate) fn verify_loopback_listener(
@@ -115,11 +155,18 @@ pub(crate) fn verify_loopback_listener(
     if pid == 0 || pid == my_pid {
         return false;
     }
-    if process_creation_time(pid) != Some(start_time_token) {
+    let Some(my_sid) = current_user_sid() else {
+        return false;
+    };
+    if !process_user_sid_matches(pid, &my_sid) {
+        return false;
+    }
+    let mut time_cache: HashMap<u32, Option<u64>> = HashMap::new();
+    if process_creation_time_cached(pid, &mut time_cache) != Some(start_time_token) {
         return false;
     }
     let proc_map = snapshot_processes();
-    if !is_in_process_tree(pid, root_pid, my_pid, &proc_map) {
+    if !is_in_process_tree(pid, root_pid, my_pid, &proc_map, &mut time_cache) {
         return false;
     }
     enumerate_tcp_listeners(true)
@@ -275,21 +322,85 @@ fn is_in_process_tree(
     root_pid: u32,
     exclude_pid: u32,
     proc_map: &HashMap<u32, (u32, String)>,
+    time_cache: &mut HashMap<u32, Option<u64>>,
 ) -> bool {
-    let mut current = pid;
-    for _ in 0..MAX_PARENT_HOPS {
-        if current == root_pid {
-            return true;
-        }
-        if current == 0 || current == exclude_pid {
-            return false;
-        }
-        match proc_map.get(&current) {
-            Some(&(ppid, _)) if ppid != current && ppid != 0 => current = ppid,
-            _ => return false,
-        }
+    walk_process_tree_checked(
+        pid,
+        root_pid,
+        exclude_pid,
+        MAX_PARENT_HOPS,
+        |p| proc_map.get(&p).map(|&(ppid, _)| ppid),
+        |p| process_creation_time_cached(p, time_cache),
+    )
+}
+
+fn process_creation_time_cached(
+    pid: u32,
+    time_cache: &mut HashMap<u32, Option<u64>>,
+) -> Option<u64> {
+    *time_cache
+        .entry(pid)
+        .or_insert_with(|| process_creation_time(pid))
+}
+
+fn current_user_sid() -> Option<String> {
+    process_user_sid_from_handle(unsafe { GetCurrentProcess() })
+}
+
+fn process_user_sid_matches(pid: u32, expected_sid: &str) -> bool {
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return false;
     }
-    false
+    let sid = process_user_sid_from_handle(handle);
+    unsafe {
+        CloseHandle(handle);
+    }
+    sid.as_deref() == Some(expected_sid)
+}
+
+fn process_user_sid_from_handle(process_handle: HANDLE) -> Option<String> {
+    let mut token: HANDLE = null_mut();
+    if unsafe { OpenProcessToken(process_handle, TOKEN_QUERY, &mut token) } == 0 || token.is_null()
+    {
+        return None;
+    }
+    let mut needed: u32 = 0;
+    unsafe { GetTokenInformation(token, TokenUser, null_mut(), 0, &mut needed) };
+    if needed == 0 {
+        unsafe {
+            CloseHandle(token);
+        }
+        return None;
+    }
+    let mut buffer = vec![0usize; (needed as usize).div_ceil(std::mem::size_of::<usize>())];
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            buffer.as_mut_ptr().cast(),
+            needed,
+            &mut needed,
+        )
+    };
+    unsafe {
+        CloseHandle(token);
+    }
+    if ok == 0 {
+        return None;
+    }
+    let user = unsafe { &*buffer.as_ptr().cast::<TOKEN_USER>() };
+    let mut sid_ptr = null_mut();
+    if unsafe { ConvertSidToStringSidW(user.User.Sid, &mut sid_ptr) } == 0 || sid_ptr.is_null() {
+        return None;
+    }
+    let sid_text = unsafe { U16CStr::from_ptr_str(sid_ptr) }
+        .to_string_lossy()
+        .into_owned();
+    unsafe {
+        LocalFree(sid_ptr.cast());
+    }
+    (!sid_text.is_empty()).then_some(sid_text)
 }
 
 fn process_creation_time(pid: u32) -> Option<u64> {

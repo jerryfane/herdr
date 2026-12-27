@@ -33,18 +33,33 @@ struct ProcStatMeta {
     start_time_ticks: u64,
 }
 
+#[allow(dead_code)] // Kept for direct single-pane callers and tests.
 pub(crate) fn discover_pane_loopback_listeners(query: &PaneSiteQuery<'_>) -> Vec<LoopbackListener> {
+    discover_panes_loopback_listeners(std::slice::from_ref(query))
+        .into_iter()
+        .next()
+        .unwrap_or_default()
+}
+
+/// Discovers loopback TCP listeners for all `queries` using a single `/proc`
+/// and `/proc/net/tcp*` snapshot (avoiding O(panes × procs × fds) scanning).
+pub(crate) fn discover_panes_loopback_listeners(
+    queries: &[PaneSiteQuery<'_>],
+) -> Vec<Vec<LoopbackListener>> {
+    if queries.is_empty() {
+        return Vec::new();
+    }
     let my_pid = std::process::id();
     let my_uid = unsafe { libc::geteuid() };
     let inode_map = collect_loopback_listen_inodes();
     if inode_map.is_empty() {
-        return Vec::new();
+        return vec![Vec::new(); queries.len()];
     }
 
-    let mut out = Vec::new();
-    let mut seen: HashSet<(u32, IpAddr, u16)> = HashSet::new();
+    let mut results: Vec<Vec<LoopbackListener>> = vec![Vec::new(); queries.len()];
+    let mut seen: Vec<HashSet<(u32, IpAddr, u16)>> = vec![HashSet::new(); queries.len()];
     let Ok(proc_entries) = fs::read_dir("/proc") else {
-        return out;
+        return results;
     };
 
     let mut parent_cache: HashMap<u32, Option<u32>> = HashMap::new();
@@ -77,36 +92,52 @@ pub(crate) fn discover_pane_loopback_listeners(query: &PaneSiteQuery<'_>) -> Vec
         };
         parent_cache.insert(pid, Some(stat.ppid));
 
-        let source = if query.pane_root_pid.is_some_and(|root| {
-            root != my_pid && is_in_process_tree(pid, root, my_pid, &mut parent_cache)
-        }) {
-            Some(SiteSource::ProcessTree)
-        } else if matches_pane_env(pid, query.site_token, query.socket_path) {
-            Some(SiteSource::PaneEnv)
-        } else {
-            None
-        };
+        let mut env_bytes_cache: Option<Option<Vec<u8>>> = None;
 
-        let Some(source) = source else {
-            continue;
-        };
-
-        for (addr, port) in listeners {
-            if seen.insert((pid, addr, port)) {
-                out.push(LoopbackListener {
-                    pid,
-                    start_time_token: stat.start_time_ticks,
-                    addr,
-                    port,
-                    process_name: Some(stat.comm.clone()),
-                    source,
+        for (idx, query) in queries.iter().enumerate() {
+            let source = if query.pane_root_pid.is_some_and(|root| {
+                root != my_pid && is_in_process_tree(pid, root, my_pid, &mut parent_cache)
+            }) {
+                Some(SiteSource::ProcessTree)
+            } else if let (Some(token), Some(sock)) = (
+                query.site_token.filter(|s| !s.is_empty()),
+                query.socket_path.filter(|s| !s.is_empty()),
+            ) {
+                let bytes_opt = env_bytes_cache.get_or_insert_with(|| {
+                    let path = format!("/proc/{pid}/environ");
+                    read_limited_file(Path::new(&path), MAX_ENVIRON_BYTES).ok()
                 });
+                bytes_opt
+                    .as_deref()
+                    .is_some_and(|b| environ_matches_pane(b, token, sock))
+                    .then_some(SiteSource::PaneEnv)
+            } else {
+                None
+            };
+
+            let Some(source) = source else {
+                continue;
+            };
+
+            for &(addr, port) in &listeners {
+                if seen[idx].insert((pid, addr, port)) {
+                    results[idx].push(LoopbackListener {
+                        pid,
+                        start_time_token: stat.start_time_ticks,
+                        addr,
+                        port,
+                        process_name: Some(stat.comm.clone()),
+                        source,
+                    });
+                }
             }
         }
     }
 
-    out.sort_by_key(|l| (l.port, l.pid, l.addr));
-    out
+    for out in &mut results {
+        out.sort_by_key(|l| (l.port, l.pid, l.addr));
+    }
+    results
 }
 
 pub(crate) fn verify_loopback_listener(

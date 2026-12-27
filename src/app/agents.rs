@@ -583,11 +583,15 @@ impl App {
         // was captured above, so this is a safe, non-`release_agent_with_mutation`
         // teardown.
         self.shutdown_terminal_runtime(terminal_id.clone());
+        let public_pane_id = self
+            .state
+            .public_pane_id_for(resolved.ws_idx, resolved.pane_id);
         let should_close_workspace = self
             .state
             .workspaces
             .get_mut(resolved.ws_idx)
             .is_some_and(|workspace| workspace.close_pane(resolved.pane_id));
+        self.state.close_pane_sites(public_pane_id);
         self.state.remove_plugin_pane_records([resolved.pane_id]);
         if should_close_workspace {
             self.state.selected = resolved.ws_idx;

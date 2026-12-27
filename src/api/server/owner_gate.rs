@@ -735,7 +735,21 @@ fn serve_request(
             Ok(false)
         }
         Method::SiteHttp(params) => {
-            let response = super::site_proxy::handle_site_http(id, params, api_tx);
+            let mut stream_guard = |now: bool| {
+                guard.check(now).map(|_| {
+                    (
+                        "owner_not_granted".to_string(),
+                        "owner browser access ended".to_string(),
+                    )
+                })
+            };
+            let response = super::site_proxy::handle_site_http(
+                id,
+                params,
+                api_tx,
+                running,
+                Some(&mut stream_guard),
+            );
             write_text_line_allow_disconnect(stream, &response)?;
             Ok(false)
         }

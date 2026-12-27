@@ -9,6 +9,12 @@ pub(crate) fn discover_pane_loopback_listeners(
     Vec::new()
 }
 
+pub(crate) fn discover_panes_loopback_listeners(
+    queries: &[PaneSiteQuery<'_>],
+) -> Vec<Vec<LoopbackListener>> {
+    vec![Vec::new(); queries.len()]
+}
+
 pub(crate) fn verify_loopback_listener(
     _query: &PaneSiteQuery<'_>,
     _pid: u32,

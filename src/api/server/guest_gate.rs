@@ -3486,7 +3486,28 @@ fn serve_request(
                 return forbidden(stream);
             }
             params.pane_id = agent.pane_id;
-            let response = super::site_proxy::handle_site_http(id, params, api_tx);
+            let mut stream_guard = |_now: bool| {
+                if live.revoked() || is_revoked(guest, live) {
+                    Some((
+                        "guest_revoked".to_string(),
+                        "guest access revoked".to_string(),
+                    ))
+                } else if !guest.shares_sites() {
+                    Some((
+                        "guest_forbidden".to_string(),
+                        "site sharing disabled".to_string(),
+                    ))
+                } else {
+                    None
+                }
+            };
+            let response = super::site_proxy::handle_site_http(
+                id,
+                params,
+                api_tx,
+                running,
+                Some(&mut stream_guard),
+            );
             write_text_line_allow_disconnect(stream, &response)
         }
         Method::SiteClose(mut params) if guest.shares_sites() => {

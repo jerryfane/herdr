@@ -687,6 +687,36 @@ impl AppState {
         }
     }
 
+    pub(crate) fn public_pane_id_for(&self, ws_idx: usize, pane_id: PaneId) -> Option<String> {
+        let ws = self.workspaces.get(ws_idx)?;
+        let pane_number = ws.public_pane_number(pane_id)?;
+        Some(crate::workspace::public_pane_id_for_number(
+            &ws.id,
+            pane_number,
+        ))
+    }
+
+    pub(crate) fn public_pane_ids_for_workspace(&self, ws_idx: usize) -> Vec<String> {
+        self.pane_ids_for_workspace(ws_idx)
+            .into_iter()
+            .filter_map(|pane_id| self.public_pane_id_for(ws_idx, pane_id))
+            .collect()
+    }
+
+    pub(crate) fn public_pane_ids_for_tab(&self, ws_idx: usize, tab_idx: usize) -> Vec<String> {
+        self.pane_ids_for_tab(ws_idx, tab_idx)
+            .into_iter()
+            .filter_map(|pane_id| self.public_pane_id_for(ws_idx, pane_id))
+            .collect()
+    }
+
+    pub(crate) fn close_pane_sites(&self, public_pane_ids: impl IntoIterator<Item = String>) {
+        let registry = crate::api::server::site_proxy::global_registry();
+        for pane_id in public_pane_ids {
+            registry.close_pane(&pane_id);
+        }
+    }
+
     pub(crate) fn remove_plugin_pane_records(
         &mut self,
         pane_ids: impl IntoIterator<Item = PaneId>,
@@ -717,9 +747,11 @@ impl AppState {
 
         let mut terminal_ids = Vec::new();
         let mut pane_ids = Vec::new();
+        let mut public_pane_ids = Vec::new();
         for idx in &close_indices {
             terminal_ids.extend(self.terminal_ids_for_workspace(*idx));
             pane_ids.extend(self.pane_ids_for_workspace(*idx));
+            public_pane_ids.extend(self.public_pane_ids_for_workspace(*idx));
             if let Some(workspace_id) = self.workspaces.get(*idx).map(|ws| ws.id.clone()) {
                 crate::logging::workspace_closed(&workspace_id);
             }
@@ -728,6 +760,7 @@ impl AppState {
             .active
             .and_then(|idx| self.workspaces.get(idx))
             .map(|ws| ws.id.clone());
+        self.close_pane_sites(public_pane_ids);
         self.remove_plugin_pane_records(pane_ids);
         for idx in close_indices.iter().rev() {
             self.workspaces.remove(*idx);
@@ -1013,9 +1046,19 @@ impl AppState {
             .and_then(|i| self.workspaces.get(i).and_then(|ws| ws.focused_pane_id()))
             .into_iter()
             .collect::<Vec<_>>();
+        let public_pane_ids = active
+            .and_then(|i| {
+                self.workspaces
+                    .get(i)
+                    .and_then(|ws| ws.focused_pane_id())
+                    .and_then(|pid| self.public_pane_id_for(i, pid))
+            })
+            .into_iter()
+            .collect::<Vec<_>>();
         let should_close_workspace = active
             .and_then(|i| self.workspaces.get_mut(i))
             .is_some_and(|ws| ws.close_focused());
+        self.close_pane_sites(public_pane_ids);
         self.remove_plugin_pane_records(pane_ids);
         if should_close_workspace {
             if let Some(active) = active {
@@ -1067,6 +1110,11 @@ impl AppState {
                 .get(ws_idx)
                 .map(|ws| self.pane_ids_for_tab(ws_idx, ws.active_tab))
                 .unwrap_or_default();
+            let public_pane_ids = self
+                .workspaces
+                .get(ws_idx)
+                .map(|ws| self.public_pane_ids_for_tab(ws_idx, ws.active_tab))
+                .unwrap_or_default();
             let Some(ws) = self.workspaces.get_mut(ws_idx) else {
                 return false;
             };
@@ -1074,6 +1122,7 @@ impl AppState {
             let closing_tab_id =
                 public_tab_id_for_index(ws, ws.active_tab).unwrap_or_else(|| workspace_id.clone());
             ws.close_active_tab();
+            self.close_pane_sites(public_pane_ids);
             self.remove_plugin_pane_records(pane_ids);
             self.remove_unattached_terminal_ids(terminal_ids);
             crate::logging::tab_closed(&workspace_id, &closing_tab_id);
@@ -2413,6 +2462,8 @@ impl AppState {
 
         let pane_terminal_id = self.terminal_id_for_pane(ws_idx, pane_id);
         let workspace_terminal_ids = self.terminal_ids_for_workspace(ws_idx);
+        let public_pane_id = self.public_pane_id_for(ws_idx, pane_id);
+        let workspace_public_pane_ids = self.public_pane_ids_for_workspace(ws_idx);
         self.pane_id_aliases.retain(|_, alias| *alias != pane_id);
         self.public_pane_id_aliases
             .retain(|_, alias| *alias != pane_id);
@@ -2420,6 +2471,11 @@ impl AppState {
             let ws = &mut self.workspaces[ws_idx];
             ws.remove_pane(pane_id)
         };
+        if should_close_workspace {
+            self.close_pane_sites(workspace_public_pane_ids);
+        } else {
+            self.close_pane_sites(public_pane_id);
+        }
         self.mark_session_dirty();
 
         if should_close_workspace {
