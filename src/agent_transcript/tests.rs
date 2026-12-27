@@ -13,6 +13,7 @@ use crate::api::schema::{
     TranscriptStepStatus, TranscriptSubagentStatus, TranscriptTaskStatus, TranscriptTurnStatus,
 };
 
+mod archive;
 mod background_work;
 
 const T0_MS: u64 = 1_792_749_600_000; // 2026-10-23T10:00:00Z
@@ -5420,7 +5421,9 @@ fn session_index_detects_same_length_rewrite_between_scan_and_final_stat() {
             index: &index,
             branch: index.branch(),
             file: std::sync::Mutex::new(file),
-            relays: Relays::None,
+            relays: &Relays::None,
+            older: None,
+            archived_from: Default::default(),
         };
         assert!(warm_view.marked_user_turns(&prompts).unwrap().is_empty());
     }
@@ -5455,7 +5458,9 @@ fn session_index_detects_same_length_rewrite_between_scan_and_final_stat() {
         index: &index,
         branch: index.branch(),
         file: std::sync::Mutex::new(file),
-        relays: Relays::None,
+        relays: &Relays::None,
+        older: None,
+        archived_from: Default::default(),
     };
     assert!(first_view.marked_user_turns(&prompts).unwrap().is_empty());
     drop(first_view);
@@ -5467,7 +5472,9 @@ fn session_index_detects_same_length_rewrite_between_scan_and_final_stat() {
         index: &index,
         branch: index.branch(),
         file: std::sync::Mutex::new(file2),
-        relays: Relays::None,
+        relays: &Relays::None,
+        older: None,
+        archived_from: Default::default(),
     };
     let marked = second_view.marked_user_turns(&prompts).unwrap();
     assert_eq!(
@@ -5595,7 +5602,9 @@ fn review_requests_cache_stores_parsed_args_not_raw_command_and_preserves_active
         index: &index,
         branch: index.branch(),
         file: std::sync::Mutex::new(file),
-        relays: Relays::None,
+        relays: &Relays::None,
+        older: None,
+        archived_from: Default::default(),
     };
     let reqs = view.review_requests().unwrap();
     assert_eq!(reqs.len(), 3);
@@ -5650,7 +5659,9 @@ fn ci_mentions_mid_scan_read_error_does_not_publish_stale_prefix() {
         index: &idx,
         branch: idx.branch(),
         file: std::sync::Mutex::new(file),
-        relays: Relays::None,
+        relays: &Relays::None,
+        older: None,
+        archived_from: Default::default(),
     };
     let (_, _, ts_before) = view.ci_mentions().unwrap();
     drop(view);
@@ -5678,7 +5689,9 @@ fn ci_mentions_mid_scan_read_error_does_not_publish_stale_prefix() {
         index: &idx,
         branch: idx.branch(),
         file: std::sync::Mutex::new(file),
-        relays: Relays::None,
+        relays: &Relays::None,
+        older: None,
+        archived_from: Default::default(),
     };
     assert!(
         view.ci_mentions().is_err(),
@@ -5693,7 +5706,9 @@ fn ci_mentions_mid_scan_read_error_does_not_publish_stale_prefix() {
         index: &idx,
         branch: idx.branch(),
         file: std::sync::Mutex::new(restored_file),
-        relays: Relays::None,
+        relays: &Relays::None,
+        older: None,
+        archived_from: Default::default(),
     };
     let (_, _, ts_after_retry) = view.ci_mentions().unwrap();
     drop(view);
@@ -5746,7 +5761,9 @@ fn subagents_mid_scan_read_error_does_not_pollute_cache_across_branches() {
         index: &idx,
         branch: idx.branch(),
         file: std::sync::Mutex::new(file),
-        relays: Relays::None,
+        relays: &Relays::None,
+        older: None,
+        archived_from: Default::default(),
     };
     assert!(
         view.current_subagents().is_err(),
@@ -5763,7 +5780,9 @@ fn subagents_mid_scan_read_error_does_not_pollute_cache_across_branches() {
         index: &idx,
         branch: idx.branch(),
         file: std::sync::Mutex::new(file2),
-        relays: Relays::None,
+        relays: &Relays::None,
+        older: None,
+        archived_from: Default::default(),
     };
     let subs_warm = view2.current_subagents().unwrap();
     drop(view2);
