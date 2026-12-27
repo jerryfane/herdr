@@ -22,6 +22,7 @@ const SOCKINFO_TCP: i32 = 2;
 /// `struct in_sockinfo` of `<sys/proc_info.h>`, which `libc` does not have.
 /// Ports and addresses are in network order; an IPv4 address fills the last
 /// four bytes of its field.
+#[allow(dead_code)] // Most fields only keep the layout.
 #[repr(C)]
 struct InSockInfo {
     fport: i32,
@@ -39,6 +40,7 @@ struct InSockInfo {
 
 /// `struct socket_fdinfo` of `<sys/proc_info.h>`, read as a TCP socket: its
 /// protocol part is a union, and `kind` says which member it holds.
+#[allow(dead_code)] // Most fields only keep the layout.
 #[repr(C)]
 struct SocketFdInfo {
     file: [u64; 3],
