@@ -3137,7 +3137,7 @@ fn omp19_a_textarea_answer_is_sent_when_the_panel_starts_or_stops_scrolling() {
     let dialog_with = |draft: &str| {
         let mut dialog = Omp19Dialog::new(&format!(
             r#"<form><label>Title <input name="title" value="v1"></label>
-<label>Notes <textarea name="notes" placeholder="Add notes">{draft}</textarea></label></form>"#
+<label>Notes <textarea name="notes" rows="8" placeholder="Add notes">{draft}</textarea></label></form>"#
         ));
         dialog.width = 44;
         dialog.terminal_rows = 21;
