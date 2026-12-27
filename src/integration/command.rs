@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[cfg(any(windows, test))]
 use base64::Engine;
@@ -52,6 +52,23 @@ pub(crate) fn hook_command(hook_path: &Path, action: Option<&str>) -> String {
         }
         command
     }
+}
+
+/// The script `command` runs, when it is one `hook_command` wrote for `action`.
+pub(crate) fn hook_command_script(command: &str, action: &str) -> Option<PathBuf> {
+    let invocation = command.strip_suffix(action)?.strip_suffix(' ')?;
+    #[cfg(windows)]
+    let script = invocation
+        .strip_prefix("powershell -NoProfile -ExecutionPolicy Bypass -File \"")?
+        .strip_suffix('"')?
+        .replace("\\\"", "\"");
+    #[cfg(not(windows))]
+    let script = invocation
+        .strip_prefix("bash '")?
+        .strip_suffix('\'')?
+        .replace("'\"'\"'", "'");
+    let script = PathBuf::from(script);
+    (hook_command(&script, Some(action)) == command).then_some(script)
 }
 
 #[cfg(any(windows, test))]
