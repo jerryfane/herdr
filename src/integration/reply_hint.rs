@@ -27,9 +27,29 @@ pub(crate) fn omp_hint() -> String {
     parsed_source().common
 }
 
+/// Serialize a string as an ASCII-only JSON string literal (`\uXXXX` escapes
+/// for all non-ASCII characters) so rendered `.ps1` hooks stay pure ASCII on
+/// Windows PowerShell 5.1 regardless of the host ANSI code page.
+pub(crate) fn encode_json_ascii(value: &str) -> String {
+    let raw = serde_json::to_string(value).expect("reply hint string must serialize to JSON");
+    let mut out = String::with_capacity(raw.len());
+    let mut utf16 = [0u16; 2];
+    for ch in raw.chars() {
+        if ch.is_ascii() {
+            out.push(ch);
+        } else {
+            for unit in ch.encode_utf16(&mut utf16) {
+                use std::fmt::Write;
+                let _ = write!(out, "\\u{unit:04x}");
+            }
+        }
+    }
+    out
+}
+
 /// Substitute the single-source hint placeholder into an integration asset.
 pub(crate) fn render_asset(template: &str, hint: &str) -> String {
-    let encoded = serde_json::to_string(hint).expect("reply hint string must serialize to JSON");
+    let encoded = encode_json_ascii(hint);
     template.replace(REPLY_HINT_PLACEHOLDER, &encoded)
 }
 
@@ -60,14 +80,15 @@ mod tests {
     }
 
     #[test]
-    fn render_asset_replaces_placeholder_with_valid_json_string() {
-        let rendered = render_asset("const H = \"__HERDR_REPLY_HINT_JSON__\";", &omp_hint());
+    fn render_asset_replaces_placeholder_with_ascii_json_string() {
+        let rendered = render_asset("const H = \"__HERDR_REPLY_HINT_JSON__\";", &full_hint());
         assert!(!rendered.contains(REPLY_HINT_PLACEHOLDER));
+        assert!(rendered.is_ascii());
         let json_literal = rendered
             .strip_prefix("const H = ")
             .and_then(|rest| rest.strip_suffix(';'))
             .expect("rendered wrapper");
         let decoded: String = serde_json::from_str(json_literal).expect("valid JSON string");
-        assert_eq!(decoded, omp_hint());
+        assert_eq!(decoded, full_hint());
     }
 }

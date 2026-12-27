@@ -20,7 +20,6 @@ emit_and_exit() {
 }
 
 action="${1:-}"
-script_dir="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 case "$action" in
   session|session_start) ;;
   *) emit_and_exit ;;
@@ -30,7 +29,7 @@ esac
 [ -n "${HERDR_PANE_ID:-}" ] || emit_and_exit
 command -v python3 >/dev/null 2>&1 || emit_and_exit
 
-HERDR_ACTION="$action" HERDR_SCRIPT_DIR="$script_dir" python3 -c '
+HERDR_ACTION="$action" python3 -c '
 import ctypes
 import json
 import os
@@ -52,6 +51,7 @@ SKIP_VALUES = {
     "output-format", "p", "print", "print-timeout", "project", "prompt",
     "prompt-interactive", "r", "resume", "settings",
 }
+HEADLESS_FLAGS = {"p", "print", "prompt"}
 SAFE_VALUE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@+=-]*\Z")
 AGY_NAMES = {"agy", "agy.exe"}
 INTERPRETERS = re.compile(r"(node|bun|deno|python3?|sh|bash|zsh)(\.exe)?\Z")
@@ -128,58 +128,41 @@ def agy_args(argv):
         return argv[2:]
     return None
 
-# The raw args of the running agy, or None when its argv cannot be found.
-def launch_agy_args():
+# The raw args of the running agy, plus whether ancestor processes could be read.
+def find_agy_args():
     pid = os.getppid()
     for _ in range(8):
         if pid <= 1:
-            return None
+            return None, True
         argv, parent = process_argv(pid)
         if argv is None:
-            return None
+            return None, False
         args = agy_args(argv)
         if args is not None:
-            return args
+            return args, True
         if parent is None:
-            return None
+            return None, False
         pid = parent
-    return None
+    return None, True
 
 # The session flags of the running agy, or None when its argv cannot be found.
 def launch_flags():
-    args = launch_agy_args()
-    return None if args is None else session_flags(args)
+    args, _ = find_agy_args()
+    return None if args is None else parse_agy_flags(args)[0]
 
 def is_headless_agy():
-    args = launch_agy_args()
+    args, readable = find_agy_args()
+    if not readable:
+        return True
     if not args:
         return False
-    for arg in args:
-        if arg in ("-", "--") or not arg.startswith("-"):
-            break
-        name = arg.lstrip("-").partition("=")[0]
-        if name in ("p", "print", "prompt"):
-            return True
-    return False
+    return parse_agy_flags(args)[1]
 
-def resolve_reply_hint():
-    hint = "__HERDR_REPLY_HINT_JSON__"
-    if hint != "__HERDR_REPLY_HINT_" + "JSON__":
-        return hint
-    script_dir = os.environ.get("HERDR_SCRIPT_DIR") or ""
-    if not script_dir:
-        return ""
-    try:
-        with open(os.path.join(script_dir, "..", "reply-hint.json"), encoding="utf-8") as handle:
-            data = json.load(handle)
-        return data["common"] + "\n" + data["extra"]
-    except Exception:
-        return ""
-
-def session_flags(args):
+def parse_agy_flags(args):
     # Go flag syntax: one or two dashes, `--name=value` or `--name value`,
     # and parsing stops at the first argument that is not a flag.
     kept = []
+    headless = False
     index = 0
     while index < len(args):
         arg = args[index]
@@ -187,6 +170,8 @@ def session_flags(args):
         if arg in ("-", "--") or not arg.startswith("-"):
             break
         name, has_value, value = arg.lstrip("-").partition("=")
+        if name in HEADLESS_FLAGS:
+            headless = True
         if name in KEEP_SWITCHES:
             if not has_value:
                 kept.append("--" + name)
@@ -200,7 +185,7 @@ def session_flags(args):
                 index += 1
             if name in KEEP_VALUES and SAFE_VALUE.match(value):
                 kept += ["--" + name, value]
-    return kept
+    return kept, headless
 
 session_id = text("conversationId")
 if session_id is None:
@@ -215,9 +200,9 @@ if root_id is not None and root_id != session_id:
     noop()
 
 if os.environ.get("HERDR_ACTION") == "session_start":
+    reply_hint = "__HERDR_REPLY_HINT_JSON__"
     if os.environ.get("HERDR_REPLY_HINT") != "0" and not is_headless_agy():
-        reply_hint = resolve_reply_hint()
-        if reply_hint:
+        if reply_hint and reply_hint != "__HERDR_REPLY_HINT_" + "JSON__":
             print(json.dumps({
                 "injectSteps": [
                     {"systemMessage": {"systemMessage": reply_hint}},

@@ -308,6 +308,9 @@ fn with_index<T>(
     with_index_relaying(path, &Relays::None, read)
 }
 
+/// Entries of a `before` page, and the cursor of the page above it.
+type BeforeWindow = (Vec<TranscriptEntry>, Option<String>);
+
 /// What a read of a conversation came to.
 enum Reach<T> {
     Done(T),
@@ -1285,7 +1288,7 @@ impl View<'_> {
         request: &PageRequest,
         limit: usize,
         brokered_prompts: &[BrokeredPrompt],
-    ) -> Result<Reach<(Vec<TranscriptEntry>, Option<String>)>, TranscriptError> {
+    ) -> Result<Reach<BeforeWindow>, TranscriptError> {
         self.with_older(archive, from, |view, next| {
             // A copy the file kept is not on this branch, its original is.
             let record = archive.find(id).or_else(|| self.index.find(id));

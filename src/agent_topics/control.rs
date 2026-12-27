@@ -678,9 +678,9 @@ pub(crate) mod tests {
         pub(crate) path: PathBuf,
         dir: PathBuf,
         pub(crate) frames: mpsc::Receiver<Value>,
-        /// Push `topic_update` changes to every subscribed connection; a
-        /// `null` closes those connections instead.
+        /// Push `topic_update` changes to every subscribed connection.
         pub(crate) updates: mpsc::Sender<Value>,
+        subscribers: std::sync::Arc<std::sync::Mutex<Vec<UnixStream>>>,
     }
 
     impl Drop for FakeControl {
@@ -727,14 +727,9 @@ pub(crate) mod tests {
             let (updates, updates_rx) = mpsc::channel::<Value>();
             let subscribers = std::sync::Arc::new(std::sync::Mutex::new(Vec::<UnixStream>::new()));
             let pushing = std::sync::Arc::clone(&subscribers);
+            let subscribing = std::sync::Arc::clone(&subscribers);
             std::thread::spawn(move || {
                 for change in updates_rx {
-                    if change.is_null() {
-                        for stream in pushing.lock().unwrap().drain(..) {
-                            let _ = stream.shutdown(std::net::Shutdown::Both);
-                        }
-                        continue;
-                    }
                     let mut line = json!({"type": "topic_update", "change": change}).to_string();
                     line.push('\n');
                     for stream in pushing.lock().unwrap().iter_mut() {
@@ -748,7 +743,7 @@ pub(crate) mod tests {
                     let Ok(stream) = stream else { return };
                     let frames_tx = frames_tx.clone();
                     let reply = std::sync::Arc::clone(&reply);
-                    let subscribers = std::sync::Arc::clone(&subscribers);
+                    let subscribers = std::sync::Arc::clone(&subscribing);
                     std::thread::spawn(move || {
                         let mut writer = stream.try_clone().unwrap();
                         let mut authenticated = false;
@@ -801,6 +796,14 @@ pub(crate) mod tests {
                 dir,
                 frames,
                 updates,
+                subscribers,
+            }
+        }
+
+        /// Close every subscribed connection.
+        pub(crate) fn end_streams(&self) {
+            for stream in self.subscribers.lock().unwrap().drain(..) {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
             }
         }
 

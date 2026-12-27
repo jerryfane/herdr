@@ -54,6 +54,7 @@ $skipValues = @(
     "output-format", "p", "print", "print-timeout", "project", "prompt",
     "prompt-interactive", "r", "resume", "settings"
 )
+$headlessFlags = @("p", "print", "prompt")
 $safeValue = '^[A-Za-z0-9][A-Za-z0-9._:/@+=-]*$'
 $agyNames = @("agy", "agy.exe")
 $interpreters = '^(node|bun|deno|python3?|sh|bash|zsh)(\.exe)?$'
@@ -113,8 +114,9 @@ function Get-AgyCommandLength([string[]]$Argv) {
 
 # Go flag syntax: one or two dashes, `--name=value` or `--name value`, and
 # parsing stops at the first argument that is not a flag.
-function Get-SessionFlags([string[]]$Arguments) {
+function Parse-AgyFlags([string[]]$Arguments) {
     $kept = New-Object System.Collections.Generic.List[string]
+    $headless = $false
     $index = 0
     while ($index -lt $Arguments.Count) {
         $arg = $Arguments[$index]
@@ -125,6 +127,9 @@ function Get-SessionFlags([string[]]$Arguments) {
         $hasValue = $split -ge 0
         $name = if ($hasValue) { $flag.Substring(0, $split) } else { $flag }
         $value = if ($hasValue) { $flag.Substring($split + 1) } else { $null }
+        if ($headlessFlags -ccontains $name) {
+            $headless = $true
+        }
         if ($keepSwitches -ccontains $name) {
             if (-not $hasValue) { $kept.Add("--$name") }
             elseif ($value -cmatch $safeValue) { $kept.Add("--$name=$value") }
@@ -140,47 +145,59 @@ function Get-SessionFlags([string[]]$Arguments) {
             }
         }
     }
-    $kept
+    [pscustomobject]@{
+        Kept = [string[]]@($kept)
+        Headless = $headless
+    }
 }
 
-# The running agy's raw arguments, or $null when its command line cannot be
-# found. The unary comma keeps an empty list from turning into $null.
-function Get-AgyArgs {
-    $processId = $PID
-    for ($depth = 0; $depth -lt 8; $depth++) {
-        $process = Get-CimInstance Win32_Process -Filter "ProcessId=$processId" -ErrorAction Stop
-        if ($null -eq $process) { return $null }
-        $argv = @(Split-CommandLine "$($process.CommandLine)")
-        $skip = Get-AgyCommandLength $argv
-        if ($skip -gt 0) {
-            return , [string[]]@($argv | Select-Object -Skip $skip)
+# The running agy's raw arguments, plus whether ancestor processes could be read.
+function Find-AgyArgs {
+    try {
+        $processId = $PID
+        for ($depth = 0; $depth -lt 8; $depth++) {
+            $process = Get-CimInstance Win32_Process -Filter "ProcessId=$processId" -ErrorAction Stop
+            if ($null -eq $process -or $null -eq $process.CommandLine) {
+                return [pscustomobject]@{ Args = $null; Readable = $false }
+            }
+            $argv = @(Split-CommandLine "$($process.CommandLine)")
+            $skip = Get-AgyCommandLength $argv
+            if ($skip -gt 0) {
+                return [pscustomobject]@{
+                    Args = [string[]]@($argv | Select-Object -Skip $skip)
+                    Readable = $true
+                }
+            }
+            $processId = [int]$process.ParentProcessId
+            if ($processId -le 0) { break }
         }
-        $processId = [int]$process.ParentProcessId
-        if ($processId -le 0) { return $null }
+    } catch {
+        return [pscustomobject]@{ Args = $null; Readable = $false }
     }
-    return $null
+    return [pscustomobject]@{ Args = $null; Readable = $true }
 }
 
 # The running agy's session flags, or $null when its command line cannot be
 # found. The unary comma keeps an empty list from turning into $null.
 function Get-LaunchFlags {
-    $args = Get-AgyArgs
-    if ($null -eq $args) { return $null }
-    return , [string[]]@(Get-SessionFlags $args)
+    $found = Find-AgyArgs
+    if ($null -eq $found.Args) { return $null }
+    return , [string[]]@((Parse-AgyFlags $found.Args).Kept)
 }
 
 function Test-HeadlessAgy {
-    $args = $null
-    try { $args = Get-AgyArgs } catch { return $false }
-    if ($null -eq $args) { return $false }
-    foreach ($arg in $args) {
-        if ($arg -eq "-" -or $arg -eq "--" -or -not $arg.StartsWith("-")) { break }
-        $name = $arg.TrimStart("-").Split("=")[0]
-        if ($name -ceq "p" -or $name -ceq "print" -or $name -ceq "prompt") {
-            return $true
-        }
-    }
-    return $false
+    $found = Find-AgyArgs
+    if (-not $found.Readable) { return $true }
+    if ($null -eq $found.Args) { return $false }
+    return (Parse-AgyFlags $found.Args).Headless
+}
+
+function ConvertTo-AsciiJson([string]$Json) {
+    return [System.Text.RegularExpressions.Regex]::Replace(
+        $Json,
+        '[^\x00-\x7F]',
+        { param($m) '\u{0:x4}' -f [int][char]$m.Value[0] }
+    )
 }
 
 if ($Action -eq "session_start") {
@@ -189,7 +206,7 @@ if ($Action -eq "session_start") {
 "__HERDR_REPLY_HINT_JSON__"
 '@ | ConvertFrom-Json
         if (-not [string]::IsNullOrWhiteSpace($herdrReplyHint) -and $herdrReplyHint -cne ("__HERDR_REPLY_HINT_" + "JSON__")) {
-            [pscustomobject]@{
+            $json = [pscustomobject]@{
                 injectSteps = @(
                     [pscustomobject]@{
                         systemMessage = [pscustomobject]@{
@@ -198,6 +215,7 @@ if ($Action -eq "session_start") {
                     }
                 )
             } | ConvertTo-Json -Compress -Depth 5
+            ConvertTo-AsciiJson $json
             exit 0
         }
     }
