@@ -1909,7 +1909,9 @@ fn serve_request(
                 &guest_reply(&id, &response, |res| {
                     let mut val = project_pong(res)?;
                     if shares_sites {
-                        if let Some(caps) = val.get_mut("capabilities").and_then(|c| c.as_object_mut()) {
+                        if let Some(caps) =
+                            val.get_mut("capabilities").and_then(|c| c.as_object_mut())
+                        {
                             caps.insert("site_proxy".into(), serde_json::Value::Bool(true));
                         }
                     }
@@ -2741,17 +2743,22 @@ fn serve_request(
         Method::EventsSubscribe(mut params) => {
             let allow_sites = guest.shares_sites();
             if params.subscriptions.is_empty()
-                || !params.subscriptions.iter().all(|subscription| match subscription {
-                    crate::api::schema::Subscription::PaneToolRequested {} => true,
-                    crate::api::schema::Subscription::SiteListChanged { .. } => allow_sites,
-                    _ => false,
-                })
+                || !params
+                    .subscriptions
+                    .iter()
+                    .all(|subscription| match subscription {
+                        crate::api::schema::Subscription::PaneToolRequested {} => true,
+                        crate::api::schema::Subscription::SiteListChanged { .. } => allow_sites,
+                        _ => false,
+                    })
             {
                 return forbidden(stream);
             }
-            if params.subscriptions.iter().any(|s| {
-                matches!(s, crate::api::schema::Subscription::SiteListChanged { .. })
-            }) {
+            if params
+                .subscriptions
+                .iter()
+                .any(|s| matches!(s, crate::api::schema::Subscription::SiteListChanged { .. }))
+            {
                 super::site_proxy::ensure_site_watcher_started(
                     api_tx.clone(),
                     event_hub.clone(),

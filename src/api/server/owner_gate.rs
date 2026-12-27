@@ -742,9 +742,12 @@ fn serve_request(
         }
         Method::SiteHttpStream(params) => {
             let mut stream_guard = |now: bool| {
-                guard
-                    .check(now)
-                    .map(|_| ("owner_not_granted".to_string(), "owner browser access ended".to_string()))
+                guard.check(now).map(|_| {
+                    (
+                        "owner_not_granted".to_string(),
+                        "owner browser access ended".to_string(),
+                    )
+                })
             };
             super::site_proxy::serve_site_http_stream_ref(
                 stream,
@@ -758,9 +761,12 @@ fn serve_request(
         }
         Method::SiteWsOpen(params) => {
             let mut stream_guard = |now: bool| {
-                guard
-                    .check(now)
-                    .map(|_| ("owner_not_granted".to_string(), "owner browser access ended".to_string()))
+                guard.check(now).map(|_| {
+                    (
+                        "owner_not_granted".to_string(),
+                        "owner browser access ended".to_string(),
+                    )
+                })
             };
             super::site_proxy::serve_site_ws_ref(
                 stream,

@@ -52,7 +52,6 @@ use crate::ipc::{
 use crate::server::shutdown::{ServerStop, ShutdownReason};
 
 mod gram_upload_stream;
-pub(crate) mod site_proxy;
 #[cfg(unix)]
 mod guest_gate;
 mod guest_owner;
@@ -62,6 +61,7 @@ mod owner_gate;
 mod pair_keys;
 #[cfg(unix)]
 mod remote_gate;
+pub(crate) mod site_proxy;
 #[cfg(unix)]
 pub(crate) use guest_gate::{serve_guest_stream, serve_mcp_stream};
 #[cfg(unix)]
@@ -2321,12 +2321,8 @@ fn handle_principal_connection_with_input(
             result
         }
         Method::SiteOpenPort(params) => {
-            let response = site_proxy::handle_site_open_port(
-                request_id.clone(),
-                params,
-                api_tx,
-                event_hub,
-            );
+            let response =
+                site_proxy::handle_site_open_port(request_id.clone(), params, api_tx, event_hub);
             write_text_line(&mut stream, &response)
         }
         Method::SiteClose(params) => {

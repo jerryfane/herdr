@@ -3,7 +3,9 @@ use std::process::Command;
 
 use super::{ClipboardImage, ForegroundJob, LoopbackListener, PaneSiteQuery, Signal};
 
-pub(crate) fn discover_pane_loopback_listeners(_query: &PaneSiteQuery<'_>) -> Vec<LoopbackListener> {
+pub(crate) fn discover_pane_loopback_listeners(
+    _query: &PaneSiteQuery<'_>,
+) -> Vec<LoopbackListener> {
     Vec::new()
 }
 

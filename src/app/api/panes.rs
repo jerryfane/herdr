@@ -680,17 +680,21 @@ impl App {
         let mut panes = Vec::new();
         if let Some(target) = params.target.as_deref() {
             let resolved = self.parse_pane_id(target).or_else(|| {
-                self.state.workspaces.iter().enumerate().find_map(|(ws_idx, ws)| {
-                    ws.tabs.iter().find_map(|tab| {
-                        tab.layout.pane_ids().into_iter().find_map(|pid| {
-                            let pane = ws.panes.get(&pid)?;
-                            let term_match = pane.attached_terminal_id.as_str() == target;
-                            let id_match =
-                                self.public_pane_id(ws_idx, pid).as_deref() == Some(target);
-                            (term_match || id_match).then_some((ws_idx, pid))
+                self.state
+                    .workspaces
+                    .iter()
+                    .enumerate()
+                    .find_map(|(ws_idx, ws)| {
+                        ws.tabs.iter().find_map(|tab| {
+                            tab.layout.pane_ids().into_iter().find_map(|pid| {
+                                let pane = ws.panes.get(&pid)?;
+                                let term_match = pane.attached_terminal_id.as_str() == target;
+                                let id_match =
+                                    self.public_pane_id(ws_idx, pid).as_deref() == Some(target);
+                                (term_match || id_match).then_some((ws_idx, pid))
+                            })
                         })
                     })
-                })
             });
             let Some((ws_idx, pane_id)) = resolved else {
                 return encode_error(id, "pane_not_found", "pane not found");

@@ -272,7 +272,10 @@ fn apply_pane_launch_env(cmd: &mut CommandBuilder, launch_env: &PaneLaunchEnv, s
     match &launch_env.identity {
         PaneLaunchIdentity::Inherit => {
             if !site_token.is_empty() {
-                cmd.env(crate::integration::HERDR_PANE_SITE_TOKEN_ENV_VAR, site_token);
+                cmd.env(
+                    crate::integration::HERDR_PANE_SITE_TOKEN_ENV_VAR,
+                    site_token,
+                );
             }
         }
         PaneLaunchIdentity::Managed {
@@ -284,7 +287,10 @@ fn apply_pane_launch_env(cmd: &mut CommandBuilder, launch_env: &PaneLaunchEnv, s
             cmd.env(crate::integration::HERDR_TAB_ID_ENV_VAR, tab_id);
             cmd.env(crate::integration::HERDR_PANE_ID_ENV_VAR, pane_id);
             if !site_token.is_empty() {
-                cmd.env(crate::integration::HERDR_PANE_SITE_TOKEN_ENV_VAR, site_token);
+                cmd.env(
+                    crate::integration::HERDR_PANE_SITE_TOKEN_ENV_VAR,
+                    site_token,
+                );
             }
         }
         PaneLaunchIdentity::OmitPane => {
