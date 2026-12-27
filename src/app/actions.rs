@@ -181,6 +181,7 @@ pub struct PaneStateUpdate {
     pub previous_presentation: crate::terminal::EffectivePresentation,
     pub previous_input_pending: bool,
     pub previous_input_prompt_kind: Option<crate::detect::InputPromptKind>,
+    pub previous_stop_reason: Option<crate::api::schema::AgentStopReason>,
     pub agent_label: Option<String>,
     pub known_agent: Option<Agent>,
     pub state: AgentState,
@@ -188,6 +189,7 @@ pub struct PaneStateUpdate {
     pub presentation: crate::terminal::EffectivePresentation,
     pub input_pending: bool,
     pub input_prompt_kind: Option<crate::detect::InputPromptKind>,
+    pub stop_reason: Option<crate::api::schema::AgentStopReason>,
     pub agent_name_changed: bool,
     pub compacting_changed: bool,
     pub agent_released: bool,
@@ -321,10 +323,14 @@ impl AppState {
                     .get_mut(&terminal_id)?
                     .expire_agent_metadata_at(scheduled_deadline, now)?;
                 let change = mutation.effective_state_change?;
-                let (input_pending, input_prompt_kind) = self
-                    .terminals
-                    .get(&terminal_id)
-                    .map(|terminal| (terminal.input_pending, terminal.input_prompt_kind))?;
+                let (input_pending, input_prompt_kind, stop_reason) =
+                    self.terminals.get(&terminal_id).map(|terminal| {
+                        (
+                            terminal.input_pending,
+                            terminal.input_prompt_kind,
+                            terminal.stop_reason(),
+                        )
+                    })?;
                 let (turn, turn_epoch) = self
                     .terminals
                     .get(&terminal_id)
@@ -342,6 +348,7 @@ impl AppState {
                     previous_presentation: change.previous_presentation.clone(),
                     previous_input_pending: input_pending,
                     previous_input_prompt_kind: input_prompt_kind,
+                    previous_stop_reason: stop_reason,
                     agent_label: change.agent_label.clone(),
                     known_agent: change.known_agent,
                     state: change.state,
@@ -349,6 +356,7 @@ impl AppState {
                     presentation: change.presentation.clone(),
                     input_pending,
                     input_prompt_kind,
+                    stop_reason,
                     agent_name_changed: false,
                     compacting_changed: false,
                     agent_released: false,
@@ -1559,13 +1567,15 @@ impl AppState {
                     let mutation = if native_state_only {
                         terminal.set_agent_session_ref(source, agent_label, session_ref, seq)
                     } else {
-                        terminal.set_hook_authority_with_session_ref(
+                        terminal.report_hook_state(
                             source,
                             agent_label,
                             state,
                             message,
+                            stop_reason,
                             session_ref,
                             seq,
+                            Instant::now(),
                         )
                     };
                     if mutation.is_some() && !native_state_only {
@@ -1591,9 +1601,6 @@ impl AppState {
                             }
                             _ => None,
                         };
-                        if let Some(authority) = terminal.hook_authority.as_mut() {
-                            authority.stop_reason = stop_reason;
-                        }
                     }
                     if mutation.is_some() && reports_omp_runtime {
                         if let Some(session_ref) = runtime_session_ref.as_ref() {
@@ -1848,6 +1855,7 @@ impl AppState {
             previous_turn_context,
             previous_input_pending,
             previous_input_prompt_kind,
+            previous_stop_reason,
             suppress_acquisition_completion,
             completion_reset,
         ) = {
@@ -1857,6 +1865,7 @@ impl AppState {
             let previous_compacting = terminal.reported_compacting.clone();
             let previous_input_pending = terminal.input_pending;
             let previous_input_prompt_kind = terminal.input_prompt_kind;
+            let previous_stop_reason = terminal.stop_reason();
             let had_completion = terminal.last_agent_completion_seq.is_some() || !previous_seen;
             let resume_revision = terminal.reported_resume_revision();
             let mutation = update(terminal);
@@ -1883,6 +1892,7 @@ impl AppState {
             let unchanged_change = (mutation.agent_released
                 || agent_name_changed
                 || compacting_changed
+                || terminal.stop_reason() != previous_stop_reason
                 || (completion_reset && had_completion))
                 .then(|| terminal.unchanged_effective_state_change_at(now));
             (
@@ -1894,6 +1904,7 @@ impl AppState {
                 previous_turn_context,
                 previous_input_pending,
                 previous_input_prompt_kind,
+                previous_stop_reason,
                 suppress_acquisition_completion,
                 completion_reset,
             )
@@ -2007,6 +2018,7 @@ impl AppState {
             previous_presentation: change.previous_presentation.clone(),
             previous_input_pending,
             previous_input_prompt_kind,
+            previous_stop_reason,
             agent_label: if agent_released {
                 change.previous_agent_label.clone()
             } else {
@@ -2022,6 +2034,7 @@ impl AppState {
             presentation: change.presentation.clone(),
             input_pending: self.terminals[&terminal_id].input_pending,
             input_prompt_kind: self.terminals[&terminal_id].input_prompt_kind,
+            stop_reason: self.terminals[&terminal_id].stop_reason(),
             agent_name_changed,
             compacting_changed,
             agent_released,
@@ -2055,6 +2068,7 @@ impl AppState {
             change,
             input_pending,
             input_prompt_kind,
+            stop_reason,
             turn,
             turn_epoch,
         ) = {
@@ -2070,6 +2084,7 @@ impl AppState {
                 terminal.unchanged_effective_state_change_at(now),
                 terminal.input_pending,
                 terminal.input_prompt_kind,
+                terminal.stop_reason(),
                 terminal.turn,
                 terminal.turn_epoch,
             )
@@ -2085,6 +2100,7 @@ impl AppState {
             previous_presentation: change.previous_presentation.clone(),
             previous_input_pending,
             previous_input_prompt_kind,
+            previous_stop_reason: stop_reason,
             agent_label: change.agent_label.clone(),
             known_agent: change.known_agent,
             state: change.state,
@@ -2093,6 +2109,7 @@ impl AppState {
             suppress_completion: false,
             input_pending,
             input_prompt_kind,
+            stop_reason,
             agent_name_changed: false,
             compacting_changed: false,
             agent_released: false,

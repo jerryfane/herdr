@@ -193,6 +193,7 @@ fn pane_scroll_result(
             agent_status: crate::api::schema::AgentStatus::Unknown,
             input_pending: false,
             input_prompt_kind: None,
+            stop_reason: None,
             composer: crate::api::schema::ComposerInfo::default(),
             state_labels: HashMap::new(),
             tokens: HashMap::new(),
