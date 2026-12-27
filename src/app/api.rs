@@ -71,6 +71,14 @@ impl App {
                 self.handle_agent_topics_changed(&terminal_id, generation, change);
                 false
             }
+            #[cfg(unix)]
+            AppEvent::AgentTopicsAsked {
+                terminal_id,
+                generation,
+            } => {
+                self.handle_agent_topics_asked(&terminal_id, generation);
+                false
+            }
             AppEvent::AgentBackgroundWorkRefreshed { results } => {
                 self.handle_agent_background_work_refreshed(results);
                 // Background work is API-only and never dirties a TUI render.
@@ -471,6 +479,16 @@ impl App {
         } = ev
         {
             self.handle_agent_topics_changed(&terminal_id, generation, change);
+            return Vec::new();
+        }
+
+        #[cfg(unix)]
+        if let AppEvent::AgentTopicsAsked {
+            terminal_id,
+            generation,
+        } = ev
+        {
+            self.handle_agent_topics_asked(&terminal_id, generation);
             return Vec::new();
         }
 

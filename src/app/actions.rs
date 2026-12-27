@@ -1794,7 +1794,7 @@ impl AppState {
             }
             AppEvent::TabBarCommandFinished { .. } => Vec::new(),
             #[cfg(unix)]
-            AppEvent::AgentTopicsChanged { .. } => Vec::new(),
+            AppEvent::AgentTopicsChanged { .. } | AppEvent::AgentTopicsAsked { .. } => Vec::new(),
             AppEvent::UsageRefreshed { .. } => Vec::new(),
             AppEvent::AgentBackgroundWorkRefreshed { .. } => Vec::new(),
             AppEvent::PromptLogTextResolved { .. }
