@@ -686,6 +686,7 @@ impl App {
                     agent_status: pane.agent_status,
                     input_pending: pane.input_pending,
                     input_prompt_kind: pane.input_prompt_kind,
+                    stop_reason: pane.stop_reason,
                     agent: pane.agent,
                     title: pane.title,
                     display_agent: pane.display_agent,

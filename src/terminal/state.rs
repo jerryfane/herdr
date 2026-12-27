@@ -471,7 +471,7 @@ pub struct TerminalState {
     /// which is deliberately reset per boot, this is persisted and rehydrated on
     /// restore, so `machine_id / terminal_id / occupant_generation` forms a
     /// stable global identity that survives a daemon restart. Bumped only at the
-    /// genuine-takeover site in `set_hook_authority_at`, never on an ordinary
+    /// genuine-takeover site in `report_hook_state`, never on an ordinary
     /// same-occupant hook update.
     pub occupant_generation: u64,
     /// Monotonic per-boot incarnation counter for the agent occupying this
@@ -1514,6 +1514,7 @@ impl TerminalState {
         .and_then(|mutation| mutation.effective_state_change)
     }
 
+    #[cfg(test)]
     pub fn set_hook_authority_with_session_ref(
         &mut self,
         source: String,
@@ -1534,12 +1535,43 @@ impl TerminalState {
         )
     }
 
+    #[cfg(test)]
     pub fn set_hook_authority_at(
         &mut self,
         source: String,
         agent_label: String,
         state: AgentState,
         message: Option<String>,
+        session_ref: Option<crate::agent_resume::AgentSessionRef>,
+        seq: Option<u64>,
+        now: Instant,
+    ) -> Option<TerminalStateMutation> {
+        self.report_hook_state(
+            source,
+            agent_label,
+            state,
+            message,
+            None,
+            session_ref,
+            seq,
+            now,
+        )
+    }
+
+    /// Why the agent's last run ended, as its current report says.
+    pub(crate) fn stop_reason(&self) -> Option<crate::api::schema::AgentStopReason> {
+        self.hook_authority
+            .as_ref()
+            .and_then(|authority| authority.stop_reason)
+    }
+
+    pub fn report_hook_state(
+        &mut self,
+        source: String,
+        agent_label: String,
+        state: AgentState,
+        message: Option<String>,
+        stop_reason: Option<crate::api::schema::AgentStopReason>,
         session_ref: Option<crate::agent_resume::AgentSessionRef>,
         seq: Option<u64>,
         now: Instant,
@@ -1559,6 +1591,7 @@ impl TerminalState {
             &agent_label,
             state,
             message.as_deref(),
+            stop_reason,
             &session_ref,
             seq,
             now,
@@ -1643,7 +1676,7 @@ impl TerminalState {
             agent_label,
             state,
             message,
-            stop_reason: None,
+            stop_reason,
             reported_at: now,
             session_ref,
         });
@@ -1783,6 +1816,7 @@ impl TerminalState {
         agent_label: &str,
         state: AgentState,
         message: Option<&str>,
+        stop_reason: Option<crate::api::schema::AgentStopReason>,
         session_ref: &Option<crate::agent_resume::AgentSessionRef>,
         seq: Option<u64>,
         reported_at: Instant,
@@ -1900,7 +1934,7 @@ impl TerminalState {
                     agent_label: agent_label.to_string(),
                     state,
                     message: message.map(str::to_string),
-                    stop_reason: None,
+                    stop_reason,
                     reported_at,
                     session_ref: Some(session_ref),
                 },

@@ -977,12 +977,14 @@ fn wait_for_resolved_agent(
                                 .map(AgentWaitOutcome::Response)
                                 .map(Some);
                         }
-                        if let Some(status) = final_status
+                        if let Some((status, stop_reason)) = final_status
                             .filter(|status| wait.until.contains(status))
+                            .map(|status| (status, None))
                             .or(matched_event_status)
                         {
                             let mut matched = wait.initial.clone();
                             matched.agent_status = status;
+                            matched.stop_reason = stop_reason;
                             return Ok(Some(AgentWaitOutcome::Matched(Box::new(matched))));
                         }
                         return agent_wait_not_running(request_id)
@@ -1004,10 +1006,11 @@ fn wait_for_resolved_agent(
                 EventData::PaneAgentStatusChanged {
                     pane_id: event_pane,
                     agent_status,
+                    stop_reason,
                     ..
                 } if event_pane == pane_id => {
                     if wait.accept_transient_status && wait.until.contains(&agent_status) {
-                        matched_event_status = Some(agent_status);
+                        matched_event_status = Some((agent_status, stop_reason));
                     }
                     should_probe = true;
                 }
@@ -1110,9 +1113,10 @@ fn wait_for_resolved_agent(
                     .map(AgentWaitOutcome::Response)
                     .map(Some);
             }
-            if let Some(status) = matched_event_status {
+            if let Some((status, stop_reason)) = matched_event_status {
                 let mut matched = current;
                 matched.agent_status = status;
+                matched.stop_reason = stop_reason;
                 return Ok(Some(AgentWaitOutcome::Matched(Box::new(matched))));
             }
             if agent_wait_matches(&current, &wait.until, wait.after_state_change_seq) {
@@ -1520,6 +1524,7 @@ fn wait_matched_response(request_id: &str, event: serde_json::Value) -> String {
                     agent_status: data.agent_status,
                     input_pending: data.input_pending,
                     input_prompt_kind: data.input_prompt_kind,
+                    stop_reason: data.stop_reason,
                     agent: data.agent,
                     title: data.title,
                     display_agent: data.display_agent,
@@ -2677,6 +2682,7 @@ mod tests {
                                             agent_status: crate::api::schema::AgentStatus::Done,
                                             input_pending: false,
                                             input_prompt_kind: None,
+                                            stop_reason: None,
                                             agent: Some("claude".into()),
                                             title: None,
                                             display_agent: None,
@@ -2804,6 +2810,7 @@ mod tests {
                                                     crate::api::schema::AgentStatus::Working,
                                                 input_pending: false,
                                                 input_prompt_kind: None,
+                                                stop_reason: None,
                                                 agent: Some("claude".into()),
                                                 title: None,
                                                 display_agent: None,
@@ -2829,6 +2836,7 @@ mod tests {
                                                 agent_status: crate::api::schema::AgentStatus::Done,
                                                 input_pending: false,
                                                 input_prompt_kind: None,
+                                                stop_reason: None,
                                                 agent: Some("claude".into()),
                                                 title: None,
                                                 display_agent: None,
@@ -3288,6 +3296,7 @@ mod tests {
                 agent_status: crate::api::schema::AgentStatus::Blocked,
                 input_pending: false,
                 input_prompt_kind: None,
+                stop_reason: None,
                 agent: Some("claude".into()),
                 title: None,
                 display_agent: None,
@@ -3414,6 +3423,7 @@ mod tests {
                                 agent_status: crate::api::schema::AgentStatus::Done,
                                 input_pending: false,
                                 input_prompt_kind: None,
+                                stop_reason: None,
                                 agent: Some("claude".into()),
                                 title: None,
                                 display_agent: None,

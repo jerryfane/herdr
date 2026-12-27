@@ -3623,7 +3623,90 @@ mod tests {
             );
             let response: serde_json::Value = serde_json::from_str(&response).unwrap();
             assert_eq!(response["result"]["agent"]["stop_reason"], stop_reason);
+
+            let (_, event) = app
+                .event_hub
+                .events_after(0)
+                .into_iter()
+                .rfind(|(_, event)| {
+                    event.event == crate::api::schema::EventKind::PaneAgentStatusChanged
+                })
+                .expect("the report should emit a status event");
+            let event = serde_json::to_value(event.data).unwrap();
+            assert_eq!(
+                event["agent_status"],
+                response["result"]["agent"]["agent_status"]
+            );
+            assert_eq!(event["stop_reason"], stop_reason);
         }
+    }
+
+    #[test]
+    fn a_report_held_for_process_detection_keeps_its_stop_reason() {
+        let (mut app, public_pane_id) = app_with_test_workspace();
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.terminal_id_for_pane(0, pane_id).unwrap();
+        let session_path = std::env::current_dir()
+            .unwrap()
+            .join("omp-held-usage-limit.jsonl")
+            .display()
+            .to_string();
+        app.state
+            .terminals
+            .get_mut(&terminal_id)
+            .unwrap()
+            .set_detected_state(Some(Agent::Omp), AgentState::Idle);
+        app.handle_internal_event(crate::events::AppEvent::StateChanged {
+            pane_id,
+            runtime_epoch: None,
+            agent: Some(Agent::Omp),
+            state: AgentState::Idle,
+            visible_blocker: false,
+            visible_working: false,
+            process_exited: true,
+            observed_at: std::time::Instant::now(),
+        });
+
+        // The restarted agent reports before its process is detected.
+        let started = serde_json::from_value(serde_json::json!({
+            "pane_id": public_pane_id,
+            "source": "herdr:omp",
+            "agent": "omp",
+            "seq": 10,
+            "agent_session_path": session_path,
+            "session_start_source": "startup",
+        }))
+        .unwrap();
+        app.handle_pane_report_agent_session("session".into(), started);
+        let stopped = serde_json::from_value(serde_json::json!({
+            "pane_id": public_pane_id,
+            "source": "herdr:omp",
+            "agent": "omp",
+            "state": "idle",
+            "seq": 11,
+            "agent_session_path": session_path,
+            "stop_reason": "usage_limit",
+        }))
+        .unwrap();
+        app.handle_pane_report_agent("report".into(), stopped);
+        assert!(app.state.terminals[&terminal_id].hook_authority.is_none());
+
+        app.handle_internal_event(crate::events::AppEvent::AgentProcessDetected {
+            pane_id,
+            runtime_epoch: None,
+            agent: Agent::Omp,
+            observed_at: std::time::Instant::now(),
+        });
+
+        let response = app.handle_agent_get(
+            "get".into(),
+            crate::api::schema::AgentTarget {
+                target: public_pane_id,
+            },
+        );
+        let response: serde_json::Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(response["result"]["agent"]["agent_status"], "idle");
+        assert_eq!(response["result"]["agent"]["stop_reason"], "usage_limit");
     }
 
     #[test]

@@ -1206,6 +1206,7 @@ impl App {
             || update.previous_presentation != update.presentation
             || update.previous_input_pending != update.input_pending
             || update.previous_input_prompt_kind != update.input_prompt_kind
+            || update.previous_stop_reason != update.stop_reason
             || update.compacting_changed
         {
             let presentation = update.presentation.clone();
@@ -1217,6 +1218,7 @@ impl App {
                     agent_status,
                     input_pending: update.input_pending,
                     input_prompt_kind: update.input_prompt_kind,
+                    stop_reason: update.stop_reason,
                     agent: update.agent_label.clone(),
                     title: presentation.title,
                     display_agent: presentation.display_agent,
