@@ -35,12 +35,12 @@ use super::{
 use crate::api::schema::{
     AgentGroupFolder, AgentInfo, AgentTranscriptImageParams, AgentTranscriptParams, EmptyParams,
     ErrorResponse, FsListDirParams, FsReadFileParams, FsReadRangeParams, FsStatFileParams,
-    GramGetFileChunkParams, GramGetFileParams,
-    GramPostParams, GramRelayBoundPostParams, GramRelayCall, GramRelayParams, GramRelayPostParams,
-    GramUploadChunkParams, GramUploadDiscardParams, GuestAgentProbeParams, GuestAuditEvent,
-    GuestAuditFile, GuestFolderTarget, GuestGrantInfo, Method, PaneHistoryParams,
-    PanePtyLeaseReleaseParams, PaneReadParams, PaneSetPtySizeParams, PromptLogListParams,
-    ReadIntent, ReadSource, Request, ResponseResult, SuccessResponse, TranscriptEntry,
+    GramGetFileChunkParams, GramGetFileParams, GramPostParams, GramRelayBoundPostParams,
+    GramRelayCall, GramRelayParams, GramRelayPostParams, GramUploadChunkParams,
+    GramUploadDiscardParams, GuestAgentProbeParams, GuestAuditEvent, GuestAuditFile,
+    GuestFolderTarget, GuestGrantInfo, Method, PaneHistoryParams, PanePtyLeaseReleaseParams,
+    PaneReadParams, PaneSetPtySizeParams, PromptLogListParams, ReadIntent, ReadSource, Request,
+    ResponseResult, SuccessResponse, TranscriptEntry,
 };
 use crate::api::transport::ApiStream;
 use crate::guest::mcp::{McpGrantSnapshot, McpPrincipal};
@@ -8465,7 +8465,11 @@ pub(super) mod tests {
             ),
             ("dotfile_inside", None, ".hidden".into()),
             ("secret_inside", None, ".env".into()),
-            ("other_pane", Some(harness.pane_ids[1].as_str()), "report.pdf".into()),
+            (
+                "other_pane",
+                Some(harness.pane_ids[1].as_str()),
+                "report.pdf".into(),
+            ),
             ("parent_escape", None, "../outside/secret.txt".into()),
             ("nested_escape", None, "src/../../outside/secret.txt".into()),
             (
@@ -8496,15 +8500,30 @@ pub(super) mod tests {
                 sf_params["target"] = json!(t);
                 rr_params["target"] = json!(t);
             }
-            let rf = harness.call(&guest, json!({"id": "rf", "method": "fs.read_file", "params": rf_params}));
-            let sf = harness.call(&guest, json!({"id": "sf", "method": "fs.stat_file", "params": sf_params}));
-            let rr = harness.call(&guest, json!({"id": "rr", "method": "fs.read_range", "params": rr_params}));
+            let rf = harness.call(
+                &guest,
+                json!({"id": "rf", "method": "fs.read_file", "params": rf_params}),
+            );
+            let sf = harness.call(
+                &guest,
+                json!({"id": "sf", "method": "fs.stat_file", "params": sf_params}),
+            );
+            let rr = harness.call(
+                &guest,
+                json!({"id": "rr", "method": "fs.read_range", "params": rr_params}),
+            );
 
             let rf_err = rf[0].get("error").and_then(|e| e.get("code")).cloned();
             let sf_err = sf[0].get("error").and_then(|e| e.get("code")).cloned();
             let rr_err = rr[0].get("error").and_then(|e| e.get("code")).cloned();
-            assert_eq!(sf_err, rf_err, "guest case {label}: stat_file ({sf:?}) != read_file ({rf:?})");
-            assert_eq!(rr_err, rf_err, "guest case {label}: read_range ({rr:?}) != read_file ({rf:?})");
+            assert_eq!(
+                sf_err, rf_err,
+                "guest case {label}: stat_file ({sf:?}) != read_file ({rf:?})"
+            );
+            assert_eq!(
+                rr_err, rf_err,
+                "guest case {label}: read_range ({rr:?}) != read_file ({rf:?})"
+            );
         }
 
         let _ = std::fs::remove_dir_all(&dir);

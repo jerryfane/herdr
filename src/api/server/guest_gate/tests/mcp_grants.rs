@@ -153,7 +153,9 @@ fn mcp_ticked_agent_read_transcript_prompt_and_audit_succeed() {
     let pong = read_reply(&mut stream).unwrap();
     assert_eq!(pong["result"]["type"], "pong");
     assert!(pong["result"]["capabilities"].get("fs_read_file").is_none());
-    assert!(pong["result"]["capabilities"].get("fs_read_range").is_none());
+    assert!(pong["result"]["capabilities"]
+        .get("fs_read_range")
+        .is_none());
     assert!(pong["result"]["capabilities"].get("guest_tools").is_none());
     assert!(pong["result"]["capabilities"]
         .get("gitmoot_message_show")

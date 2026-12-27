@@ -108,13 +108,14 @@ impl App {
         match request.method {
             Method::FsStatFile(params) => {
                 let id = request.id;
-                let resolved = match self.resolve_fs_request_path(&params.path, params.target.as_deref()) {
-                    Ok(path) => path,
-                    Err(error) => {
-                        let _ = respond_to.send(encode_error_body(id, error));
-                        return true;
-                    }
-                };
+                let resolved =
+                    match self.resolve_fs_request_path(&params.path, params.target.as_deref()) {
+                        Ok(path) => path,
+                        Err(error) => {
+                            let _ = respond_to.send(encode_error_body(id, error));
+                            return true;
+                        }
+                    };
                 let Some(guard) = InFlightFsRangeGuard::try_acquire() else {
                     let _ = respond_to.send(encode_error(
                         id,
@@ -146,13 +147,14 @@ impl App {
             }
             Method::FsReadRange(params) => {
                 let id = request.id;
-                let resolved = match self.resolve_fs_request_path(&params.path, params.target.as_deref()) {
-                    Ok(path) => path,
-                    Err(error) => {
-                        let _ = respond_to.send(encode_error_body(id, error));
-                        return true;
-                    }
-                };
+                let resolved =
+                    match self.resolve_fs_request_path(&params.path, params.target.as_deref()) {
+                        Ok(path) => path,
+                        Err(error) => {
+                            let _ = respond_to.send(encode_error_body(id, error));
+                            return true;
+                        }
+                    };
                 let Some(guard) = InFlightFsRangeGuard::try_acquire() else {
                     let _ = respond_to.send(encode_error(
                         id,
@@ -606,11 +608,7 @@ fn read_range_response(id: String, resolved: &Path, params: FsReadRangeParams) -
     let after_version = file_version(&after_meta);
     if let Some(expected) = params.version.as_deref() {
         if expected != after_version {
-            return encode_error(
-                id,
-                "file_changed",
-                "file changed while reading range",
-            );
+            return encode_error(id, "file_changed", "file changed while reading range");
         }
     }
 
@@ -1090,21 +1088,39 @@ mod tests {
 
         #[cfg(unix)]
         {
-            std::os::unix::fs::symlink(outside.join("ext.txt"), work.join("link-outside"))
-                .unwrap();
-            std::os::unix::fs::symlink(outside.join("missing.txt"), work.join("dangling"))
-                .unwrap();
+            std::os::unix::fs::symlink(outside.join("ext.txt"), work.join("link-outside")).unwrap();
+            std::os::unix::fs::symlink(outside.join("missing.txt"), work.join("dangling")).unwrap();
         }
 
         let mut app = test_app();
         let mut cases: Vec<(&str, String, Option<String>)> = vec![
             ("empty", "".into(), None),
             ("nul", "bad\0path".into(), None),
-            ("missing", work.join("missing.txt").to_string_lossy().into(), None),
-            ("directory", work.join("subdir").to_string_lossy().into(), None),
-            ("regular", work.join("ok.txt").to_string_lossy().into(), None),
-            ("dotfile", work.join(".hidden").to_string_lossy().into(), None),
-            ("secret_file", work.join(".env").to_string_lossy().into(), None),
+            (
+                "missing",
+                work.join("missing.txt").to_string_lossy().into(),
+                None,
+            ),
+            (
+                "directory",
+                work.join("subdir").to_string_lossy().into(),
+                None,
+            ),
+            (
+                "regular",
+                work.join("ok.txt").to_string_lossy().into(),
+                None,
+            ),
+            (
+                "dotfile",
+                work.join(".hidden").to_string_lossy().into(),
+                None,
+            ),
+            (
+                "secret_file",
+                work.join(".env").to_string_lossy().into(),
+                None,
+            ),
             (
                 "missing_target",
                 "ok.txt".into(),
@@ -1124,11 +1140,7 @@ mod tests {
                 None,
             ));
             cases.push(("system_path", "/etc/hosts".into(), None));
-            cases.push((
-                "system_non_regular",
-                "/dev/null".into(),
-                None,
-            ));
+            cases.push(("system_non_regular", "/dev/null".into(), None));
         }
 
         for (label, path, target) in cases {
@@ -1180,7 +1192,10 @@ mod tests {
 
     #[test]
     fn mime_detection_uses_magic_and_extension_closed_list() {
-        assert_eq!(detect_mime(Path::new("a.pdf"), b"%PDF-1.7"), "application/pdf");
+        assert_eq!(
+            detect_mime(Path::new("a.pdf"), b"%PDF-1.7"),
+            "application/pdf"
+        );
         assert_eq!(
             detect_mime(Path::new("renamed.txt"), b"%PDF-1.7"),
             "application/pdf"
