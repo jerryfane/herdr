@@ -395,9 +395,60 @@ impl AppendScanner {
 }
 
 #[derive(Debug)]
-pub(super) struct SessionIndex {
+pub(super) struct ScannedIndex<T> {
     path: PathBuf,
     scanner: AppendScanner,
+    inner: T,
+}
+
+impl<T> ScannedIndex<T> {
+    pub(super) fn with_target(path: PathBuf, inner: T) -> Self {
+        Self {
+            path,
+            scanner: AppendScanner::default(),
+            inner,
+        }
+    }
+
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl<T: AppendScanTarget> ScannedIndex<T> {
+    /// Catch up with the file: tail what was appended, or rebuild from scratch
+    /// when the file was replaced, truncated or rewritten under the index.
+    pub(super) fn refresh(&mut self) -> std::io::Result<File> {
+        self.refresh_with_after_scan_hook(|| {})
+    }
+
+    pub(super) fn refresh_with_after_scan_hook(
+        &mut self,
+        after_scan: impl FnOnce(),
+    ) -> std::io::Result<File> {
+        self.scanner
+            .refresh(&self.path, &mut self.inner, after_scan)
+    }
+}
+
+impl<T> std::ops::Deref for ScannedIndex<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.inner
+    }
+}
+
+impl<T> std::ops::DerefMut for ScannedIndex<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.inner
+    }
+}
+
+pub(super) type SessionIndex = ScannedIndex<SessionRecords>;
+
+#[derive(Debug)]
+pub(super) struct SessionRecords {
     pub(super) session_id: Option<String>,
     pub(super) records: Vec<Record>,
     by_id: HashMap<Box<str>, u32>,
@@ -524,33 +575,23 @@ fn wait_settles_task(body: &[u8]) -> bool {
     super::subagents::has_terminal_wait_job(body)
 }
 
-impl AppendScanTarget for SessionIndex {
-    fn last_record_intact(&self, file: &mut File) -> std::io::Result<bool> {
-        Self::last_record_intact(self, file)
+impl SessionIndex {
+    pub(super) fn new(path: &Path) -> Self {
+        ScannedIndex::with_target(path.to_path_buf(), SessionRecords::new(false))
     }
 
-    fn reset(&mut self) {
-        *self = Self::new(&self.path);
-    }
-
-    fn index_line(&mut self, offset: u64, body: &[u8]) {
-        Self::index_line(self, offset, body);
-    }
-
-    fn finish_scan(&mut self, before_records: usize) {
-        self.extend_branch(before_records);
-    }
-
-    fn record_count(&self) -> usize {
-        self.records.len()
+    /// The index of one archive part of `session`, a file that is complete.
+    pub(super) fn of_part(session: &Path, mut file: File) -> std::io::Result<Self> {
+        let mut index = ScannedIndex::with_target(session.to_path_buf(), SessionRecords::new(true));
+        index.scanner.scan(&mut file, &mut index.inner)?;
+        index.inner.records.shrink_to_fit();
+        Ok(index)
     }
 }
 
-impl SessionIndex {
-    pub(super) fn new(path: &Path) -> Self {
+impl SessionRecords {
+    fn new(is_part: bool) -> Self {
         Self {
-            path: path.to_path_buf(),
-            scanner: AppendScanner::default(),
             session_id: None,
             records: Vec::new(),
             by_id: HashMap::new(),
@@ -558,7 +599,7 @@ impl SessionIndex {
             suggestions: HashMap::new(),
             suggestion_states: HashMap::new(),
             segments: Vec::new(),
-            is_part: false,
+            is_part,
             orphans: HashMap::new(),
             image_replies: Vec::new(),
             malformed: 0,
@@ -570,15 +611,6 @@ impl SessionIndex {
             subagent_cache: RefCell::new(SubagentIndexCache::default()),
             history_recap_cache: RefCell::new(None),
         }
-    }
-
-    /// The index of one archive part of `session`, a file that is complete.
-    pub(super) fn of_part(session: &Path, mut file: File) -> std::io::Result<Self> {
-        let mut index = Self::new(session);
-        index.is_part = true;
-        AppendScanner::default().scan(&mut file, &mut index)?;
-        index.records.shrink_to_fit();
-        Ok(index)
     }
 
     /// The newest record of entry `id`.
@@ -597,10 +629,6 @@ impl SessionIndex {
     }
 
     /// The visible active branch: record indices in file order.
-    pub(super) fn path(&self) -> &Path {
-        &self.path
-    }
-
     pub(super) fn branch(&self) -> &[u32] {
         &self.branch[self.branch_start..]
     }
@@ -648,29 +676,9 @@ impl SessionIndex {
     pub(super) fn suggestion_states(&self, id: &str) -> &[u32] {
         self.suggestion_states.get(id).map_or(&[], Vec::as_slice)
     }
+}
 
-    /// Catch up with the file: tail what was appended, or rebuild from scratch
-    /// when the file was replaced, truncated or rewritten under the index.
-    pub(super) fn refresh(&mut self) -> std::io::Result<File> {
-        self.refresh_inner(|| {})
-    }
-
-    #[cfg(test)]
-    pub(super) fn refresh_with_after_scan_hook(
-        &mut self,
-        after_scan: impl FnOnce(),
-    ) -> std::io::Result<File> {
-        self.refresh_inner(after_scan)
-    }
-
-    fn refresh_inner(&mut self, after_scan: impl FnOnce()) -> std::io::Result<File> {
-        let path = self.path.clone();
-        let mut scanner = std::mem::take(&mut self.scanner);
-        let result = scanner.refresh(&path, self, after_scan);
-        self.scanner = scanner;
-        result
-    }
-
+impl AppendScanTarget for SessionRecords {
     /// Whether the newest indexed line still holds the entry indexed there.
     fn last_record_intact(&self, file: &mut File) -> std::io::Result<bool> {
         let Some(last) = self.records.last() else {
@@ -693,6 +701,10 @@ impl SessionIndex {
             .ok()
             .and_then(|head| head.id.map(|id| *id == *last.id))
             .unwrap_or(false))
+    }
+
+    fn reset(&mut self) {
+        *self = Self::new(self.is_part);
     }
 
     fn index_line(&mut self, offset: u64, body: &[u8]) {
@@ -861,6 +873,16 @@ impl SessionIndex {
         });
     }
 
+    fn finish_scan(&mut self, before_records: usize) {
+        self.extend_branch(before_records);
+    }
+
+    fn record_count(&self) -> usize {
+        self.records.len()
+    }
+}
+
+impl SessionRecords {
     /// The active branch is the parent chain of the newest entry. Appends
     /// usually continue it; a rewind or `/tree` jump starts a new chain.
     fn extend_branch(&mut self, first_new: usize) {
