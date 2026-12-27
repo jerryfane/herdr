@@ -168,8 +168,8 @@ static TEST_SITE_PORTS: LazyLock<Mutex<std::collections::HashSet<u16>>> =
 
 /// A listener that stands for a site of another process.
 #[cfg(test)]
-pub(crate) fn test_site_listener() -> TcpListener {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind a pretend site");
+pub(crate) fn test_site_listener() -> std::net::TcpListener {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a pretend site");
     let port = listener.local_addr().unwrap().port();
     TEST_SITE_PORTS.lock().unwrap().insert(port);
     listener
