@@ -889,6 +889,10 @@ impl RunSlot {
     }
 }
 
+/// What a viewer is told about an export that failed. Guests read it too, so
+/// the cause (gitmoot's own words, a path on this host) goes to the log only.
+const EXPORT_FAILED: &str = "it could not be loaded";
+
 /// What a run's last export found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Exported {
@@ -900,8 +904,8 @@ enum Exported {
     /// gitmoot confirmed the run has no conversation.
     Absent,
     /// gitmoot could not export it (a timeout, an error): tried again. No
-    /// file unless an earlier export wrote one.
-    Failed(String),
+    /// file unless an earlier export wrote one. Holds what viewers are told.
+    Failed(&'static str),
 }
 
 /// One run's export. `Pending` always runs with `exporting` set.
@@ -1009,7 +1013,7 @@ impl Drop for ExportGuard<'_> {
         }
         if let Some(slot) = exports.slots.get_mut(&self.id) {
             if slot.exported == Exported::Pending {
-                slot.exported = Exported::Failed("export aborted".to_owned());
+                slot.exported = Exported::Failed(EXPORT_FAILED);
             }
             slot.attempted_finished = self.finished;
             slot.attempted_updated_ms = self.run_updated_ms;
@@ -1395,7 +1399,7 @@ impl Gitmoot {
                 // `gitmoot run transcript` process runs at a time.
                 let Some(left) = wait_deadline.checked_duration_since(now) else {
                     return Err(TranscriptError::ReviewUnavailable(
-                        "other review conversations are loading; try again shortly".to_owned(),
+                        "other review conversations are loading; try again shortly",
                     ));
                 };
                 let (guard, timeout) = self
@@ -1405,7 +1409,7 @@ impl Gitmoot {
                 exports = guard;
                 if timeout.timed_out() {
                     return Err(TranscriptError::ReviewUnavailable(
-                        "other review conversations are loading; try again shortly".to_owned(),
+                        "other review conversations are loading; try again shortly",
                     ));
                 }
                 continue;
@@ -1445,19 +1449,19 @@ impl Gitmoot {
         let busy = exports.in_flight.is_some();
         let Some(slot) = exports.slots.get_mut(id) else {
             return Err(TranscriptError::ReviewUnavailable(
-                "the review's conversation was dropped; try again".to_owned(),
+                "the review's conversation was dropped; try again",
             ));
         };
         slot.used = now;
         let outcome = match &slot.exported {
-            Exported::Pending => Err("the review's conversation is still loading".to_owned()),
-            Exported::Failed(error) => Err(error.clone()),
-            Exported::Absent => Err("this review has no conversation".to_owned()),
+            Exported::Pending => Err("the review's conversation is still loading"),
+            Exported::Failed(reason) => Err(*reason),
+            Exported::Absent => Err("this review has no conversation"),
             Exported::Written { .. } if slot.empty_finished() => {
-                Err("this review ended without a conversation".to_owned())
+                Err("this review ended without a conversation")
             }
             Exported::Written { .. } if !path.is_file() => {
-                Err("the review's conversation file is missing; try again".to_owned())
+                Err("the review's conversation file is missing; try again")
             }
             Exported::Written { .. } => Ok(path),
         };
@@ -1486,14 +1490,14 @@ impl Gitmoot {
             this.export(&run, finished, run_updated_ms);
         });
         if let Err(error) = spawned {
-            tracing::debug!(%error, "gitmoot review: could not start the exporter");
+            tracing::warn!(run = id, %error, "gitmoot review: could not start the exporter");
             let mut exports = lock(&self.exports);
             if exports.in_flight.as_deref() == Some(id) {
                 exports.in_flight = None;
             }
             if let Some(slot) = exports.slots.get_mut(id) {
                 if slot.exported == Exported::Pending {
-                    slot.exported = Exported::Failed("could not start the exporter".to_owned());
+                    slot.exported = Exported::Failed(EXPORT_FAILED);
                 }
                 slot.attempted_finished = finished;
                 slot.attempted_updated_ms = run_updated_ms;
@@ -1541,14 +1545,15 @@ impl Gitmoot {
             {
                 Exported::Absent
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                Exported::Failed("gitmoot is not installed".to_owned())
+            Err(error) => {
+                tracing::warn!(run = id, %error, "gitmoot review: export failed");
+                Exported::Failed(if error.kind() == io::ErrorKind::NotFound {
+                    "gitmoot is not installed"
+                } else {
+                    EXPORT_FAILED
+                })
             }
-            Err(error) => Exported::Failed(error.to_string()),
         };
-        if let Exported::Failed(error) = &exported {
-            tracing::debug!(run = id, %error, "gitmoot review: export failed");
-        }
         let now = Instant::now();
         let mut exports = lock(&self.exports);
         let slot = exports.slots.entry(id.to_owned()).or_insert(ExportSlot {
@@ -1621,7 +1626,13 @@ impl Gitmoot {
                 .is_some_and(|slot| slot.exported == written);
         if !unchanged {
             if let Err(error) = self.write_export(&path, &content) {
-                return Exported::Failed(format!("could not write {}: {error}", path.display()));
+                tracing::warn!(
+                    run = id,
+                    path = %path.display(),
+                    %error,
+                    "gitmoot review: could not write the conversation"
+                );
+                return Exported::Failed(EXPORT_FAILED);
             }
         }
         written
@@ -3717,7 +3728,7 @@ fn export_review_page(
     let answer = gitmoot.answer(run_id);
     if answer == Answer::Missing {
         return Err(TranscriptError::ReviewUnavailable(
-            "gitmoot is not installed".to_owned(),
+            "gitmoot is not installed",
         ));
     }
     let file = gitmoot.session_file(run_id, answer.finished(), answer.updated_ms())?;
@@ -3760,7 +3771,7 @@ pub(super) fn checked_review_contains_reply_image_with(
     let answer = gitmoot.answer(run_id);
     if answer == Answer::Missing {
         return Err(TranscriptError::ReviewUnavailable(
-            "gitmoot is not installed".to_owned(),
+            "gitmoot is not installed",
         ));
     }
     let file = gitmoot.session_file(run_id, answer.finished(), answer.updated_ms())?;
@@ -4997,6 +5008,70 @@ mod tests {
             show: show(state, json!({})),
             exports: Mutex::new(exports),
         })
+    }
+
+    /// Guests read a review's error too: what gitmoot printed and where herdr
+    /// keeps the conversation stay in this host's log.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_export_tells_the_cause_to_the_log_and_not_to_the_viewer() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        const TOLD: &str =
+            "the gitmoot review's conversation is unavailable: it could not be loaded";
+        let mut session = Fixture::new("review-error-text");
+        session.user("review it");
+        request(&mut session, "c1", "run-a");
+        let dir = std::env::temp_dir().join(format!(
+            "herdr-gitmoot-error-text-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let answer = dir.join("show.json");
+        std::fs::write(&answer, show("succeeded", json!({})).to_string()).unwrap();
+        // Finds the run, then fails its transcript the way gitmoot does.
+        let script = dir.join("gitmoot");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\n[ \"$2\" = show ] && exec cat '{}'\n\
+                 echo 'open /home/owner/private/runs.db: disk is full' >&2\nexit 1\n",
+                answer.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let refused = gitmoot(Box::new(Cli(script)), "error-text-refused");
+        // An export that arrives and cannot be kept: a file sits where its
+        // directory belongs.
+        let (runner, _) = fake(
+            &[("run-a", show("succeeded", json!({})))],
+            &message("verdict"),
+        );
+        let unwritable = gitmoot(runner, "error-text-unwritable");
+        std::fs::write(&unwritable.dir, "").unwrap();
+
+        let unwritable_path = unwritable.export_path("run-a").display().to_string();
+        for (gitmoot, cause) in [
+            (&refused, "open /home/owner/private/runs.db: disk is full"),
+            (&unwritable, unwritable_path.as_str()),
+        ] {
+            let log = dir.join("log");
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(Arc::new(std::fs::File::create(&log).unwrap()))
+                .with_ansi(false)
+                .finish();
+            let page = tracing::subscriber::with_default(subscriber, || {
+                review_page_with(gitmoot, &session.path, "run-a", &PageRequest::default(), 50)
+            });
+            assert_eq!(page.unwrap_err().message(), TOLD);
+            let log = std::fs::read_to_string(&log).unwrap();
+            assert!(log.contains(cause), "{log}");
+        }
+        let _ = std::fs::remove_dir_all(&refused.dir);
+        let _ = std::fs::remove_file(&unwritable.dir);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

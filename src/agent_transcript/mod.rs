@@ -219,8 +219,8 @@ pub(crate) enum TranscriptError {
     /// The session requested no gitmoot review with that run id.
     ReviewNotFound,
     /// gitmoot is not installed, or the review's conversation could not be
-    /// exported.
-    ReviewUnavailable(String),
+    /// exported. Guests read the reason, so it is fixed text.
+    ReviewUnavailable(&'static str),
 }
 
 impl TranscriptError {
