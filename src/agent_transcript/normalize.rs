@@ -20,7 +20,7 @@ pub(super) const THINKING_LEVELS: &[&str] = &["minimal", "low", "medium", "high"
 /// (`crate::guest::store`), so a transcript can tell guests from the owner.
 const GUEST_PROMPT_MARKER: &str = " (via HerdrUp): ";
 /// Arguments that say what a tool acted on, in the order worth showing.
-const DETAIL_KEYS: &[&str] = &[
+pub(super) const DETAIL_KEYS: &[&str] = &[
     "command", "path", "file", "pattern", "url", "query", "target", "task",
 ];
 

@@ -79,12 +79,8 @@ pub(crate) enum TranscriptKind {
         #[cfg(test)]
         direct_path: Option<PathBuf>,
     },
-    Claude {
-        reported_session_id: Option<String>,
-        reported_session_path: Option<PathBuf>,
-        config_dirs: Vec<PathBuf>,
-    },
-    Codex {
+    External {
+        format: agent_transcript::external::ExternalFormat,
         reported_session_id: Option<String>,
         reported_session_path: Option<PathBuf>,
         config_dirs: Vec<PathBuf>,
@@ -161,40 +157,21 @@ impl TranscriptSource {
                 )?;
                 agent_transcript::agy::read_page(&path, request).map_err(TranscriptReadError::Read)
             }
-            TranscriptKind::Claude {
+            TranscriptKind::External {
+                format,
                 reported_session_id,
                 reported_session_path,
                 config_dirs,
             } => {
                 let path = agent_transcript::external::resolve_session_path(
-                    agent_transcript::external::ExternalFormat::Claude,
+                    *format,
                     reported_session_id.as_deref(),
                     reported_session_path.as_deref(),
                     config_dirs,
                 )
                 .ok_or(TranscriptReadError::NoConversation)?;
                 agent_transcript::external::read_page(
-                    agent_transcript::external::ExternalFormat::Claude,
-                    &path,
-                    reported_session_id.as_deref(),
-                    request,
-                )
-                .map_err(TranscriptReadError::Read)
-            }
-            TranscriptKind::Codex {
-                reported_session_id,
-                reported_session_path,
-                config_dirs,
-            } => {
-                let path = agent_transcript::external::resolve_session_path(
-                    agent_transcript::external::ExternalFormat::Codex,
-                    reported_session_id.as_deref(),
-                    reported_session_path.as_deref(),
-                    config_dirs,
-                )
-                .ok_or(TranscriptReadError::NoConversation)?;
-                agent_transcript::external::read_page(
-                    agent_transcript::external::ExternalFormat::Codex,
+                    *format,
                     &path,
                     reported_session_id.as_deref(),
                     request,
@@ -233,45 +210,21 @@ impl TranscriptSource {
                 agent_transcript::agy::contains_reply_image(&path, scope, target_path)
                     .map_err(TranscriptReadError::Read)
             }
-            TranscriptKind::Claude {
+            TranscriptKind::External {
+                format,
                 reported_session_id,
                 reported_session_path,
                 config_dirs,
             } => {
                 let path = agent_transcript::external::resolve_session_path(
-                    agent_transcript::external::ExternalFormat::Claude,
+                    *format,
                     reported_session_id.as_deref(),
                     reported_session_path.as_deref(),
                     config_dirs,
                 )
                 .ok_or(TranscriptReadError::NoConversation)?;
-                agent_transcript::external::contains_reply_image(
-                    agent_transcript::external::ExternalFormat::Claude,
-                    &path,
-                    scope,
-                    target_path,
-                )
-                .map_err(TranscriptReadError::Read)
-            }
-            TranscriptKind::Codex {
-                reported_session_id,
-                reported_session_path,
-                config_dirs,
-            } => {
-                let path = agent_transcript::external::resolve_session_path(
-                    agent_transcript::external::ExternalFormat::Codex,
-                    reported_session_id.as_deref(),
-                    reported_session_path.as_deref(),
-                    config_dirs,
-                )
-                .ok_or(TranscriptReadError::NoConversation)?;
-                agent_transcript::external::contains_reply_image(
-                    agent_transcript::external::ExternalFormat::Codex,
-                    &path,
-                    scope,
-                    target_path,
-                )
-                .map_err(TranscriptReadError::Read)
+                agent_transcript::external::contains_reply_image(*format, &path, scope, target_path)
+                    .map_err(TranscriptReadError::Read)
             }
         }
     }
@@ -322,16 +275,11 @@ impl App {
                 .clone()
                 .or_else(|| info.agent.clone())
                 .unwrap_or_else(|| "agy".into()),
-            TranscriptKind::Claude { .. } => info
+            TranscriptKind::External { format, .. } => info
                 .name
                 .clone()
                 .or_else(|| info.agent.clone())
-                .unwrap_or_else(|| "claude".into()),
-            TranscriptKind::Codex { .. } => info
-                .name
-                .clone()
-                .or_else(|| info.agent.clone())
-                .unwrap_or_else(|| "codex".into()),
+                .unwrap_or_else(|| format.harness_name().into()),
         };
         Ok(TranscriptSource {
             kind,
@@ -361,7 +309,16 @@ impl App {
                         .ok_or("the agent has not reported a session file")?;
                     return Ok(TranscriptKind::Omp { path });
                 }
-                Some(crate::detect::Agent::Claude) => {
+                Some(agent_kind @ (crate::detect::Agent::Claude | crate::detect::Agent::Codex)) => {
+                    let format = match agent_kind {
+                        crate::detect::Agent::Claude => {
+                            agent_transcript::external::ExternalFormat::Claude
+                        }
+                        crate::detect::Agent::Codex => {
+                            agent_transcript::external::ExternalFormat::Codex
+                        }
+                        _ => unreachable!(),
+                    };
                     let reported_session_id = (session_ref.kind
                         == crate::agent_resume::AgentSessionRefKind::Id)
                         .then(|| session_ref.value.clone());
@@ -372,32 +329,11 @@ impl App {
                     }
                     let config_dirs = self.external_transcript_config_dirs(
                         terminal,
-                        "claude",
-                        "CLAUDE_CONFIG_DIR",
-                        ".claude",
+                        format.harness_name(),
+                        format.default_config_subdir(),
                     );
-                    return Ok(TranscriptKind::Claude {
-                        reported_session_id,
-                        reported_session_path,
-                        config_dirs,
-                    });
-                }
-                Some(crate::detect::Agent::Codex) => {
-                    let reported_session_id = (session_ref.kind
-                        == crate::agent_resume::AgentSessionRefKind::Id)
-                        .then(|| session_ref.value.clone());
-                    let reported_session_path =
-                        reported_session_path(terminal, source, agent, session_ref);
-                    if reported_session_id.is_none() && reported_session_path.is_none() {
-                        return Err("the agent has not reported a session");
-                    }
-                    let config_dirs = self.external_transcript_config_dirs(
-                        terminal,
-                        "codex",
-                        "CODEX_HOME",
-                        ".codex",
-                    );
-                    return Ok(TranscriptKind::Codex {
+                    return Ok(TranscriptKind::External {
+                        format,
                         reported_session_id,
                         reported_session_path,
                         config_dirs,
@@ -450,7 +386,6 @@ impl App {
         &self,
         terminal: &crate::terminal::TerminalState,
         account_kind: &str,
-        env_var: &str,
         default_subdir: &str,
     ) -> Vec<PathBuf> {
         let mut dirs = Vec::new();
@@ -468,14 +403,16 @@ impl App {
                 push_unique(PathBuf::from(&account.config_dir));
             }
         }
-        for (key, value) in &terminal.pending_launch_env {
-            if key == env_var {
-                push_unique(PathBuf::from(value));
+        if let Some(env_var) = crate::config::env_var_for_kind(account_kind) {
+            for (key, value) in &terminal.pending_launch_env {
+                if key == env_var {
+                    push_unique(PathBuf::from(value));
+                }
             }
-        }
-        if let Ok(value) = std::env::var(env_var) {
-            if !value.trim().is_empty() {
-                push_unique(PathBuf::from(value));
+            if let Ok(value) = std::env::var(env_var) {
+                if !value.trim().is_empty() {
+                    push_unique(PathBuf::from(value));
+                }
             }
         }
         if let Some(home) = std::env::var_os("HOME")
@@ -1615,7 +1552,8 @@ mod tests {
         }
 
         let ok_claude = TranscriptSource {
-            kind: TranscriptKind::Claude {
+            kind: TranscriptKind::External {
+                format: agent_transcript::external::ExternalFormat::Claude,
                 reported_session_id: Some("claude-s1".into()),
                 reported_session_path: Some(claude_path.clone()),
                 config_dirs: Vec::new(),
@@ -1631,7 +1569,8 @@ mod tests {
         assert_eq!(reply["result"]["entries"][1]["text"], "hello from claude");
 
         let wrong_claude = TranscriptSource {
-            kind: TranscriptKind::Claude {
+            kind: TranscriptKind::External {
+                format: agent_transcript::external::ExternalFormat::Claude,
                 reported_session_id: Some("different-session".into()),
                 reported_session_path: Some(claude_path),
                 config_dirs: Vec::new(),
@@ -1674,7 +1613,8 @@ mod tests {
         }
 
         let ok_codex = TranscriptSource {
-            kind: TranscriptKind::Codex {
+            kind: TranscriptKind::External {
+                format: agent_transcript::external::ExternalFormat::Codex,
                 reported_session_id: Some("codex-s1".into()),
                 reported_session_path: Some(codex_path.clone()),
                 config_dirs: Vec::new(),
@@ -1690,7 +1630,8 @@ mod tests {
         assert_eq!(reply["result"]["entries"][1]["text"], "hello from codex");
 
         let wrong_codex = TranscriptSource {
-            kind: TranscriptKind::Codex {
+            kind: TranscriptKind::External {
+                format: agent_transcript::external::ExternalFormat::Codex,
                 reported_session_id: Some("other-codex".into()),
                 reported_session_path: Some(codex_path),
                 config_dirs: Vec::new(),
