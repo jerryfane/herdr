@@ -6150,6 +6150,15 @@ fn omp_new_session_in_agent_with_prior_turns_returns_empty_page_and_relocation_k
     terminal.set_detected_state(Some(crate::detect::Agent::Omp), AgentState::Idle);
     let old_ref = AgentSessionRef::path(old_path.display().to_string()).unwrap();
 
+    // The server takes work reports only for a session the agent has named.
+    terminal.set_agent_session_ref_for_session_start(
+        "herdr:omp".into(),
+        "omp".into(),
+        Some(old_ref.clone()),
+        Some(1),
+        Some("startup".into()),
+    );
+
     // Agent runs multiple turns on old_path: turn end marks old_path as having content.
     assert!(terminal
         .set_hook_authority_with_session_ref(
@@ -6158,7 +6167,7 @@ fn omp_new_session_in_agent_with_prior_turns_returns_empty_page_and_relocation_k
             AgentState::Working,
             None,
             Some(old_ref.clone()),
-            Some(1),
+            Some(2),
         )
         .is_some());
     assert!(!terminal.omp_session_known_to_have_content(&old_path));
@@ -6169,7 +6178,7 @@ fn omp_new_session_in_agent_with_prior_turns_returns_empty_page_and_relocation_k
             AgentState::Idle,
             None,
             Some(old_ref.clone()),
-            Some(2),
+            Some(3),
         )
         .is_some());
     assert!(terminal.omp_session_known_to_have_content(&old_path));
@@ -6186,7 +6195,7 @@ fn omp_new_session_in_agent_with_prior_turns_returns_empty_page_and_relocation_k
         "herdr:omp".into(),
         "omp".into(),
         Some(new_ref),
-        Some(3),
+        Some(4),
         Some("new".into()),
     );
     assert!(!terminal.omp_session_known_to_have_content(&new_path));
