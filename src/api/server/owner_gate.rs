@@ -36,6 +36,8 @@ const PROMPT_MAX_BYTES: usize = 32 * 1024;
 const READ_MAX_LINES: u32 = 1000;
 /// A connection with no request for this long ends, as for guests.
 const SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Finite dispatch timeout for `fs.stat_file` / `fs.read_range`.
+const FS_RANGE_DISPATCH_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Methods either scope may call.
 const CHAT: &[&str] = &[
@@ -398,12 +400,15 @@ fn chat_agent(api_tx: &ApiRequestSender, target: &str) -> Option<Probe> {
 }
 
 /// Chat-scope methods that need the target agent's process running: the pane
-/// methods, which reach the terminal, and the Topics switch, which relaunches
-/// the agent in its pane. Without a running agent the pane is a shell, which
-/// chat scope never touches.
+/// methods, which reach the terminal, `site.*` methods, which proxy loopback
+/// listeners owned by that pane, and the Topics switch, which relaunches the
+/// agent in its pane. Without a running agent the pane is a shell, which chat
+/// scope never touches.
 fn needs_running_agent(method: &Method) -> bool {
+    let name = crate::api::api_method_name(method);
     matches!(method, Method::AgentTopicsSetEnabled(_))
-        || crate::api::api_method_name(method).starts_with("pane.")
+        || name.starts_with("pane.")
+        || name.starts_with("site.")
 }
 
 /// Answers one request. `Ok(true)` when the session must not read another
@@ -744,14 +749,43 @@ fn serve_request(
             write_text_line_allow_disconnect(stream, &response)?;
             Ok(false)
         }
+        Method::FsStatFile(mut params) => {
+            params.principal_key = Some(format!("owner:{}", owner.grant_id));
+            let response = super::dispatch_to_app_with_timeout(
+                Request {
+                    id,
+                    method: Method::FsStatFile(params),
+                },
+                api_tx,
+                Some(FS_RANGE_DISPATCH_TIMEOUT),
+            );
+            write_text_line_allow_disconnect(stream, &response)?;
+            Ok(false)
+        }
+        Method::FsReadRange(mut params) => {
+            params.principal_key = Some(format!("owner:{}", owner.grant_id));
+            let response = super::dispatch_to_app_with_timeout(
+                Request {
+                    id,
+                    method: Method::FsReadRange(params),
+                },
+                api_tx,
+                Some(FS_RANGE_DISPATCH_TIMEOUT),
+            );
+            write_text_line_allow_disconnect(stream, &response)?;
+            Ok(false)
+        }
         Method::SiteHttpStream(params) => {
+            let guard = StreamGuard {
+                agent_terminal: chat_probe
+                    .and_then(|probe| probe.agent)
+                    .map(|agent| agent.terminal_id),
+                ..guard
+            };
             let mut stream_guard = |now: bool| {
-                guard.check(now).map(|_| {
-                    (
-                        "owner_not_granted".to_string(),
-                        "owner browser access ended".to_string(),
-                    )
-                })
+                guard
+                    .check_code(now)
+                    .map(|code| (code.to_string(), owner_guard_message(code).to_string()))
             };
             super::site_proxy::serve_site_http_stream_ref(
                 stream,
@@ -764,13 +798,16 @@ fn serve_request(
             Ok(true)
         }
         Method::SiteWsOpen(params) => {
+            let guard = StreamGuard {
+                agent_terminal: chat_probe
+                    .and_then(|probe| probe.agent)
+                    .map(|agent| agent.terminal_id),
+                ..guard
+            };
             let mut stream_guard = |now: bool| {
-                guard.check(now).map(|_| {
-                    (
-                        "owner_not_granted".to_string(),
-                        "owner browser access ended".to_string(),
-                    )
-                })
+                guard
+                    .check_code(now)
+                    .map(|code| (code.to_string(), owner_guard_message(code).to_string()))
             };
             super::site_proxy::serve_site_ws_ref(
                 stream,
@@ -817,13 +854,19 @@ struct StreamGuard<'a> {
     last_check: Mutex<Instant>,
 }
 
+fn owner_guard_message(code: &str) -> &'static str {
+    match code {
+        "owner_paused" => "agent is not running",
+        "owner_scope_changed" => "owner browser scope changed",
+        _ => "owner browser access ended",
+    }
+}
+
 impl StreamGuard<'_> {
-    /// The line that ends the stream, or `None` while it may go on. `now`:
-    /// check everything at once (before a frame is typed, or the watched
-    /// runtime ended) instead of at most every [`WATCH_INTERVAL`].
-    fn check(&self, now: bool) -> Option<String> {
+    /// The error code that ends the stream, or `None` while it may go on.
+    fn check_code(&self, now: bool) -> Option<&'static str> {
         if self.owner.live().revoked() {
-            return Some(owner_error(&self.id, "owner_not_granted"));
+            return Some("owner_not_granted");
         }
         {
             let mut last_check = self
@@ -836,9 +879,9 @@ impl StreamGuard<'_> {
             *last_check = Instant::now();
         }
         match self.owner.current(now_ms()) {
-            Err(code) => return Some(owner_error(&self.id, code)),
+            Err(code) => return Some(code),
             Ok(scope) if scope != self.scope => {
-                return Some(owner_error(&self.id, "owner_scope_changed"));
+                return Some("owner_scope_changed");
             }
             Ok(_) => {}
         }
@@ -846,7 +889,14 @@ impl StreamGuard<'_> {
         let agent_running = probe_target(self.api_tx, Some(terminal), None).is_ok_and(|probe| {
             probe.running && probe.agent.is_some_and(|agent| agent.machine_id.is_none())
         });
-        (!agent_running).then(|| owner_error(&self.id, "owner_paused"))
+        (!agent_running).then_some("owner_paused")
+    }
+
+    /// The line that ends the stream, or `None` while it may go on. `now`:
+    /// check everything at once (before a frame is typed, or the watched
+    /// runtime ended) instead of at most every [`WATCH_INTERVAL`].
+    fn check(&self, now: bool) -> Option<String> {
+        self.check_code(now).map(|code| owner_error(&self.id, code))
     }
 }
 

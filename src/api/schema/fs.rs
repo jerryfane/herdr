@@ -54,6 +54,12 @@ pub struct FsStatFileParams {
     #[serde(skip)]
     #[schemars(skip)]
     pub(crate) root_bound: Option<std::path::PathBuf>,
+    /// Internal server-side caller identity (guest id or owner browser grant
+    /// id) used to enforce a per-principal in-flight cap alongside the global
+    /// process cap. Never serialized or accepted from wire clients.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub(crate) principal_key: Option<String>,
 }
 
 /// Parameters for `fs.read_range` — read one bounded byte slice of a regular
@@ -85,4 +91,10 @@ pub struct FsReadRangeParams {
     #[serde(skip)]
     #[schemars(skip)]
     pub(crate) root_bound: Option<std::path::PathBuf>,
+    /// Internal server-side caller identity (guest id or owner browser grant
+    /// id) used to enforce a per-principal in-flight cap alongside the global
+    /// process cap. Never serialized or accepted from wire clients.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub(crate) principal_key: Option<String>,
 }

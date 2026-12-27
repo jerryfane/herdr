@@ -509,6 +509,96 @@ fn resolve_target(guest: &GuestPrincipal, target: &str, api_tx: &ApiRequestSende
     }
 }
 
+/// Finite dispatch timeout for `fs.stat_file` / `fs.read_range` so a hung
+/// filesystem or stalled worker never ties up a guest API thread forever.
+const FS_RANGE_DISPATCH_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[cfg(test)]
+static FS_RANGE_DISPATCH_TIMEOUT_OVERRIDE_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+fn fs_range_dispatch_timeout() -> Duration {
+    #[cfg(test)]
+    {
+        let override_ms =
+            FS_RANGE_DISPATCH_TIMEOUT_OVERRIDE_MS.load(std::sync::atomic::Ordering::Acquire);
+        if override_ms > 0 {
+            return Duration::from_millis(override_ms);
+        }
+    }
+    FS_RANGE_DISPATCH_TIMEOUT
+}
+
+fn check_guest_site_stream_guard(
+    guest: &GuestPrincipal,
+    live: &LiveGuest,
+    api_tx: &ApiRequestSender,
+    method: &'static str,
+    streamed_terminal_id: &str,
+    streamed_agent_name: Option<&str>,
+    last_check: &mut Instant,
+    now: bool,
+) -> Option<(String, String)> {
+    let due = now || last_check.elapsed() >= WATCH_INTERVAL;
+    if due {
+        *last_check = Instant::now();
+    }
+    if live.revoked() || (due && is_revoked(guest, live)) {
+        return Some(("guest_revoked".into(), "guest access revoked".into()));
+    }
+    if !due {
+        return None;
+    }
+    if !guest.shares_sites() {
+        return Some(("guest_forbidden".into(), "site sharing disabled".into()));
+    }
+    if let Some(folder_id) = guest.grant.folder_id() {
+        let state = folder_terminal_state(
+            folder_id,
+            guest.folder_incarnation.as_deref(),
+            streamed_terminal_id,
+            api_tx,
+        );
+        if matches!(state, TargetState::Forbidden) {
+            if is_revoked(guest, live) {
+                return Some(("guest_revoked".into(), "guest access revoked".into()));
+            }
+            guest.audit_for_agent(
+                GuestAuditEvent::Denied,
+                Some(method),
+                None,
+                None,
+                streamed_terminal_id,
+                streamed_agent_name,
+            );
+            return Some(("guest_forbidden".into(), "guest access denied".into()));
+        }
+        if !matches!(state, TargetState::Live(_)) {
+            if is_revoked(guest, live) {
+                return Some(("guest_revoked".into(), "guest access revoked".into()));
+            }
+            guest.audit_for_agent(
+                GuestAuditEvent::Paused,
+                Some(method),
+                None,
+                None,
+                streamed_terminal_id,
+                streamed_agent_name,
+            );
+            return Some(("guest_paused".into(), "agent is not running".into()));
+        }
+        return None;
+    }
+    if !grant_state(guest, api_tx).is_live() {
+        if is_revoked(guest, live) {
+            return Some(("guest_revoked".into(), "guest access revoked".into()));
+        }
+        guest.audit(GuestAuditEvent::Paused, Some(method), None, None);
+        return Some(("guest_paused".into(), "agent is not running".into()));
+    }
+    None
+}
+
 /// Re-check a streamed terminal against live folder membership + incarnation
 /// atomically in ONE app-loop turn on every watch tick. Fails closed
 /// (`Forbidden`) if the folder was deleted/recreated or the agent is no longer
@@ -2528,10 +2618,15 @@ fn serve_request(
                     path: canonical.to_string_lossy().into_owned(),
                     target: None,
                     root_bound: Some(root),
+                    principal_key: Some(format!("guest:{}", guest.guest_id)),
                 }),
             };
-            let response =
-                dispatch_scoped_to_app_with_timeout(request, scope.as_ref(), api_tx, None);
+            let response = dispatch_scoped_to_app_with_timeout(
+                request,
+                scope.as_ref(),
+                api_tx,
+                Some(fs_range_dispatch_timeout()),
+            );
             note_scoped_gate_rejection(&response, guest, method, ends);
             write_text_line_allow_disconnect(
                 stream,
@@ -2601,10 +2696,15 @@ fn serve_request(
                     length: params.length,
                     version: params.version,
                     root_bound: Some(root),
+                    principal_key: Some(format!("guest:{}", guest.guest_id)),
                 }),
             };
-            let response =
-                dispatch_scoped_to_app_with_timeout(request, scope.as_ref(), api_tx, None);
+            let response = dispatch_scoped_to_app_with_timeout(
+                request,
+                scope.as_ref(),
+                api_tx,
+                Some(fs_range_dispatch_timeout()),
+            );
             note_scoped_gate_rejection(&response, guest, method, ends);
             write_text_line_allow_disconnect(
                 stream,
@@ -3489,22 +3589,9 @@ fn serve_request(
             let response = super::site_proxy::handle_site_http(id, params, api_tx);
             write_text_line_allow_disconnect(stream, &response)
         }
-        Method::SiteClose(mut params) if guest.shares_sites() => {
-            let agent = match resolve_target(guest, &params.pane_id, api_tx) {
-                TargetState::Forbidden => return forbidden(stream),
-                TargetState::Paused { .. } | TargetState::Gone => return paused(stream),
-                TargetState::Live(agent) => agent,
-            };
-            if is_revoked(guest, live) {
-                return revoked(stream);
-            }
-            if !guest.shares_sites() {
-                return forbidden(stream);
-            }
-            params.pane_id = agent.pane_id;
-            let response = super::site_proxy::handle_site_close(id, params, event_hub);
-            write_text_line_allow_disconnect(stream, &response)
-        }
+        // Guests may never close a site (cancelling owner tunnels or removing
+        // owner-opened ports is owner-only), even when `share_sites` is true.
+        Method::SiteClose(_) => return forbidden(stream),
         Method::SiteHttpStream(mut params) if guest.shares_sites() => {
             let agent = match resolve_target(guest, &params.pane_id, api_tx) {
                 TargetState::Forbidden => return forbidden(stream),
@@ -3518,20 +3605,21 @@ fn serve_request(
                 return forbidden(stream);
             }
             ends.set(true);
+            let streamed_terminal_id = agent.terminal_id.clone();
+            let streamed_agent_name = agent.name.clone();
             params.pane_id = agent.pane_id;
             let mut last_check = Instant::now();
             let mut stream_guard = |now: bool| -> Option<(String, String)> {
-                let due = now || last_check.elapsed() >= WATCH_INTERVAL;
-                if due {
-                    last_check = Instant::now();
-                }
-                if live.revoked() || (due && is_revoked(guest, live)) {
-                    return Some(("guest_revoked".into(), "guest access revoked".into()));
-                }
-                if due && !guest.shares_sites() {
-                    return Some(("guest_forbidden".into(), "site sharing disabled".into()));
-                }
-                None
+                check_guest_site_stream_guard(
+                    guest,
+                    live,
+                    api_tx,
+                    method,
+                    &streamed_terminal_id,
+                    streamed_agent_name.as_deref(),
+                    &mut last_check,
+                    now,
+                )
             };
             super::site_proxy::serve_site_http_stream_ref(
                 stream,
@@ -3555,20 +3643,21 @@ fn serve_request(
                 return forbidden(stream);
             }
             ends.set(true);
+            let streamed_terminal_id = agent.terminal_id.clone();
+            let streamed_agent_name = agent.name.clone();
             params.pane_id = agent.pane_id;
             let mut last_check = Instant::now();
             let mut stream_guard = |now: bool| -> Option<(String, String)> {
-                let due = now || last_check.elapsed() >= WATCH_INTERVAL;
-                if due {
-                    last_check = Instant::now();
-                }
-                if live.revoked() || (due && is_revoked(guest, live)) {
-                    return Some(("guest_revoked".into(), "guest access revoked".into()));
-                }
-                if due && !guest.shares_sites() {
-                    return Some(("guest_forbidden".into(), "site sharing disabled".into()));
-                }
-                None
+                check_guest_site_stream_guard(
+                    guest,
+                    live,
+                    api_tx,
+                    method,
+                    &streamed_terminal_id,
+                    streamed_agent_name.as_deref(),
+                    &mut last_check,
+                    now,
+                )
             };
             super::site_proxy::serve_site_ws_ref(
                 stream,
@@ -12226,6 +12315,561 @@ pub(super) mod tests {
             woke["result"]["pane"].get("cwd").is_none(),
             "pane.wake must not leak owner cwd to guests: {woke}"
         );
+    }
+
+    #[test]
+    fn attack_guest_fs_range_dispatch_times_out_finitely() {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::atomic::Ordering;
+
+        struct ResetOverride;
+        impl Drop for ResetOverride {
+            fn drop(&mut self) {
+                FS_RANGE_DISPATCH_TIMEOUT_OVERRIDE_MS.store(0, Ordering::Release);
+            }
+        }
+        FS_RANGE_DISPATCH_TIMEOUT_OVERRIDE_MS.store(200, Ordering::Release);
+        let _reset = ResetOverride;
+
+        let dir = TempDir::new("guest-fs-timeout");
+        let work = dir.0.join("proj");
+        std::fs::create_dir_all(&work).unwrap();
+        let file = work.join("hello.txt");
+        std::fs::write(&file, b"hello").unwrap();
+
+        let (api_tx, mut api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let event_hub = EventHub::default();
+        let running = Arc::new(AtomicBool::new(true));
+
+        let invite = crate::guest::store::create_invite(
+            &dir.0,
+            "alice",
+            GuestGrantInfo::agent("term-1".into(), Some("builder".into())),
+            "Owner",
+            "Host",
+            0,
+            3600,
+            false,
+            now_ms(),
+        )
+        .unwrap();
+        let hello = json!({
+            "v": 1,
+            "invite_id": invite.record.invite_id,
+            "secret": invite.secret,
+            "device": "iPhone"
+        });
+        let guest = match crate::guest::admit(
+            dir.0.clone(),
+            &crate::guest::account::Env::PRODUCTION,
+            [7u8; 32],
+            &hello,
+        ) {
+            Admission::Admitted { principal, .. } => principal,
+            Admission::Refused(err) => panic!("refused: {err}"),
+        };
+
+        let work_for_app = work.clone();
+        let mut held_senders = Vec::new();
+        let app_thread = std::thread::spawn(move || {
+            while let Some(incoming) = api_rx.blocking_recv() {
+                match incoming.request.method {
+                    Method::GuestProbe(_) => {
+                        let resp = serde_json::to_string(&SuccessResponse {
+                            id: incoming.request.id,
+                            result: ResponseResult::GuestProbe {
+                                agent: Some(crate::api::schema::AgentInfo {
+                                    pane_id: "w1:p1".into(),
+                                    terminal_id: "term-1".into(),
+                                    workspace_id: "w1".into(),
+                                    workspace_name: "ws".into(),
+                                    tab_id: "t1".into(),
+                                    name: Some("builder".into()),
+                                    agent: Some("omp".into()),
+                                    display_agent: None,
+                                    agent_status: crate::api::schema::AgentStatus::Idle,
+                                    input_pending: false,
+                                    input_prompt_kind: None,
+                                    title: None,
+                                    cwd: Some(work_for_app.to_string_lossy().into_owned()),
+                                    state_labels: std::collections::HashMap::new(),
+                                    machine_id: None,
+                                    archived: false,
+                                    avatar: None,
+                                    hibernated: false,
+                                    hibernated_since_unix_ms: None,
+                                    turn: None,
+                                    turn_epoch: None,
+                                    project_root: Some(work_for_app.to_string_lossy().into_owned()),
+                                }),
+                                pane_id: Some("w1:p1".into()),
+                                running: true,
+                                avatar: None,
+                                folder_denied: false,
+                            },
+                        })
+                        .unwrap();
+                        let _ = incoming.respond_to.send(resp);
+                    }
+                    Method::FsReadRange(_) => {
+                        // Intentionally hold the reply channel open without responding
+                        // to simulate a stalled filesystem/worker.
+                        held_senders.push(incoming.respond_to);
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_api_tx = api_tx.clone();
+        let server_hub = event_hub.clone();
+        let server_running = Arc::clone(&running);
+        let server = std::thread::spawn(move || {
+            let (sock, _) = listener.accept().unwrap();
+            let _ = serve_guest_session(
+                ApiStream::Tcp(sock),
+                Request {
+                    id: "r1".into(),
+                    method: Method::FsReadRange(FsReadRangeParams {
+                        path: "hello.txt".into(),
+                        target: None,
+                        offset: 0,
+                        length: 16,
+                        version: None,
+                        root_bound: None,
+                        principal_key: None,
+                    }),
+                },
+                &guest,
+                &server_api_tx,
+                &server_hub,
+                &server_running,
+            );
+        });
+
+        let mut client = TcpStream::connect(addr).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let started = Instant::now();
+        let mut line = String::new();
+        let mut reader = BufReader::new(&mut client);
+        reader
+            .read_line(&mut line)
+            .expect("guest fs.read_range must time out finitely within 1s");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "guest fs.read_range took too long: {:?}",
+            started.elapsed()
+        );
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply["error"]["code"], "server_unavailable", "{reply}");
+
+        drop(client);
+        drop(api_tx);
+        let _ = server.join();
+        let _ = app_thread.join();
+    }
+
+    #[test]
+    fn attack_guest_with_share_sites_cannot_close_site() {
+        let harness = start("guest-site-close");
+        let guest = harness.admit();
+        let pane_id = harness.pane_ids[0].clone();
+        crate::guest::store::update_share_sites(&harness.dir.0, &guest.guest_id, true).unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let open_resp: Value =
+            serde_json::from_str(&crate::api::server::site_proxy::handle_site_open_port(
+                "open-port".into(),
+                crate::api::schema::SiteOpenPortParams {
+                    pane_id: pane_id.clone(),
+                    port,
+                },
+                &harness.api_tx,
+                &harness.event_hub,
+            ))
+            .unwrap();
+        let site_id = open_resp["result"]["site"]["id"]
+            .as_str()
+            .expect("site_id")
+            .to_string();
+
+        // Guest with share_sites=true must still receive guest_forbidden on site.close.
+        let lines = harness.call(
+            &guest,
+            json!({
+                "id": "sc1",
+                "method": "site.close",
+                "params": {"pane_id": pane_id, "site_id": site_id}
+            }),
+        );
+        assert_eq!(code(&lines), "guest_forbidden", "{lines:?}");
+
+        // The owner's port must still be registered.
+        let list_resp: Value =
+            serde_json::from_str(&crate::api::server::site_proxy::handle_site_list(
+                "list".into(),
+                crate::api::schema::SiteListParams {
+                    target: Some(pane_id.clone()),
+                },
+                &harness.api_tx,
+            ))
+            .unwrap();
+        let still_present = list_resp["result"]["sites"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["id"].as_str() == Some(site_id.as_str()));
+        assert!(
+            still_present,
+            "guest must not remove owner port: {list_resp}"
+        );
+
+        let _ = crate::api::server::site_proxy::handle_site_close(
+            "cleanup".into(),
+            crate::api::schema::SiteCloseParams { pane_id, site_id },
+            &harness.event_hub,
+        );
+        drop(listener);
+    }
+
+    #[test]
+    fn attack_folder_guest_site_http_stream_closes_on_folder_removal() {
+        use std::io::Write as _;
+        use std::net::TcpListener;
+        use std::sync::atomic::Ordering;
+
+        let harness = start("folder-site-stream-remove");
+        let pane_id = harness.pane_ids[0].clone();
+        let term_id = harness.terminal_ids[0].clone();
+
+        // Put terminal 0 into a shared folder.
+        let rev1 = owner(
+            &harness,
+            json!({
+                "id": "g1",
+                "method": "agent.groups.set",
+                "params": {
+                    "revision": 0,
+                    "folders": [{"id": "f1", "name": "Team", "agentIds": [term_id]}],
+                    "stars": []
+                }
+            }),
+        )["result"]["revision"]
+            .as_u64()
+            .unwrap();
+
+        let snapshot =
+            crate::api::server::remote_gate::load_agent_groups_snapshot(&harness.api_tx).unwrap();
+        let incarnation = snapshot.incarnation("f1").unwrap().to_string();
+        let invite = crate::guest::store::create_invite_with_incarnation(
+            &harness.dir.0,
+            "folder-guest",
+            GuestGrantInfo::folder("f1".into(), "Team".into()),
+            Some(incarnation),
+            "Owner",
+            "Host",
+            0,
+            3600,
+            false,
+            now_ms(),
+        )
+        .unwrap();
+        let hello = json!({
+            "v": 1,
+            "invite_id": invite.record.invite_id,
+            "secret": invite.secret,
+            "device": "iPhone"
+        });
+        let guest = match crate::guest::admit_with_groups(
+            harness.dir.0.clone(),
+            &crate::guest::account::Env::PRODUCTION,
+            [9u8; 32],
+            &hello,
+            Some(&snapshot),
+        ) {
+            Admission::Admitted { principal, .. } => principal,
+            Admission::Refused(err) => panic!("refused: {err}"),
+        };
+        crate::guest::store::update_share_sites(&harness.dir.0, &guest.guest_id, true).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop_site = Arc::new(AtomicBool::new(false));
+        let stop_site_bg = Arc::clone(&stop_site);
+        let site_thread = std::thread::spawn(move || {
+            if let Ok((mut conn, _)) = listener.accept() {
+                let mut req_buf = [0u8; 1024];
+                let _ = conn.set_read_timeout(Some(Duration::from_millis(500)));
+                let _ = std::io::Read::read(&mut conn, &mut req_buf);
+                let _ = conn.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: start\n\n",
+                );
+                let _ = conn.flush();
+                while !stop_site_bg.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(80));
+                    if conn.write_all(b"data: tick\n\n").is_err() || conn.flush().is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let open_resp: Value =
+            serde_json::from_str(&crate::api::server::site_proxy::handle_site_open_port(
+                "open-port".into(),
+                crate::api::schema::SiteOpenPortParams {
+                    pane_id: pane_id.clone(),
+                    port,
+                },
+                &harness.api_tx,
+                &harness.event_hub,
+            ))
+            .unwrap();
+        let site_id = open_resp["result"]["site"]["id"]
+            .as_str()
+            .expect("site_id")
+            .to_string();
+
+        let (mut reader, handle) = harness.open(
+            &guest,
+            json!({
+                "id": "fs1",
+                "method": "site.http.stream",
+                "params": {
+                    "pane_id": pane_id,
+                    "site_id": site_id,
+                    "method": "GET",
+                    "path": "/events"
+                }
+            }),
+        );
+        reader
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut ack_line = String::new();
+        reader.read_line(&mut ack_line).unwrap();
+        let ack: Value = serde_json::from_str(&ack_line).unwrap();
+        assert_eq!(ack["result"]["type"], "site_http_stream_opened", "{ack}");
+
+        // Remove the agent from the shared folder while the stream is active.
+        let _ = owner(
+            &harness,
+            json!({
+                "id": "g2",
+                "method": "agent.groups.set",
+                "params": {
+                    "revision": rev1,
+                    "folders": [{"id": "f1", "name": "Team", "agentIds": []}],
+                    "stars": []
+                }
+            }),
+        );
+
+        let mut terminal_error = None;
+        for _ in 0..30 {
+            let mut line = String::new();
+            match reader.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => {
+                    let frame: Value = serde_json::from_str(&line).unwrap();
+                    if frame.get("type").and_then(Value::as_str) == Some("error") {
+                        terminal_error = Some(frame);
+                        break;
+                    }
+                }
+                Err(err) => panic!("timed out waiting for folder-removal close: {err}"),
+            }
+        }
+        let err = terminal_error.expect("site.http.stream must close after folder removal");
+        assert_eq!(err["error"]["code"], "guest_forbidden", "{err}");
+
+        stop_site.store(true, Ordering::Release);
+        let _ = crate::api::server::site_proxy::handle_site_close(
+            "cleanup".into(),
+            crate::api::schema::SiteCloseParams { pane_id, site_id },
+            &harness.event_hub,
+        );
+        drop(reader);
+        handle.join().unwrap();
+        let _ = site_thread.join();
+    }
+
+    #[test]
+    fn attack_single_guest_site_ws_closes_on_agent_pause() {
+        use base64::Engine as _;
+        use std::io::Write as _;
+        use std::net::TcpListener;
+        use std::sync::atomic::Ordering;
+
+        fn test_sha1(data: &[u8]) -> [u8; 20] {
+            let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
+            let bit_len = (data.len() as u64) * 8;
+            let mut msg = data.to_vec();
+            msg.push(0x80);
+            while (msg.len() % 64) != 56 {
+                msg.push(0);
+            }
+            msg.extend_from_slice(&bit_len.to_be_bytes());
+            for chunk in msg.chunks_exact(64) {
+                let mut w = [0u32; 80];
+                for i in 0..16 {
+                    w[i] = u32::from_be_bytes([
+                        chunk[i * 4],
+                        chunk[i * 4 + 1],
+                        chunk[i * 4 + 2],
+                        chunk[i * 4 + 3],
+                    ]);
+                }
+                for i in 16..80 {
+                    w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+                }
+                let [mut a, mut b, mut c, mut d, mut e] = h;
+                for (i, &wi) in w.iter().enumerate() {
+                    let (f, k) = match i {
+                        0..=19 => ((b & c) | ((!b) & d), 0x5A827999),
+                        20..=39 => (b ^ c ^ d, 0x6ED9EBA1),
+                        40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDC),
+                        _ => (b ^ c ^ d, 0xCA62C1D6),
+                    };
+                    let temp = a
+                        .rotate_left(5)
+                        .wrapping_add(f)
+                        .wrapping_add(e)
+                        .wrapping_add(k)
+                        .wrapping_add(wi);
+                    e = d;
+                    d = c;
+                    c = b.rotate_left(30);
+                    b = a;
+                    a = temp;
+                }
+                h[0] = h[0].wrapping_add(a);
+                h[1] = h[1].wrapping_add(b);
+                h[2] = h[2].wrapping_add(c);
+                h[3] = h[3].wrapping_add(d);
+                h[4] = h[4].wrapping_add(e);
+            }
+            let mut out = [0u8; 20];
+            for (i, word) in h.iter().enumerate() {
+                out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+            }
+            out
+        }
+
+        let harness = start("single-guest-site-ws-pause");
+        let guest = harness.admit();
+        let pane_id = harness.pane_ids[0].clone();
+        crate::guest::store::update_share_sites(&harness.dir.0, &guest.guest_id, true).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop_ws = Arc::new(AtomicBool::new(false));
+        let stop_ws_bg = Arc::clone(&stop_ws);
+        let ws_thread = std::thread::spawn(move || {
+            if let Ok((mut conn, _)) = listener.accept() {
+                let mut req_buf = [0u8; 2048];
+                let _ = conn.set_read_timeout(Some(Duration::from_secs(1)));
+                let n = std::io::Read::read(&mut conn, &mut req_buf).unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                let key = req_str
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("sec-websocket-key")
+                            .then(|| v.trim().to_string())
+                    })
+                    .unwrap_or_default();
+                let mut accept_in = key.into_bytes();
+                accept_in.extend_from_slice(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+                let accept =
+                    base64::engine::general_purpose::STANDARD.encode(test_sha1(&accept_in));
+                let resp = format!(
+                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                );
+                let _ = conn.write_all(resp.as_bytes());
+                let _ = conn.flush();
+                while !stop_ws_bg.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        });
+
+        let open_resp: Value =
+            serde_json::from_str(&crate::api::server::site_proxy::handle_site_open_port(
+                "open-port".into(),
+                crate::api::schema::SiteOpenPortParams {
+                    pane_id: pane_id.clone(),
+                    port,
+                },
+                &harness.api_tx,
+                &harness.event_hub,
+            ))
+            .unwrap();
+        let site_id = open_resp["result"]["site"]["id"]
+            .as_str()
+            .expect("site_id")
+            .to_string();
+
+        let (mut reader, handle) = harness.open(
+            &guest,
+            json!({
+                "id": "ws1",
+                "method": "site.ws.open",
+                "params": {
+                    "pane_id": pane_id,
+                    "site_id": site_id,
+                    "path": "/ws"
+                }
+            }),
+        );
+        reader
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut ack_line = String::new();
+        reader.read_line(&mut ack_line).unwrap();
+        let ack: Value = serde_json::from_str(&ack_line).unwrap();
+        assert_eq!(ack["result"]["type"], "site_ws_opened", "{ack}");
+
+        // Agent exits/pauses while the WebSocket tunnel is open.
+        harness.with_granted_terminal(|terminal| {
+            terminal.set_detected_state(None, crate::detect::AgentState::Idle);
+        });
+
+        let mut terminal_error = None;
+        for _ in 0..30 {
+            let mut line = String::new();
+            match reader.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => {
+                    let frame: Value = serde_json::from_str(&line).unwrap();
+                    if frame.get("op").and_then(Value::as_str) == Some("error") {
+                        terminal_error = Some(frame);
+                        break;
+                    }
+                }
+                Err(err) => panic!("timed out waiting for agent-pause WS close: {err}"),
+            }
+        }
+        let err = terminal_error.expect("site.ws.open must emit error frame after agent pause");
+        assert_eq!(err["error"]["code"], "guest_paused", "{err}");
+
+        stop_ws.store(true, Ordering::Release);
+        let _ = crate::api::server::site_proxy::handle_site_close(
+            "cleanup".into(),
+            crate::api::schema::SiteCloseParams { pane_id, site_id },
+            &harness.event_hub,
+        );
+        drop(reader);
+        handle.join().unwrap();
+        let _ = ws_thread.join();
     }
 
     mod background_work;

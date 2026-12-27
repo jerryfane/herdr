@@ -424,6 +424,21 @@ pub(crate) fn advertise_topics_switch(
     })
 }
 
+pub(crate) fn capabilities_for_caller(
+    mut capabilities: Option<ServerCapabilities>,
+    is_federation: bool,
+    is_fenced: bool,
+) -> Option<ServerCapabilities> {
+    if is_federation || is_fenced {
+        if let Some(caps) = capabilities.as_mut() {
+            // `site.*` and `site.list_changed` are never served to federation
+            // peers or fenced callers (SITE-API.md §1).
+            caps.site_proxy = false;
+        }
+    }
+    capabilities
+}
+
 pub(crate) fn default_capabilities() -> Option<ServerCapabilities> {
     Some(ServerCapabilities {
         live_handoff: crate::platform::capabilities().live_handoff,
@@ -2061,11 +2076,13 @@ fn handle_principal_connection_with_input(
     // owner connections are checked, and only while a fence can exist: with the
     // fence off and no fenced pane alive this costs one atomic load.
     let mut fenced_stream_namespace = None;
+    let mut caller_fenced = false;
     if matches!(principal, ConnectionPrincipal::Owner) && crate::fence::api_gate_active() {
         let peer = match &stream {
             ApiStream::Local(local) => crate::platform::local_stream_fence_peer(local),
             ApiStream::Tcp(_) => crate::platform::FencePeer::Unfenced,
         };
+        caller_fenced = matches!(peer, crate::platform::FencePeer::Fenced { .. });
         match fence_gate(&mut request, peer, federation_peers) {
             FenceGate::Pass => {}
             FenceGate::Stream(mount_namespace) => fenced_stream_namespace = Some(mount_namespace),
@@ -2440,7 +2457,7 @@ fn handle_principal_connection_with_input(
                     method: method_body,
                 },
                 api_tx,
-                capabilities,
+                capabilities_for_caller(capabilities, federation.is_some(), caller_fenced),
                 server_stop,
                 stop_caller,
                 Some(response_write_rx),
@@ -12674,5 +12691,100 @@ mod federation_tests {
         manager.join_all();
         peer.shutdown();
         let _ = std::fs::remove_file(&token_path);
+    }
+
+    #[test]
+    fn attack_fenced_caller_ping_hides_site_proxy() {
+        let owner_caps =
+            capabilities_for_caller(default_capabilities(), false, false).expect("capabilities");
+        assert!(owner_caps.site_proxy);
+
+        let fenced_caps =
+            capabilities_for_caller(default_capabilities(), false, true).expect("capabilities");
+        assert!(
+            !fenced_caps.site_proxy,
+            "fenced caller ping must advertise site_proxy: false"
+        );
+
+        let fed_caps =
+            capabilities_for_caller(default_capabilities(), true, false).expect("capabilities");
+        assert!(
+            !fed_caps.site_proxy,
+            "federation peer ping must advertise site_proxy: false"
+        );
+    }
+
+    #[test]
+    fn attack_federation_peer_denied_site_list_changed_and_ping_hides_site_proxy() {
+        let (api_tx, _api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let event_hub = EventHub::default();
+        let running = Arc::new(AtomicBool::new(true));
+
+        let send_fed = |request_json: &str| -> serde_json::Value {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let api_tx = api_tx.clone();
+            let event_hub = event_hub.clone();
+            let running = Arc::clone(&running);
+            let server = std::thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                let peer = PeerContext {
+                    alias: "remote".into(),
+                    tier: crate::config::CapabilityTier::Admin,
+                    expected_node_id: None,
+                };
+                let _ = handle_connection_with_stop(
+                    ApiStream::Tcp(stream),
+                    &api_tx,
+                    &event_hub,
+                    &running,
+                    default_capabilities(),
+                    None,
+                    Some(peer),
+                    &HashMap::new(),
+                    #[cfg(unix)]
+                    None,
+                );
+            });
+            let mut client = std::net::TcpStream::connect(addr).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            std::io::Write::write_all(&mut client, request_json.as_bytes()).unwrap();
+            std::io::Write::write_all(&mut client, b"\n").unwrap();
+            std::io::Write::flush(&mut client).unwrap();
+            let mut line = String::new();
+            let mut reader = std::io::BufReader::new(client);
+            reader.read_line(&mut line).unwrap();
+            drop(reader);
+            server.join().unwrap();
+            serde_json::from_str(&line).unwrap_or_else(|err| panic!("{line:?}: {err}"))
+        };
+
+        // 1. Federation ping must advertise site_proxy: false.
+        let pong = send_fed(r#"{"id":"p1","method":"ping","params":{}}"#);
+        assert_eq!(pong["result"]["type"], "pong", "{pong}");
+        assert_eq!(
+            pong["result"]["capabilities"]["site_proxy"], false,
+            "federation peer must not see site_proxy: true: {pong}"
+        );
+
+        // 2. Federation peer cannot subscribe to site.list_changed (even at Admin tier).
+        let sub_site = send_fed(
+            r#"{"id":"s1","method":"events.subscribe","params":{"subscriptions":[{"type":"site.list_changed"}]}}"#,
+        );
+        assert_eq!(
+            sub_site["error"]["code"], "federation_forbidden",
+            "federation peer must be denied site.list_changed: {sub_site}"
+        );
+
+        // 3. Federation peer CAN subscribe to agent.files_changed (matches agent.transcript).
+        let sub_files = send_fed(
+            r#"{"id":"s2","method":"events.subscribe","params":{"subscriptions":[{"type":"agent.files_changed"}]}}"#,
+        );
+        assert_eq!(
+            sub_files["result"]["type"], "subscribed",
+            "federation peer should be allowed agent.files_changed: {sub_files}"
+        );
     }
 }
