@@ -849,6 +849,7 @@ mod tests {
             agent_label: "omp".into(),
             state: AgentState::Working,
             message: None,
+            stop_reason: None,
             reported_at: Instant::now(),
             session_ref: None,
         });

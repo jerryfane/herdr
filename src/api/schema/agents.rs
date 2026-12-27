@@ -628,6 +628,10 @@ pub struct AgentInfo {
     pub composer: super::panes::ComposerInfo,
     #[serde(default, skip_serializing_if = "super::is_false")]
     pub screen_detection_skipped: bool,
+    /// Why the agent's last run ended, when its integration reported a cause
+    /// that no input to the pane resolves. The next run clears it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<super::panes::AgentStopReason>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub state_labels: HashMap<String, String>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]

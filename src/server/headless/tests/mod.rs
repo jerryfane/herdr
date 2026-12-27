@@ -6553,6 +6553,7 @@ fn headless_scheduled_tasks_expire_agent_metadata() {
             session_ref: None,
             background_jobs: None,
             compacting: None,
+            stop_reason: None,
         })
     );
     assert!(
@@ -8281,6 +8282,7 @@ fn api_report_agent_stores_valid_resume_argv_and_rejects_invalid() {
             resume_argv: Some(resume_argv.into_iter().map(String::from).collect()),
             background_jobs: None,
             compacting: None,
+            stop_reason: None,
         })
     };
 
@@ -8467,6 +8469,7 @@ fn completion_guard_api_startup_blocker_respects_suppression() {
                 resume_argv: None,
                 background_jobs: None,
                 compacting: None,
+                stop_reason: None,
             }),
         );
     }
@@ -8550,6 +8553,7 @@ fn completion_guard_api_session_replacement_does_not_notify_finished() {
                 resume_argv: None,
                 background_jobs: None,
                 compacting: None,
+                stop_reason: None,
             };
             completion_guard_api_report(&mut server, Method::PaneReportAgent(report.clone()));
             let terminal = &server.app.state.terminals[&terminal_id];
@@ -8747,6 +8751,7 @@ fn stale_api_agent_report_does_not_forward_done_sound() {
                 resume_argv: None,
                 background_jobs: None,
                 compacting: None,
+                stop_reason: None,
             }),
         },
         respond_to,

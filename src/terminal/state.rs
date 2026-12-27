@@ -160,6 +160,8 @@ pub struct HookAuthority {
     pub agent_label: String,
     pub state: AgentState,
     pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<crate::api::schema::AgentStopReason>,
     #[serde(skip, default = "Instant::now")]
     pub reported_at: Instant,
     pub session_ref: Option<crate::agent_resume::AgentSessionRef>,
@@ -1632,6 +1634,7 @@ impl TerminalState {
             agent_label,
             state,
             message,
+            stop_reason: None,
             reported_at: now,
             session_ref,
         });
@@ -1886,6 +1889,7 @@ impl TerminalState {
                     agent_label: agent_label.to_string(),
                     state,
                     message: message.map(str::to_string),
+                    stop_reason: None,
                     reported_at,
                     session_ref: Some(session_ref),
                 },
@@ -8315,6 +8319,7 @@ mod tests {
             agent_label: "pi".into(),
             state: AgentState::Idle,
             message: Some(format!("{}é", "x".repeat(TURN_MESSAGE_MAX_BYTES - 1))),
+            stop_reason: None,
             reported_at: Instant::now(),
             session_ref: Some(
                 crate::agent_resume::AgentSessionRef::path(absolute_session_path(

@@ -1564,6 +1564,7 @@ mod tests {
             input_prompt_kind: None,
             composer: Default::default(),
             screen_detection_skipped: false,
+            stop_reason: None,
             state_labels: HashMap::new(),
             tokens: HashMap::new(),
             agent_session: None,

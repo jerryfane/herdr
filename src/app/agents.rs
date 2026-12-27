@@ -1601,6 +1601,10 @@ impl App {
             input_prompt_kind: pane.input_prompt_kind,
             composer: pane.composer.clone(),
             screen_detection_skipped: terminal.full_lifecycle_hook_authority_active(),
+            stop_reason: terminal
+                .hook_authority
+                .as_ref()
+                .and_then(|authority| authority.stop_reason),
             state_labels: pane.state_labels.clone(),
             tokens: pane.tokens.clone(),
             agent_session: pane.agent_session.clone(),
@@ -1999,6 +2003,7 @@ fn archived_agent_info(
         input_prompt_kind: None,
         composer: Default::default(),
         screen_detection_skipped: false,
+        stop_reason: None,
         state_labels: Default::default(),
         tokens: Default::default(),
         agent_session: Some(crate::api::schema::AgentSessionInfo {
