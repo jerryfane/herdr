@@ -12582,7 +12582,7 @@ pub(super) mod tests {
                 "method": "agent.groups.set",
                 "params": {
                     "revision": rev1,
-                    "folders": [{"id": "f1", "name": "Team", "agentIds": []}],
+                    "folders": [{"id": "f1", "name": "Team", "order": 0, "members": []}],
                     "stars": []
                 }
             }),
@@ -12604,7 +12604,7 @@ pub(super) mod tests {
             }
         }
         let err = terminal_error.expect("site.http.stream must close after folder removal");
-        assert_eq!(err["error"]["code"], "guest_forbidden", "{err}");
+        assert_eq!(err["error"]["code"], "site_closed", "{err}");
 
         stop_site.store(true, Ordering::Release);
         let _ = crate::api::server::site_proxy::handle_site_close(

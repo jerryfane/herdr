@@ -12805,7 +12805,7 @@ mod federation_tests {
             r#"{"id":"s2","method":"events.subscribe","params":{"subscriptions":[{"type":"agent.files_changed"}]}}"#,
         );
         assert_eq!(
-            sub_files["result"]["type"], "subscribed",
+            sub_files["result"]["type"], "subscription_started",
             "federation peer should be allowed agent.files_changed: {sub_files}"
         );
     }

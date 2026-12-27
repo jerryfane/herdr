@@ -1574,7 +1574,7 @@ fn attack_chat_owner_site_http_stream_closes_when_agent_exits() {
         }
     }
     let err = terminal_error.expect("site.http.stream must emit terminal error after agent exit");
-    assert_eq!(err["error"]["code"], "owner_paused", "{err}");
+    assert_eq!(err["error"]["code"], "site_closed", "{err}");
 
     stop_site.store(true, Ordering::Release);
     let _ = crate::api::server::site_proxy::handle_site_close(
