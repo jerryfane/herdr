@@ -7128,14 +7128,19 @@ mod tests {
 
         let first = poller.select_and_build(mentions.clone(), Some(0), 1_765_000_001_000);
         assert_eq!(first.len(), 2);
-        let initial_calls = calls.load(Ordering::SeqCst);
-        assert_eq!(initial_calls, 6);
+        assert_eq!(calls.load(Ordering::SeqCst), 6);
+
+        // The open PR settles on one more poll once late checks had their time.
+        clock.advance(LATE_CHECK_GRACE);
+        let _ = poller.select_and_build(mentions.clone(), Some(0), 1_765_000_001_000);
+        let settled_calls = calls.load(Ordering::SeqCst);
+        assert_eq!(settled_calls, 9);
 
         // Even 10 minutes later, zero new GitHub calls are made!
         clock.advance(Duration::from_secs(600));
         let second = poller.select_and_build(mentions, Some(0), 1_765_000_001_000);
         assert_eq!(second.len(), 2);
-        assert_eq!(calls.load(Ordering::SeqCst), initial_calls);
+        assert_eq!(calls.load(Ordering::SeqCst), settled_calls);
     }
 
     #[test]
@@ -8034,6 +8039,8 @@ mod tests {
                 position: i as usize,
             };
             let _ = poller.select_and_build(vec![m.clone()], Some(0), m.updated_ms);
+            clock.advance(LATE_CHECK_GRACE);
+            let _ = poller.select_and_build(vec![m.clone()], Some(0), m.updated_ms);
             mentions.push(m);
             clock.advance(Duration::from_millis(5));
         }
@@ -8928,6 +8935,8 @@ mod tests {
         }
 
         // Settled PR stops polling completely.
+        clock.advance(LATE_CHECK_GRACE);
+        let _ = poller.select_and_build(vec![mention.clone()], Some(0), 1_765_000_000_000);
         let calls_settled = calls.load(Ordering::SeqCst);
         clock.advance(Duration::from_secs(300));
         let fourth = poller.select_and_build(vec![mention], Some(0), 1_765_000_000_000);
@@ -9654,6 +9663,8 @@ mod tests {
         assert_eq!(second[0].total, 2);
 
         // Now that check-runs is non-empty and completed (and commit statuses settled), polling stops.
+        clock.advance(LATE_CHECK_GRACE);
+        let _ = poller.select_and_build(vec![mention.clone()], Some(0), 1_765_000_000_000);
         let calls_settled = calls.load(Ordering::SeqCst);
         clock.advance(Duration::from_secs(300));
         let third = poller.select_and_build(vec![mention], Some(0), 1_765_000_000_000);
@@ -10108,7 +10119,9 @@ mod tests {
         assert_eq!(pr3.status, TranscriptCiCheckStatus::Passed);
         assert_eq!(pr3.total, 1);
 
-        // Advance 30s: PR #1 and PR #2 (truncated) MUST keep polling, while PR #3 (settled) MUST NOT.
+        // Once PR #3 settled, PR #1 and PR #2 (truncated) MUST keep polling, while PR #3 MUST NOT.
+        clock.advance(LATE_CHECK_GRACE);
+        let _ = poller.select_tallied(mentions.clone(), Some(0), 1_765_000_000_010);
         let calls_before = calls.load(Ordering::SeqCst);
         clock.advance(Duration::from_secs(30));
         let _ = poller.select_tallied(mentions, Some(0), 1_765_000_000_010);
@@ -10228,6 +10241,8 @@ mod tests {
         assert_eq!(p2[0].passed, 2);
         assert_eq!(p2[0].failed, 0);
         assert_eq!(p2[0].total, 2);
+        clock.advance(LATE_CHECK_GRACE);
+        let _ = poller.select_and_build(vec![mention.clone()], Some(0), 1_765_000_000_010);
         assert!(lock(&poller.state).slots[&mention.key].finished);
     }
 
@@ -10544,8 +10559,10 @@ mod tests {
             }
             panic!("unexpected path: {path}");
         });
-        let poller = Arc::new(CiPoller::new(client, clock, false));
+        let poller = Arc::new(CiPoller::new(client, clock.clone(), false));
         let mentions = pr_mentions(3);
+        let _ = poller.select_and_build(mentions.clone(), Some(0), 1_765_000_000_010);
+        clock.advance(LATE_CHECK_GRACE);
         let cards = poller.select_and_build(mentions.clone(), Some(0), 1_765_000_000_010);
         let by_pr: HashMap<u64, &TranscriptCiCheck> = cards
             .iter()
@@ -11297,7 +11314,7 @@ mod tests {
         // Part B: Open PR whose final /status HTTP 200 completes all checks AND crosses quota reserve (2499).
         {
             let clock = FakeClock::new(1_765_000_000_000);
-            let (client, calls, _, _) = MockGitHub::build(|path, _, _| {
+            let (client, calls, _, _) = MockGitHub::build(|path, _, call| {
                 if path == "/repos/o/r/pulls/1" {
                     return ok_json(
                         "\"p1\"",
@@ -11317,7 +11334,8 @@ mod tests {
                         status: 200,
                         etag: Some("\"cs1\"".into()),
                         rate_limit_limit: None,
-                        rate_limit_remaining: Some(2499),
+                        // The last answer of the second poll, which settles the PR.
+                        rate_limit_remaining: Some(if call == 6 { 2499 } else { 2500 }),
                         rate_limit_reset_secs: Some(1_765_000_300),
                         retry_after_secs: None,
                         body: serde_json::to_vec(
@@ -11330,14 +11348,17 @@ mod tests {
             });
             let poller = Arc::new(CiPoller::new(client, clock.clone(), false));
             let mention = pr_mentions(1).pop().unwrap();
-            let first = poller.select_and_build(vec![mention.clone()], Some(0), 1_765_000_000_010);
-            assert_eq!(first[0].status, TranscriptCiCheckStatus::Passed);
+            let _ = poller.select_and_build(vec![mention.clone()], Some(0), 1_765_000_000_010);
+            clock.advance(LATE_CHECK_GRACE);
+            let settled =
+                poller.select_and_build(vec![mention.clone()], Some(0), 1_765_000_000_010);
+            assert_eq!(settled[0].status, TranscriptCiCheckStatus::Passed);
             assert!(lock(&poller.state).is_rate_limited(clock.now()));
             assert!(lock(&poller.state).slots[&mention.key].finished);
             clock.advance(Duration::from_secs(91));
             let later = poller.select_and_build(vec![mention], Some(0), 1_765_000_000_010);
             assert_eq!(later[0].status, TranscriptCiCheckStatus::Passed);
-            assert_eq!(calls.load(Ordering::SeqCst), 3);
+            assert_eq!(calls.load(Ordering::SeqCst), 6);
         }
     }
 
@@ -13812,6 +13833,8 @@ mod tests {
         let p2 = poller.select_and_build(vec![mention.clone()], Some(0), 1_765_000_000_010);
         assert_eq!(p2[0].status, TranscriptCiCheckStatus::Passed, "{:?}", p2[0]);
         assert_eq!(p2[0].passed, 101);
+        clock.advance(LATE_CHECK_GRACE);
+        let _ = poller.select_and_build(vec![mention.clone()], Some(0), 1_765_000_000_010);
         assert!(lock(&poller.state).slots[&mention.key].finished);
     }
 
