@@ -1890,22 +1890,20 @@ impl ExternalView<'_> {
                     });
                 }
             }
-            ExtKind::Error if changed_since.is_none() => {
-                if !self.claude_continues_after(position) {
-                    let line = self.parse::<ClaudeErrorLine>(record)?;
-                    let ts_ms = line
-                        .as_ref()
-                        .map(|l| normalize::ts_ms(None, l.timestamp.as_deref()))
-                        .unwrap_or(0);
-                    let error =
-                        line.and_then(|l| l.error.or(l.content).filter(|s| !s.trim().is_empty()));
-                    entries.push(TranscriptEntry::TurnEnd {
-                        id: format!("{id}:end"),
-                        ts_ms,
-                        status: TranscriptTurnStatus::Error,
-                        error,
-                    });
-                }
+            ExtKind::Error if changed_since.is_none() && !self.claude_continues_after(position) => {
+                let line = self.parse::<ClaudeErrorLine>(record)?;
+                let ts_ms = line
+                    .as_ref()
+                    .map(|l| normalize::ts_ms(None, l.timestamp.as_deref()))
+                    .unwrap_or(0);
+                let error =
+                    line.and_then(|l| l.error.or(l.content).filter(|s| !s.trim().is_empty()));
+                entries.push(TranscriptEntry::TurnEnd {
+                    id: format!("{id}:end"),
+                    ts_ms,
+                    status: TranscriptTurnStatus::Error,
+                    error,
+                });
             }
             _ => {}
         }
@@ -2164,23 +2162,23 @@ impl ExternalView<'_> {
                     error,
                 });
             }
-            ExtKind::Error if changed_since.is_none() => {
-                if !self.codex_more_output_before_turn_end(position) {
-                    let Some(line) = self.parse::<CodexEventLine>(record)? else {
-                        return Ok(());
-                    };
-                    let err = line
-                        .payload
-                        .message
-                        .or(line.payload.error)
-                        .filter(|e| !e.trim().is_empty());
-                    entries.push(TranscriptEntry::TurnEnd {
-                        id: format!("{id}:end"),
-                        ts_ms: normalize::ts_ms(None, line.timestamp.as_deref()),
-                        status: TranscriptTurnStatus::Error,
-                        error: err,
-                    });
-                }
+            ExtKind::Error
+                if changed_since.is_none() && !self.codex_more_output_before_turn_end(position) =>
+            {
+                let Some(line) = self.parse::<CodexEventLine>(record)? else {
+                    return Ok(());
+                };
+                let err = line
+                    .payload
+                    .message
+                    .or(line.payload.error)
+                    .filter(|e| !e.trim().is_empty());
+                entries.push(TranscriptEntry::TurnEnd {
+                    id: format!("{id}:end"),
+                    ts_ms: normalize::ts_ms(None, line.timestamp.as_deref()),
+                    status: TranscriptTurnStatus::Error,
+                    error: err,
+                });
             }
             _ => {}
         }
@@ -2507,10 +2505,7 @@ fn strip_injected_wrappers(text: &str) -> String {
     for tag in HIDDEN_XML_TAGS {
         let open = format!("<{tag}");
         let close = format!("</{tag}>");
-        loop {
-            let Some(start) = out.find(&open) else {
-                break;
-            };
+        while let Some(start) = out.find(&open) {
             // Ensure the tag name ends at `>` or whitespace so `<skill>` does
             // not match `<skilled>`.
             let after_name = start + open.len();
@@ -3016,7 +3011,12 @@ mod tests {
         );
         // No session id and no path -> refused.
         assert_eq!(
-            resolve_session_path(ExternalFormat::Claude, None, None, &[cfg1.clone()]),
+            resolve_session_path(
+                ExternalFormat::Claude,
+                None,
+                None,
+                std::slice::from_ref(&cfg1)
+            ),
             None
         );
         // Ambiguous duplicate across two config dirs -> refused.
@@ -3263,7 +3263,7 @@ mod tests {
                 ExternalFormat::Codex,
                 Some(tid),
                 None,
-                &[codex_home.clone()]
+                std::slice::from_ref(&codex_home)
             ),
             Some(fs::canonicalize(&rollout).unwrap())
         );
