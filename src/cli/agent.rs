@@ -103,7 +103,7 @@ fn agent_explain(params: bindings::Explain) -> std::io::Result<i32> {
             return Ok(2);
         };
         let content = match std::fs::read_to_string(&path) {
-            // Detection counts one byte per line ending, as on a live screen.
+            // Rules are written for a live screen, where lines end in `\n`.
             Ok(content) => content.replace("\r\n", "\n"),
             Err(err) => {
                 let response = ErrorResponse {
