@@ -1013,6 +1013,7 @@ pub fn agent_status_event(agent: &AgentInfo) -> PaneAgentStatusChangedEvent {
         agent_status: agent.agent_status,
         input_pending: agent.input_pending,
         input_prompt_kind: agent.input_prompt_kind,
+        stop_reason: agent.stop_reason,
         agent: agent.agent.clone(),
         title: agent.title.clone(),
         display_agent: agent.display_agent.clone(),
@@ -1030,6 +1031,7 @@ fn apply_status_event(agent: &mut AgentInfo, event: &PaneAgentStatusChangedEvent
     agent.agent_status = event.agent_status;
     agent.input_pending = event.input_pending;
     agent.input_prompt_kind = event.input_prompt_kind;
+    agent.stop_reason = event.stop_reason;
     agent.agent.clone_from(&event.agent);
     agent.title.clone_from(&event.title);
     agent.display_agent.clone_from(&event.display_agent);
@@ -1423,6 +1425,36 @@ mod tests {
             Instant::now() + Duration::from_millis(5),
         );
         assert_eq!(cached_status(&store, "home/p1"), AgentStatus::Idle);
+    }
+
+    #[test]
+    fn a_relayed_status_replaces_the_polled_stop_reason() {
+        use crate::api::schema::AgentStopReason;
+        use std::time::Duration;
+        let mut store = FederationStore::default();
+        let t0 = Instant::now();
+        let mut out_of_quota = pane_agent("home/p1", AgentStatus::Idle);
+        out_of_quota.stop_reason = Some(AgentStopReason::UsageLimit);
+        store.set_polled_peer(
+            "home",
+            PeerCacheEntry::reachable(vec![out_of_quota.clone()], t0),
+            t0,
+        );
+        let cached = |store: &FederationStore| {
+            let agent = &store.peer("home").expect("home cached").agents[0];
+            (agent.agent_status, agent.stop_reason)
+        };
+
+        let mut working = status("home/p1", AgentStatus::Working);
+        assert!(store.relay_status("home", &mut working, t0 + Duration::from_millis(1)));
+        assert_eq!(cached(&store), (AgentStatus::Working, None));
+
+        let mut idle = agent_status_event(&out_of_quota);
+        assert!(store.relay_status("home", &mut idle, t0 + Duration::from_millis(2)));
+        assert_eq!(
+            cached(&store),
+            (AgentStatus::Idle, Some(AgentStopReason::UsageLimit))
+        );
     }
 
     fn completed_origin(store: &FederationStore, pane_id: &str) -> Option<LastCompletedTurnView> {

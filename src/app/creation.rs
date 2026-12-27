@@ -1227,6 +1227,7 @@ impl App {
             agent_status: pane_agent_status(self.reported_agent_state(terminal), pane.seen),
             input_pending: terminal.input_pending,
             input_prompt_kind: terminal.input_prompt_kind,
+            stop_reason: terminal.stop_reason(),
             composer,
             state_labels: presentation.state_labels,
             tokens: terminal.metadata_tokens.values(),
