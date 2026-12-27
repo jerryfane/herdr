@@ -3376,7 +3376,8 @@ fn handle_request_with_input_guarded(
     // principals, and federation peers are refused before this point; owner
     // browsers are allowed because they are the owner reading gitmoot notes.
     if let Method::GitmootMessageShow(params) = &request.method {
-        return match crate::agent_transcript::show_gitmoot_message(&params.id) {
+        let chat_pane = || local_agent_pane(params.target.as_deref()?, api_tx);
+        return match crate::agent_transcript::show_gitmoot_message(&params.id, chat_pane) {
             Ok(msg) => serde_json::to_string(&SuccessResponse {
                 id: request.id,
                 result: ResponseResult::GitmootMessage {
@@ -3475,6 +3476,27 @@ fn handle_request_with_input_guarded(
     }
 
     dispatch_to_app(request, api_tx, None, response_write_complete, None)
+}
+
+/// The pane of the agent `target` names on this machine.
+fn local_agent_pane(target: &str, api_tx: &ApiRequestSender) -> Option<String> {
+    let response = dispatch_to_app_with_timeout(
+        Request {
+            id: "gitmoot:chat".into(),
+            method: Method::AgentGet(crate::api::schema::AgentTarget {
+                target: target.to_owned(),
+            }),
+        },
+        api_tx,
+        Some(APP_RESPONSE_TIMEOUT),
+    );
+    match serde_json::from_str::<SuccessResponse>(&response)
+        .ok()?
+        .result
+    {
+        ResponseResult::AgentInfo { agent } => Some(agent.pane_id),
+        _ => None,
+    }
 }
 
 pub(crate) fn api_method_name(method: &Method) -> &'static str {

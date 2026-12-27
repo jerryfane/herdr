@@ -3810,6 +3810,13 @@
             "id": {
               "description": "Numeric gitmoot message ID (1 to 20 ASCII digits).",
               "type": "string"
+            },
+            "target": {
+              "description": "The agent whose chat shows the message (a name or pane id, as for\n`agent.transcript`). The message is read as this agent when the server\nhas served no transcript page that shows it, such as after a restart.\nOlder servers ignore it.",
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [

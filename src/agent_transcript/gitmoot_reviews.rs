@@ -489,8 +489,15 @@ fn truncate_utf8_bytes(mut s: String, max_bytes: usize) -> String {
     s
 }
 
-pub(crate) fn show_message(id: &str) -> Result<GitmootMessage, GitmootMessageError> {
-    let pane_id = lock(&MESSAGE_PANES).get(id);
+/// Reads message `id` as the agent whose transcript page showed it. No page
+/// since this server started did: as the agent in `chat_pane`, the chat the
+/// caller has open.
+pub(crate) fn show_message(
+    id: &str,
+    chat_pane: impl FnOnce() -> Option<String>,
+) -> Result<GitmootMessage, GitmootMessageError> {
+    let shown_in = lock(&MESSAGE_PANES).get(id);
+    let pane_id = shown_in.or_else(chat_pane);
     show_message_with(default_gitmoot().runner.as_ref(), pane_id.as_deref(), id)
 }
 

@@ -685,4 +685,10 @@ impl TranscriptEntry {
 pub struct GitmootMessageShowParams {
     /// Numeric gitmoot message ID (1 to 20 ASCII digits).
     pub id: String,
+    /// The agent whose chat shows the message (a name or pane id, as for
+    /// `agent.transcript`). The message is read as this agent when the server
+    /// has served no transcript page that shows it, such as after a restart.
+    /// Older servers ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
 }
