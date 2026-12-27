@@ -243,6 +243,9 @@ pub struct App {
     /// only if that mark has not moved.
     pub(crate) topics_switch_armed:
         std::collections::HashMap<crate::terminal::TerminalId, (Instant, (u64, u64))>,
+    /// When each agent with a waiting `when_idle` Topics switch is next checked
+    /// for topics nobody follows any more (`App::ask_topics_again`).
+    pub(crate) topics_ask_again: std::collections::HashMap<crate::terminal::TerminalId, Instant>,
     /// Each agent's user input mark when it was last reported working or blocked:
     /// input past it was typed after its turn began and may sit unsent.
     pub(crate) topics_busy_input_mark:
@@ -855,6 +858,7 @@ impl App {
             hibernate_config: config.hibernate.clone(),
             hibernate_sweep: crate::app::hibernate::HibernateSweep::default(),
             topics_switch_armed: std::collections::HashMap::new(),
+            topics_ask_again: std::collections::HashMap::new(),
             topics_busy_input_mark: std::collections::HashMap::new(),
             agent_metadata_deadline: None,
             pending_agent_resume_deadline: None,

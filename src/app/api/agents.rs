@@ -1612,7 +1612,7 @@ impl App {
         }
         if params.when_idle {
             #[cfg(unix)]
-            self.learn_topics_for_switch(terminal_id.as_str());
+            self.learn_topics_for_switch(&terminal_id);
             // Mid-turn by the busy/idle signal agent status reports (working or
             // blocked), a prompt still being submitted, input typed since its turn
             // began, or a topic that is or may be running.

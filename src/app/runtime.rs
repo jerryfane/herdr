@@ -450,6 +450,7 @@ impl App {
             self.prompt_log_deadline,
             self.background_work.deadline(now),
             self.next_topics_switch_deadline(),
+            self.topics_ask_again.values().min().copied(),
             self.next_tab_bar_status_deadline(),
             render_deadline,
         ]
