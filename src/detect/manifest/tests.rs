@@ -714,6 +714,33 @@ fn screen_regions_extract_structure_without_classifying_agent_state() {
 }
 
 #[test]
+fn screen_regions_start_and_end_at_line_breaks_with_mixed_line_endings() {
+    let screen = "• done\r\r\n────\r\r\n› ask\r\n────\r\r\n  mar\rker\n";
+    for (spec, expected) in [
+        ("after_last_horizontal_rule", "  mar\rker\n"),
+        ("prompt_box_body", "› ask\r\n"),
+        ("above_prompt_box", "• done\r\r\n"),
+        ("before_current_prompt_marker", "• done\r\r\n────\r\r\n"),
+        ("after_last_prompt_marker", "────\r\r\n  mar\rker\n"),
+        ("top_non_empty_lines(1)", "• done\r\r\n"),
+        ("bottom_lines(1)", "  mar\rker\n"),
+    ] {
+        assert_eq!(
+            region(
+                DetectionInput {
+                    screen,
+                    osc_title: "",
+                    osc_progress: ""
+                },
+                spec
+            ),
+            expected,
+            "region={spec}"
+        );
+    }
+}
+
+#[test]
 fn all_bundled_manifests_parse_and_validate() {
     for agent in Agent::SCREEN_MANIFEST_AGENTS {
         assert!(

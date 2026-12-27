@@ -2080,8 +2080,7 @@ fn top_non_empty_lines(content: &str, count: usize) -> &str {
     else {
         return "";
     };
-    let byte_offset = line_start_offset(content, &lines, end_index + 1);
-    &content[..byte_offset]
+    &content[..line_start_offset(content, &lines, end_index + 1)]
 }
 
 fn after_last_prompt_marker(content: &str) -> &str {
@@ -2097,11 +2096,7 @@ fn before_current_prompt_marker(content: &str) -> &str {
     let Some(index) = current_codex_prompt_index(&lines) else {
         return content;
     };
-    let byte_offset = lines[..index]
-        .iter()
-        .map(|line| line.len() + 1)
-        .sum::<usize>();
-    &content[..byte_offset.min(content.len())]
+    &content[..line_start_offset(content, &lines, index)]
 }
 
 fn whole_recent_without_current_prompt_marker(content: &str) -> &str {
@@ -2161,7 +2156,7 @@ fn prompt_box_body(content: &str) -> Option<&str> {
         .map(|relative| top + 1 + relative)
         .unwrap_or(lines.len());
     let end = line_start_offset(content, &lines, end_index);
-    Some(&content[start.min(content.len())..end.min(content.len())])
+    Some(&content[start..end])
 }
 
 fn composer_region_with_rows<'a>(
@@ -2181,11 +2176,7 @@ fn composer_region_with_rows<'a>(
         .unwrap_or(lines.len());
     let start = line_start_offset(content, &lines, start_row);
     let end = line_start_offset(content, &lines, end_row);
-    Some((
-        &content[start.min(content.len())..end.min(content.len())],
-        start_row,
-        end_row,
-    ))
+    Some((&content[start..end], start_row, end_row))
 }
 
 fn composer_cursor_observation(
@@ -2236,19 +2227,17 @@ fn above_prompt_box(content: &str) -> &str {
     let Some(top) = prompt_box_top_border_index(&lines) else {
         return content;
     };
-    let end = line_start_offset(content, &lines, top);
-    &content[..end.min(content.len())]
+    &content[..line_start_offset(content, &lines, top)]
 }
 
 fn after_last_horizontal_rule(content: &str) -> &str {
     let mut last_rule_end = 0usize;
     let mut offset = 0usize;
-    for line in content.lines() {
-        let next_offset = offset + line.len() + 1;
+    for line in content.split_inclusive('\n') {
+        offset += line.len();
         if is_horizontal_rule(line) {
-            last_rule_end = next_offset.min(content.len());
+            last_rule_end = offset;
         }
-        offset = next_offset;
     }
     &content[last_rule_end..]
 }
@@ -2296,16 +2285,17 @@ fn is_horizontal_rule(line: &str) -> bool {
 }
 
 fn slice_from_line_index<'a>(content: &'a str, lines: &[&str], index: usize) -> &'a str {
-    let byte_offset = line_start_offset(content, lines, index);
-    &content[byte_offset.min(content.len())..]
+    &content[line_start_offset(content, lines, index)..]
 }
 
+/// Where line `index` of `content` starts, or the end of `content` past the last line.
+///
+/// `lines` must come from `content.lines()`. That strips one or two bytes per line ending, so
+/// line lengths cannot give the offset; each line's position inside `content` can.
 fn line_start_offset(content: &str, lines: &[&str], index: usize) -> usize {
-    lines[..index.min(lines.len())]
-        .iter()
-        .map(|line| line.len() + 1)
-        .sum::<usize>()
-        .min(content.len())
+    lines.get(index).map_or(content.len(), |line| {
+        line.as_ptr() as usize - content.as_ptr() as usize
+    })
 }
 
 #[cfg(test)]
