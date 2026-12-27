@@ -52,20 +52,105 @@ try {
 } catch {
 }
 
+function Split-CommandLine([string]$Line) {
+    $backslash = [char]92
+    $quote = [char]34
+    $index = 0
+    while ($index -lt $Line.Length) {
+        if ($Line[$index] -eq [char]32 -or $Line[$index] -eq [char]9) { $index++; continue }
+        $word = New-Object System.Text.StringBuilder
+        $inQuote = $false
+        $slashes = 0
+        while ($index -lt $Line.Length) {
+            $c = $Line[$index]
+            if (($c -eq [char]32 -or $c -eq [char]9) -and -not $inQuote) { break }
+            $index++
+            if ($c -eq $backslash) { $slashes++; continue }
+            if ($c -eq $quote) {
+                [void]$word.Append($backslash, [int][math]::Floor($slashes / 2))
+                if ($slashes % 2 -eq 0) {
+                    if ($inQuote -and $index -lt $Line.Length -and $Line[$index] -eq $quote) {
+                        [void]$word.Append($quote)
+                        $index++
+                    }
+                    $inQuote = -not $inQuote
+                } else {
+                    [void]$word.Append($quote)
+                }
+                $slashes = 0
+                continue
+            }
+            [void]$word.Append($backslash, $slashes)
+            $slashes = 0
+            [void]$word.Append($c)
+        }
+        [void]$word.Append($backslash, $slashes)
+        $word.ToString()
+    }
+}
+
+function ConvertTo-AsciiJson([string]$Json) {
+    return [System.Text.RegularExpressions.Regex]::Replace(
+        $Json,
+        '[^\x00-\x7F]',
+        { param($m) '\u{0:x4}' -f [int][char]$m.Value[0] }
+    )
+}
+
 function Test-HeadlessCodex {
+    $codexNames = @("codex", "codex.exe")
+    $interpreters = '^(node|bun|deno|python3?|sh|bash|zsh)(\.exe)?$'
+    $headlessSubcommands = @("exec", "e", "review", "exec-server", "app-server", "mcp-server")
+    $shortValueFlags = @("-c", "-i", "-m", "-p", "-s", "-C", "-a")
+    $longValueFlags = @(
+        "--config", "--enable", "--disable", "--remote", "--remote-auth-token-env",
+        "--image", "--model", "--local-provider", "--profile", "--sandbox",
+        "--cd", "--add-dir", "--ask-for-approval"
+    )
     try {
         $processId = $PID
-        for ($depth = 0; $depth -lt 6; $depth++) {
+        for ($depth = 0; $depth -lt 8; $depth++) {
             $proc = Get-CimInstance Win32_Process -Filter "ProcessId=$processId" -ErrorAction Stop
-            if ($null -eq $proc) { break }
-            $cmdLine = "$($proc.CommandLine)"
-            if ($cmdLine -match '(?i)(^|[\s"\\])codex(\.exe)?(\s|"|$)') {
-                return ($cmdLine -match '(?i)\bcodex(\.exe)?"?\s+(exec|e|exec-server|app-server|mcp-server)(\s|$)')
+            if ($null -eq $proc -or $null -eq $proc.CommandLine) { return $true }
+            $argv = @(Split-CommandLine "$($proc.CommandLine)")
+            $skip = 0
+            if ($argv.Count -gt 0) {
+                $first = [System.IO.Path]::GetFileName($argv[0]).ToLowerInvariant()
+                if ($codexNames -contains $first) {
+                    $skip = 1
+                } elseif ($argv.Count -gt 1 -and $first -match $interpreters -and
+                    $codexNames -contains [System.IO.Path]::GetFileName($argv[1]).ToLowerInvariant()) {
+                    $skip = 2
+                }
+            }
+            if ($skip -gt 0) {
+                $args = @($argv | Select-Object -Skip $skip)
+                $index = 0
+                while ($index -lt $args.Count) {
+                    $arg = $args[$index]
+                    $index++
+                    if ($arg -ceq "--") { return $false }
+                    if ($arg.StartsWith("--")) {
+                        if ($arg.IndexOf("=") -lt 0 -and $longValueFlags -ccontains $arg) {
+                            $index++
+                        }
+                        continue
+                    }
+                    if ($arg.StartsWith("-") -and $arg.Length -gt 1) {
+                        if ($shortValueFlags -ccontains $arg) {
+                            $index++
+                        }
+                        continue
+                    }
+                    return ($headlessSubcommands -ccontains $arg)
+                }
+                return $false
             }
             $processId = [int]$proc.ParentProcessId
             if ($processId -le 0) { break }
         }
     } catch {
+        return $true
     }
     return $false
 }
@@ -75,11 +160,12 @@ if ($env:HERDR_REPLY_HINT -ne "0" -and -not (Test-HeadlessCodex)) {
 "__HERDR_REPLY_HINT_JSON__"
 '@ | ConvertFrom-Json
     if (-not [string]::IsNullOrWhiteSpace($herdrReplyHint) -and $herdrReplyHint -cne ("__HERDR_REPLY_HINT_" + "JSON__")) {
-        [pscustomobject]@{
+        $json = [pscustomobject]@{
             hookSpecificOutput = [pscustomobject]@{
                 hookEventName = "SessionStart"
                 additionalContext = $herdrReplyHint
             }
         } | ConvertTo-Json -Compress -Depth 4
+        ConvertTo-AsciiJson $json
     }
 }

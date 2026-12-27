@@ -5,10 +5,8 @@
 // HERDR_INTEGRATION_VERSION=10
 // @ts-nocheck
 
-import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 
 const HERDR_ENV = process.env.HERDR_ENV;
 const socketPath = process.env.HERDR_SOCKET_PATH;
@@ -17,46 +15,15 @@ const socketEndpoint =
 const paneId = process.env.HERDR_PANE_ID;
 const source = "herdr:pi";
 
-function resolveReplyHint(): string {
-  const embedded: string = "__HERDR_REPLY_HINT_JSON__";
-  if (embedded !== "__HERDR_REPLY_HINT_" + "JSON__") {
-    return embedded;
-  }
-  try {
-    const dir = path.dirname(fileURLToPath(import.meta.url));
-    const parsed = JSON.parse(fs.readFileSync(path.join(dir, "..", "reply-hint.json"), "utf8"));
-    return typeof parsed?.common === "string" && typeof parsed?.extra === "string"
-      ? `${parsed.common}\n${parsed.extra}`
-      : "";
-  } catch {
-    return "";
-  }
-}
-
-const replyHint = resolveReplyHint();
+const replyHint: string = "__HERDR_REPLY_HINT_JSON__";
 
 function replyHintEnabled(): boolean {
-  return enabled() && process.env.HERDR_REPLY_HINT !== "0" && replyHint.length > 0;
-}
-
-function appendReplyHintToSystemPrompt(
-  systemPrompt: unknown,
-): { systemPrompt: string[] | string } | undefined {
-  if (Array.isArray(systemPrompt)) {
-    if (systemPrompt.includes(replyHint)) {
-      return undefined;
-    }
-    return { systemPrompt: [...systemPrompt, replyHint] };
-  }
-  if (typeof systemPrompt === "string") {
-    if (systemPrompt.includes(replyHint)) {
-      return undefined;
-    }
-    return {
-      systemPrompt: systemPrompt.length > 0 ? `${systemPrompt}\n\n${replyHint}` : replyHint,
-    };
-  }
-  return undefined;
+  return (
+    enabled() &&
+    process.env.HERDR_REPLY_HINT !== "0" &&
+    replyHint.length > 0 &&
+    replyHint !== "__HERDR_REPLY_HINT_" + "JSON__"
+  );
 }
 
 function enabled() {
@@ -288,7 +255,11 @@ export default function (pi) {
     if (!rootSession || ctx?.mode !== "tui" || !replyHintEnabled()) {
       return;
     }
-    return appendReplyHintToSystemPrompt(event?.systemPrompt);
+    const prompt = event?.systemPrompt;
+    if (typeof prompt !== "string" || prompt.includes(replyHint)) {
+      return;
+    }
+    return { systemPrompt: prompt.length > 0 ? `${prompt}\n\n${replyHint}` : replyHint };
   });
 
   pi.on("agent_start", (_event, ctx) => {

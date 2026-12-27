@@ -1,8 +1,9 @@
 import { afterEach, expect, test } from "bun:test";
-import { rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import net, { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const originalPlatform = process.platform;
 const originalArgv = process.argv;
@@ -20,6 +21,7 @@ const originalEnvironment = {
 
 let server: Server | undefined;
 let socketPath: string | undefined;
+let renderedDirs: string[] = [];
 let importCounter = 0;
 
 afterEach(async () => {
@@ -35,6 +37,10 @@ afterEach(async () => {
   if (socketPath) {
     await rm(socketPath, { force: true });
     socketPath = undefined;
+  }
+
+  for (const dir of renderedDirs.splice(0)) {
+    await rm(dir, { recursive: true, force: true });
   }
 
   Object.defineProperty(process, "platform", { value: originalPlatform });
@@ -66,6 +72,23 @@ const socketPlugins = [
 function importFresh(modulePath: string) {
   importCounter += 1;
   return import(`${modulePath}?test=${importCounter}`);
+}
+
+async function importRendered(modulePath: string, variant: "full" | "omp") {
+  const assetsDir = dirname(fileURLToPath(import.meta.url));
+  const hintSource = JSON.parse(await readFile(join(assetsDir, "reply-hint.json"), "utf8")) as {
+    common: string;
+    extra: string;
+  };
+  const hint = variant === "full" ? `${hintSource.common}\n${hintSource.extra}` : hintSource.common;
+  const source = await readFile(join(assetsDir, modulePath), "utf8");
+  const rendered = source.replace('"__HERDR_REPLY_HINT_JSON__"', JSON.stringify(hint));
+  const dir = await mkdtemp(join(tmpdir(), "herdr-rendered-"));
+  renderedDirs.push(dir);
+  const filePath = join(dir, "herdr-agent-state.ts");
+  await writeFile(filePath, rendered, "utf8");
+  importCounter += 1;
+  return import(`${pathToFileURL(filePath).href}?test=${importCounter}`);
 }
 
 type Handler = (event: unknown, context: unknown) => unknown;
@@ -1237,7 +1260,7 @@ test("Pi retries working state after an unanswered socket attempt", async () => 
 test("OMP appends only the delta reply hint stably in before_agent_start without mutating base prompt", async () => {
   const requests = await startRecordingServer("omp-reply-hint");
   const { handlers, pi } = createExtensionHarness();
-  const { default: register } = await importFresh("./omp/herdr-agent-state.ts");
+  const { default: register } = await importRendered("./omp/herdr-agent-state.ts", "omp");
   register(pi);
 
   const ctx = piContext(() => true);
@@ -1277,7 +1300,7 @@ test("OMP appends only the delta reply hint stably in before_agent_start without
 test("Pi appends the full reply hint in before_agent_start and stays silent when disabled or headless", async () => {
   const requests = await startRecordingServer("pi-reply-hint");
   const { handlers, pi } = createExtensionHarness();
-  const { default: register } = await importFresh("./pi/herdr-agent-state.ts");
+  const { default: register } = await importRendered("./pi/herdr-agent-state.ts", "full");
   register(pi);
 
   const ctx = piContext(() => true);
@@ -1308,7 +1331,7 @@ test("OMP suppresses reply hint when disabled via HERDR_REPLY_HINT=0 or headless
   const requests = await startRecordingServer("omp-reply-hint-off");
   process.env.HERDR_REPLY_HINT = "0";
   const { handlers, pi } = createExtensionHarness();
-  const { default: register } = await importFresh("./omp/herdr-agent-state.ts");
+  const { default: register } = await importRendered("./omp/herdr-agent-state.ts", "omp");
   register(pi);
 
   const ctx = piContext(() => true);
@@ -1326,7 +1349,7 @@ test("OMP suppresses reply hint when disabled via HERDR_REPLY_HINT=0 or headless
   // Outside Herdr
   delete process.env.HERDR_ENV;
   const outside = createExtensionHarness();
-  const { default: registerOutside } = await importFresh("./omp/herdr-agent-state.ts");
+  const { default: registerOutside } = await importRendered("./omp/herdr-agent-state.ts", "omp");
   registerOutside(outside.pi);
   expect(outside.handlers.has("before_agent_start")).toBe(false);
 });
