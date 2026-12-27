@@ -2793,7 +2793,11 @@ impl App {
             &terminal_id,
             &id,
             params.text.as_deref(),
-            params.reply.as_deref(),
+            params
+                .reply
+                .as_deref()
+                .map(crate::gram_redact::redact_agent_message)
+                .as_deref(),
             crate::app::actions::current_unix_ms(),
         );
         encode_success(id, ResponseResult::Ok {})
@@ -3614,6 +3618,34 @@ mod tests {
                 "invalid api key: [redacted]".to_owned(),
             ),
             (
+                "Invalid token: Bearer abc-def-123".to_owned(),
+                "Invalid token: Bearer [redacted]".to_owned(),
+            ),
+            (
+                format!(r#"401 {{"token":"Bearer {commit}"}}"#),
+                r#"401 {"token":"Bearer [redacted]"}"#.to_owned(),
+            ),
+            (
+                "X-Api-Key: Basic dXNlcjpwYXNz".to_owned(),
+                "X-Api-Key: Basic [redacted]".to_owned(),
+            ),
+            (
+                "401 Authorization: Bearer Xk29dkqmslwo".to_owned(),
+                "401 Authorization: Bearer [redacted]".to_owned(),
+            ),
+            (
+                format!("bad key csk-{}", "4k2m9x8v".repeat(6)),
+                "bad key csk-[redacted]".to_owned(),
+            ),
+            (
+                format!("Your API key:\n{uuid}"),
+                "Your API key:\n[redacted]".to_owned(),
+            ),
+            (
+                "unknown key: password=hunter".to_owned(),
+                "unknown key: password=[redacted]".to_owned(),
+            ),
+            (
                 format!("cannot load {key_file} here"),
                 format!(
                     "cannot load [redacted private key, {} chars] here",
@@ -3624,6 +3656,11 @@ mod tests {
         let kept = [
             "401 invalid x-api-key".to_owned(),
             "Basic authentication needs the basic subscription".to_owned(),
+            r#"Unrecognized key: "strict""#.to_owned(),
+            "Duplicate key: createdAt".to_owned(),
+            "Unknown key: additionalProperties".to_owned(),
+            "What should be the primary key: id or uuid?".to_owned(),
+            "Enter your API key:\n\nOpen the settings page".to_owned(),
             format!("pushed {commit} with src/app/api/panes.rs, run {uuid}"),
         ];
         let kept = kept.map(|message| (message.clone(), message));

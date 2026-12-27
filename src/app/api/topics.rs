@@ -385,7 +385,7 @@ mod control {
                     } else {
                         ErrorBody {
                             code: "topics_unreachable".into(),
-                            message: "the agent has not offered its topics (omp needs `topics.enabled` and the current Herdr integration)".into(),
+                            message: crate::agent_topics::NOT_OFFERED.into(),
                         }
                     }
                 })?;
