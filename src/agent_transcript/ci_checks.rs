@@ -1893,6 +1893,7 @@ struct ChecksEnded {
     /// GitHub's end time of the newest check. Only ever compared with another
     /// of GitHub's times, never with the local clock, which can be wrong.
     newest_ms: Option<u64>,
+    /// Shows a draft marked ready on GitHub's page, which no mention tells.
     pr_state: Option<PrState>,
     grace_ends: Instant,
 }
@@ -2084,6 +2085,7 @@ impl PrSlotState {
     /// `github_ms` is GitHub's own time, so a PR whose checks ended and which was
     /// last changed long ago needs no further wait. A later change of the PR
     /// alone, such as a comment, never restarts the window: polling must end.
+    /// Only a new mention does, see `fetch_pull_request`.
     fn note_checks_ended(
         &mut self,
         sha: &str,
@@ -4809,6 +4811,13 @@ impl CiPoller {
             return PollOutcome::default();
         };
 
+        // A PR named again may have changed in a way no poll saw, such as closed
+        // and reopened. The wait for late checks starts over, and still counts
+        // from GitHub's times, so a PR untouched for long settles in this poll.
+        if slot.force_meta_refresh {
+            pr.checks_ended = None;
+        }
+
         let start_now = self.clock.now();
         let stale_after = stale_after_for_interval(slot.poll_interval);
         // The poll that settles an open PR reads its head first, so a push
@@ -6057,7 +6066,15 @@ fn parse_gh_invocation(args: &[String]) -> Option<MentionSeed> {
     match group {
         "pr" if matches!(
             subcmd,
-            "create" | "checks" | "view" | "merge" | "edit" | "ready" | "status"
+            "create"
+                | "checks"
+                | "view"
+                | "merge"
+                | "edit"
+                | "ready"
+                | "close"
+                | "reopen"
+                | "status"
         ) =>
         {
             parse_gh_pr(&args[2..])
@@ -6878,6 +6895,13 @@ mod tests {
             "remote: Create a pull request:\nremote:   https://github.com/jerryfane/herdr/pull/new/feat\nSee https://github.com/jerryfane/herdrup/actions/runs/987654321/job/111222\n",
             t0 + 5_000,
         );
+        bash_at(
+            &mut session,
+            "c6",
+            "gh pr close 104 -R jerryfane/herdr && gh pr reopen 104 -R jerryfane/herdr",
+            "✓ Closed pull request jerryfane/herdr#104 (feat)\n✓ Reopened pull request jerryfane/herdr#104 (feat)\n",
+            t0 + 6_000,
+        );
 
         let (mentions, _, _) = with_index(&session.path, |view| view.ci_mentions()).unwrap();
         let mut ids: Vec<String> = mentions.iter().map(|m| m.key.id()).collect();
@@ -6888,6 +6912,7 @@ mod tests {
                 "pr:jerryfane/herdr#101",
                 "pr:jerryfane/herdr#102",
                 "pr:jerryfane/herdr#103",
+                "pr:jerryfane/herdr#104",
                 "run:jerryfane/herdrup/47936685090",
                 "run:jerryfane/herdrup/987654321",
             ]
@@ -7471,6 +7496,72 @@ mod tests {
         assert_eq!(read(&mentions), TranscriptCiCheckStatus::Passed);
         clock.advance(Duration::from_secs(25));
         assert_eq!(read(&mentions), TranscriptCiCheckStatus::Failed);
+    }
+
+    #[test]
+    fn a_settled_pull_request_closed_and_reopened_between_polls_shows_its_new_checks() {
+        const REOPENED_MS: u64 = PR_OPENED_MS;
+        let clock = FakeClock::new(REOPENED_MS - 120_000);
+        let github = clock.clone();
+        // Every poll finds the pull request open. Its own check starts 9 s after
+        // the reopening and fails 10 s later.
+        let (client, calls, _, _) = MockGitHub::build(move |path, _, _| {
+            let now_ms = github.unix_ms();
+            let reopened_secs = now_ms.checked_sub(REOPENED_MS).map(|ms| ms / 1000);
+            let mut response = if path == "/repos/o/r/pulls/1" {
+                let mut pr = pr_body("Open PR", "open", false, "aaaa1111");
+                pr["updated_at"] = json!(match reopened_secs {
+                    None => "2026-11-17T13:09:19Z",
+                    Some(_) => "2026-11-17T13:14:15Z",
+                });
+                ok_json("\"p\"", 4900, pr)
+            } else if path.ends_with("/check-runs?per_page=100") {
+                let mut runs = vec![
+                    json!({"id": 1, "name": "unit", "status": "completed", "conclusion": "success", "completed_at": "2026-11-17T13:09:28Z", "check_suite": {"id": 1}}),
+                ];
+                match reopened_secs {
+                    None | Some(0..9) => {}
+                    Some(9..19) => runs.push(json!({"id": 2, "name": "unit", "status": "in_progress", "check_suite": {"id": 2}})),
+                    Some(_) => runs.push(json!({"id": 2, "name": "unit", "status": "completed", "conclusion": "failure", "completed_at": "2026-11-17T13:14:34Z", "check_suite": {"id": 2}})),
+                }
+                ok_json("\"c\"", 4900, json!({"check_runs": runs}))
+            } else {
+                ok_json("\"s\"", 4900, json!({"state": "success", "statuses": []}))
+            }?;
+            response.date_ms = Some(now_ms);
+            Ok(response)
+        });
+        let poller = Arc::new(CiPoller::new(client, clock.clone(), false));
+        let mut mentions = pr_mentions(1);
+        let read = |mentions: &[Mention]| {
+            poller.select_and_build(mentions.to_vec(), Some(0), 1_765_000_010_000)[0].status
+        };
+        assert_eq!(read(&mentions), TranscriptCiCheckStatus::Passed);
+        clock.advance(Duration::from_secs(25));
+        assert_eq!(read(&mentions), TranscriptCiCheckStatus::Passed);
+        assert_eq!(calls.load(Ordering::SeqCst), 3, "settled on one poll");
+
+        // `gh pr close 1 && gh pr reopen 1` names the pull request again.
+        clock.advance(Duration::from_secs(97));
+        mentions[0].updated_ms += 1000;
+        assert_eq!(read(&mentions), TranscriptCiCheckStatus::Passed);
+        clock.advance(Duration::from_secs(25));
+        assert_eq!(read(&mentions), TranscriptCiCheckStatus::Failed);
+
+        // Naming it before every read costs one poll each and never keeps the
+        // polling alive once the naming stops.
+        for _ in 0..4 {
+            clock.advance(Duration::from_secs(25));
+            mentions[0].updated_ms += 1000;
+            assert_eq!(read(&mentions), TranscriptCiCheckStatus::Failed);
+        }
+        let settled_calls = calls.load(Ordering::SeqCst);
+        assert_eq!(settled_calls, 7 * 3);
+        for _ in 0..4 {
+            clock.advance(Duration::from_secs(25));
+            assert_eq!(read(&mentions), TranscriptCiCheckStatus::Failed);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), settled_calls);
     }
 
     fn pr_mentions(count: u64) -> Vec<Mention> {
