@@ -18,6 +18,22 @@ BIN_DIR_REQUESTED="${HERDR_BIN_DIR:-$HOME/.local/bin}"
 say() { printf '%s\n' "$*"; }
 die() { printf 'install: %s\n' "$*" >&2; exit 1; }
 
+usage() {
+    say "Usage: curl -fsSL https://herdrup.app/install.sh | sh"
+    say ""
+    say "Installs the latest herdr build for the herdrup app as ~/.local/bin/herdr and"
+    say "replaces the herdr that is already there. It takes no arguments except --help."
+    say ""
+    say "Set HERDR_BIN_DIR to install into another directory below your home."
+}
+
+if [ "$#" -gt 0 ]; then
+    case "$1" in
+        -h|--help) usage; exit 0 ;;
+        *) die "unknown argument '$1'; nothing was installed. See --help." ;;
+    esac
+fi
+
 require_command() {
     command -v "$1" >/dev/null 2>&1 || die "$1 is required. Install it, then run this again."
 }
