@@ -442,15 +442,8 @@ impl App {
                 format!("couldn't create {config_dir}: {err}"),
             );
         }
-        let (write_id, write_kind, write_label, write_dir) = (account_id, kind, label, config_dir);
-        let wrote = self.update_config_file("new account", move |content| {
-            crate::config::append_accounts_block(
-                content,
-                &write_id,
-                &write_kind,
-                &write_label,
-                &write_dir,
-            )
+        let wrote = self.update_config_file("new account", |content| {
+            crate::config::append_accounts_block(content, &account_id, &kind, &label, &config_dir)
         });
         if !wrote {
             return super::responses::encode_error(
@@ -458,6 +451,17 @@ impl App {
                 "config_write_failed",
                 "couldn't write the new account to config.toml".to_string(),
             );
+        }
+        // Claude reads its hooks from its config home, so each account needs the
+        // integration in its own; without it `agent.restart` has no session to resume.
+        // The account works either way, so a failure here does not fail the request:
+        // `agent.restart` names the missing integration.
+        if kind == "claude" {
+            if let Err(error) =
+                crate::integration::ensure_claude_session_hook(Path::new(&config_dir))
+            {
+                tracing::warn!(%error, %config_dir, "failed to install the claude integration for a new account");
+            }
         }
         self.apply_config_from_disk(false);
         // Return the refreshed list so the client picks up the new account.
@@ -1116,6 +1120,108 @@ mod tests {
         assert_eq!(accounts[1]["active"], true);
         // Kimi has no live provider, so it is never scheduled for a fetch.
         assert!(!app.usage_refresh_inflight.contains("kimi-main"));
+    }
+
+    /// Creates the Claude account `config_dir` against a config file in `base`.
+    fn create_claude_account(base: &Path, config_dir: &Path) -> serde_json::Value {
+        let prev = std::env::var_os(crate::config::CONFIG_PATH_ENV_VAR);
+        std::env::set_var(crate::config::CONFIG_PATH_ENV_VAR, base.join("config.toml"));
+        let mut app = test_app_with_accounts(Vec::new());
+        let response = app.handle_accounts_create(
+            "req".into(),
+            crate::api::schema::AccountsCreateParams {
+                kind: "claude".into(),
+                label: "Work".into(),
+                config_dir: Some(config_dir.display().to_string()),
+            },
+        );
+        match prev {
+            Some(value) => std::env::set_var(crate::config::CONFIG_PATH_ENV_VAR, value),
+            None => std::env::remove_var(crate::config::CONFIG_PATH_ENV_VAR),
+        }
+        serde_json::from_str(&response).unwrap()
+    }
+
+    #[test]
+    fn a_new_claude_account_gets_the_integration_and_keeps_the_users_settings() {
+        let _guard = crate::config::test_config_env_lock().lock().unwrap();
+        let base = std::env::temp_dir().join(format!("herdr-new-account-{}", std::process::id()));
+        let dir = base.join("claude-work");
+        std::fs::create_dir_all(&dir).unwrap();
+        let user_hook = serde_json::json!({
+            "matcher": "startup",
+            "hooks": [{"type": "command", "command": "echo mine"}],
+        });
+        std::fs::write(
+            dir.join("settings.json"),
+            serde_json::json!({
+                "permissions": {"allow": ["Read"]},
+                "hooks": {"SessionStart": [user_hook]},
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let response = create_claude_account(&base, &dir);
+        assert_eq!(response["result"]["accounts"][0]["id"], "work");
+
+        let settings: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("settings.json")).unwrap())
+                .unwrap();
+        assert_eq!(settings["permissions"]["allow"][0], "Read");
+        let entries = settings["hooks"]["SessionStart"].as_array().unwrap();
+        assert_eq!(entries[0], user_hook);
+        let command = entries
+            .get(1)
+            .and_then(|entry| entry["hooks"][0]["command"].as_str())
+            .expect("a new account's Claude must report its session");
+        assert!(command.contains(&dir.join("hooks").display().to_string()));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// An account home can share the default home's settings through a symlink. The
+    /// integration there already reports its sessions; a second hook would report
+    /// every session of both homes twice.
+    #[cfg(unix)]
+    #[test]
+    fn a_new_claude_account_that_shares_integrated_settings_leaves_them_alone() {
+        let _guard = crate::config::test_config_env_lock().lock().unwrap();
+        let prev_home = std::env::var_os("HOME");
+        let home =
+            std::env::temp_dir().join(format!("herdr-shared-account-{}", std::process::id()));
+        std::env::set_var("HOME", &home);
+        let hook = home.join(".claude/hooks/herdr-agent-state.sh");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::write(&hook, "#!/bin/sh\n").unwrap();
+        let settings = serde_json::json!({"hooks": {"SessionStart": [{
+            "matcher": "",
+            "hooks": [{
+                "type": "command",
+                "command": format!("bash '{}' session", hook.display()),
+            }],
+        }]}})
+        .to_string();
+        std::fs::write(home.join(".claude/settings.json"), &settings).unwrap();
+        let dir = home.join(".claude-2");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::os::unix::fs::symlink(
+            home.join(".claude/settings.json"),
+            dir.join("settings.json"),
+        )
+        .unwrap();
+
+        create_claude_account(&home, &dir);
+        assert_eq!(
+            std::fs::read_to_string(home.join(".claude/settings.json")).unwrap(),
+            settings
+        );
+
+        match prev_home {
+            Some(value) => std::env::set_var("HOME", value),
+            None => std::env::remove_var("HOME"),
+        }
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

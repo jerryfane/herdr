@@ -115,6 +115,8 @@ Claude integration v10 matches only the documented `SessionStart` sources: `star
 
 Herdr uses `~/.claude` by default, or `CLAUDE_CONFIG_DIR` when set. The Claude config directory must already exist. Install writes `hooks/herdr-agent-state.sh` and updates `settings.json` with Herdr hook entries. Uninstall removes the matching hook entries and deletes the hook script.
 
+Every Claude account has its own config directory and needs the integration there. Herdr installs it when you add an account. For an existing account, run `CLAUDE_CONFIG_DIR=<config_dir> herdr integration install claude`, then start its agents again; without it they cannot be restarted from Herdr.
+
 ## Codex
 
 Install the Codex hook:

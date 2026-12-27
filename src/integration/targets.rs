@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Map, Value};
 
 use super::claude_settings::{
-    install as install_claude_settings, uninstall as uninstall_claude_settings,
+    install as install_claude_settings, runs_session_hook, uninstall as uninstall_claude_settings,
 };
 use super::command::hook_command;
 #[cfg(windows)]
@@ -122,8 +122,28 @@ pub(crate) fn remove_legacy_pi_extension_from_omp_dir(dir: &Path) -> io::Result<
 }
 
 pub(crate) fn install_claude() -> io::Result<ClaudeInstallPaths> {
-    let dir = claude_dir()?;
-    check_config_targets(&dir, &["settings.json"])?;
+    install_claude_in(&claude_dir()?)
+}
+
+/// Whether a Claude started in the config home `dir` reports its session: its
+/// settings run herdr's hook, its own copy or, when the settings are shared
+/// with the default home, that home's copy.
+pub(crate) fn claude_session_hook_installed(dir: &Path) -> bool {
+    let Ok(settings) = fs::read_to_string(dir.join("settings.json")) else {
+        return false;
+    };
+    [
+        Some(dir.to_path_buf()),
+        crate::config::default_config_dir("claude"),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|home| home.join("hooks").join(CLAUDE_HOOK_INSTALL_NAME))
+    .any(|hook_path| hook_path.is_file() && runs_session_hook(&settings, &hook_path))
+}
+
+pub(crate) fn install_claude_in(dir: &Path) -> io::Result<ClaudeInstallPaths> {
+    check_config_targets(dir, &["settings.json"])?;
     if !dir.is_dir() {
         return Err(io::Error::other(format!(
             "claude directory not found at {}. install claude code first",
