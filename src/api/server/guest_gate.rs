@@ -698,6 +698,9 @@ fn success_value(id: &str, result: serde_json::Value) -> String {
 /// and the guest gets a fixed message.
 fn guest_error_message(code: &str, message: String) -> String {
     let public = match code {
+        "transcript_unavailable" if message == "the agent's session file could not be found" => {
+            "the agent's session file could not be found"
+        }
         "transcript_unavailable" => "the agent's conversation could not be loaded",
         "image_read_error" => "the image could not be loaded",
         "topics_unreachable" => "the agent's topics cannot be reached right now; try again",
@@ -6437,6 +6440,24 @@ pub(super) mod tests {
                 "code": "transcript_unavailable",
                 "message": "the agent's conversation could not be loaded",
             })
+        );
+    }
+
+    #[test]
+    fn a_guest_sees_missing_session_file_notice_without_host_paths() {
+        assert_eq!(
+            guest_error_message(
+                "transcript_unavailable",
+                "the agent's session file could not be found".into(),
+            ),
+            "the agent's session file could not be found"
+        );
+        assert_eq!(
+            guest_error_message(
+                "transcript_unavailable",
+                "the agent's session file is unreadable: /private/host/path".into(),
+            ),
+            "the agent's conversation could not be loaded"
         );
     }
 
