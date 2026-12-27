@@ -5686,10 +5686,10 @@ fn install_antigravity_cli_rewrites_stale_herdr_block() {
         .unwrap();
 
     // The block is Herdr-owned and rewritten wholesale, so a stale lifecycle
-    // install is migrated to session-only rather than merged with.
+    // install is migrated to the session events rather than merged with.
     assert_eq!(
         block.keys().map(String::as_str).collect::<Vec<_>>(),
-        vec!["PreInvocation"],
+        vec!["PreInvocation", "SessionStart"],
         "stale lifecycle events should be gone"
     );
     let entries = block
