@@ -1,7 +1,7 @@
 id = "agy"
-version = "2026.12.26.4"
-min_engine_version = 6
-updated_at = "2026-12-26T00:00:00Z"
+version = "2026.12.27.1"
+min_engine_version = 7
+updated_at = "2026-12-27T00:00:00Z"
 aliases = ["antigravity", "antigravity-cli"]
 
 [composer]
@@ -51,33 +51,25 @@ region = "whole_recent"
 skip_state_update = true
 builtin = "agy_proactive_feedback_survey"
 
-# A question can open right above the survey, which then hides its options (seen live
-# 2026-12-26: an agent waited two days while shown idle). agy's own question row
-# starts in the first column ("? ..." or "Question 1/2: ..."); answer text is
-# indented, and an answered question is followed by a "> answer" row, which ends
-# the block here and lets the working rule below take over. The character classes
-# after "? " skip an old "? for shortcuts" footer left in the scrollback.
+# The survey can stay up for hours while turns run and questions open above it
+# (seen live 2026-12-26: a working agent stayed at idle, and an open question went
+# unseen for two days). `detect::agy_screen::survey_activity` reads the question row
+# that stays visible; what it cannot read reliably keeps the previous state.
 [[rules]]
 id = "proactive_feedback_survey_question"
 state = "blocked"
 priority = 312
-region = "bottom_non_empty_lines(30)"
 visible_blocker = true
-builtin = "agy_proactive_feedback_survey"
-regex = ['(?m)^(?:\? (?:[^f\s]|f(?:[^o]|o[^r]|or(?:[^ ]| (?:[^s]|s[^h]))))|Question \d+/\d+: \S)[^\n]*\n(?:(?:[ \t]+\S|> \d+\. |[^>●○▸─\s])[^\n]*\n|[ \t\r]*\n){0,24}?[ \t]*How.s\s+the\s+CLI\s+experience\b[^\n]*\n(?:[^\n]*\n)*[ \t]*esc to cancel\b[^\n]*\s*\z']
+builtin = "agy_survey_open_question"
 
-# The survey can stay up for hours while turns and background tasks run below it
-# (seen live 2026-12-26), so preserving the state there froze a working agent at
-# idle. Its footer still tells: "esc to cancel" means working. An ask or permission
-# dialog has that footer too, so with one above the survey the state stays preserved.
+# Permission and trust dialogs above the survey have the same "esc to cancel" footer.
 [[rules]]
 id = "proactive_feedback_survey_working"
 state = "working"
 priority = 311
 region = "bottom_non_empty_lines(14)"
 visible_working = true
-builtin = "agy_proactive_feedback_survey"
-regex = ['(?m)^\s*esc to cancel\b[^\n]*\s*\z']
+builtin = "agy_survey_running"
 not = [
   { line_regex = ['^\s*↑/↓\s+Navigate\b'] },
   { contains = ["do you trust the contents of this project?"] },

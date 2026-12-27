@@ -631,34 +631,175 @@ impl<'a, I: Iterator<Item = &'a str>> BackwardLineTokens<'a, I> {
 ///   non-empty lines with no blank lines or unrelated tokens in between, and
 ///   `How's` must start its line.
 pub(crate) fn screen_has_proactive_feedback_survey(screen: &str) -> bool {
-    let mut rev_lines = screen
-        .lines()
-        .rev()
-        .map(strip_panel_edges)
-        .skip_while(|line| line.is_empty())
-        .peekable();
+    proactive_feedback_survey(screen).is_some()
+}
 
-    if rev_lines
-        .peek()
-        .is_some_and(|line| is_modal_cancel_footer(line))
-    {
-        rev_lines.next();
-        while rev_lines.peek().is_some_and(|line| line.is_empty()) {
-            rev_lines.next();
+struct SurveyBanner {
+    /// Screen lines above the banner.
+    lines_above: usize,
+    cancel_footer: bool,
+}
+
+fn proactive_feedback_survey(screen: &str) -> Option<SurveyBanner> {
+    let mut lines_left = screen.lines().count();
+    let mut rev_lines = screen.lines().rev().map(strip_panel_edges).peekable();
+    let skip_blank = |rev_lines: &mut std::iter::Peekable<_>, lines_left: &mut usize| {
+        while rev_lines.next_if(|line: &&str| line.is_empty()).is_some() {
+            *lines_left -= 1;
         }
+    };
+    skip_blank(&mut rev_lines, &mut lines_left);
+    let cancel_footer = rev_lines
+        .next_if(|line| is_modal_cancel_footer(line))
+        .is_some();
+    if cancel_footer {
+        lines_left -= 1;
+        skip_blank(&mut rev_lines, &mut lines_left);
     }
 
     let mut cursor = BackwardLineTokens::new(rev_lines);
     if !cursor.consume_exact(PROACTIVE_FEEDBACK_CHOICE_TOKENS) {
-        return false;
+        return None;
     }
     if cursor.peek() == PROACTIVE_FEEDBACK_SUBTITLE_TOKENS.last().copied()
         && !cursor.consume_exact(PROACTIVE_FEEDBACK_SUBTITLE_TOKENS)
     {
-        return false;
+        return None;
     }
     if !cursor.consume_exact(PROACTIVE_FEEDBACK_PROMPT_TOKENS) {
-        return false;
+        return None;
     }
-    cursor.at_line_start() && cursor.lines_consumed >= 2
+    (cursor.at_line_start() && cursor.lines_consumed >= 2).then(|| SurveyBanner {
+        lines_above: lines_left - cursor.lines_consumed,
+        cancel_footer,
+    })
+}
+
+/// How far above the survey its question can start. Older rows are scrollback.
+const SURVEY_QUESTION_LINES: usize = 40;
+
+/// What a survey with an `esc to cancel` footer below it is covering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SurveyActivity {
+    /// A question waits for an answer.
+    OpenQuestion,
+    /// No question, or an answered one with output below it.
+    Running,
+    /// A question that cannot be read reliably.
+    Unclear,
+}
+
+/// The survey hides the options of an open question but keeps the question row:
+/// `? <question>` or `Question <k>/<n>: <question>` in the first column. Once
+/// answered, a `> <answer>` row follows it. agy's own prose is indented.
+///
+/// `None` without a survey or without the `esc to cancel` footer.
+pub(crate) fn survey_activity(screen: &str) -> Option<SurveyActivity> {
+    let banner = proactive_feedback_survey(screen).filter(|banner| banner.cancel_footer)?;
+    let above = || {
+        screen
+            .lines()
+            .take(banner.lines_above)
+            .skip(banner.lines_above.saturating_sub(SURVEY_QUESTION_LINES))
+            .map(strip_left_panel_edge)
+    };
+    let Some(question) = above()
+        .enumerate()
+        .filter(|(_, line)| is_question_row(line))
+        .map(|(index, _)| index)
+        .last()
+    else {
+        return Some(SurveyActivity::Running);
+    };
+
+    let below = || above().skip(question + 1);
+    let numbered = |line: &str| {
+        let digits = line.bytes().take_while(u8::is_ascii_digit).count();
+        digits > 0 && line[digits..].starts_with(". ")
+    };
+    // `> 1. Yes` is the highlighted row of an open list only next to other rows.
+    let open_list = below().any(|line| line.starts_with("  ") && numbered(line.trim_start()));
+    let mut answered = false;
+    for line in below() {
+        let line = line.trim_end();
+        if answered {
+            if !line.is_empty() {
+                return Some(SurveyActivity::Running);
+            }
+        } else if let Some(row) = line.strip_prefix("> ").or(line.strip_prefix("▸ ")) {
+            if !(open_list && numbered(row)) {
+                answered = true;
+            }
+        } else if line.starts_with(['●', '○', '▸', '─', '>']) {
+            return Some(SurveyActivity::Unclear);
+        }
+    }
+    Some(if answered {
+        // Either just answered or a question that wrapped onto a `> ` row.
+        SurveyActivity::Unclear
+    } else {
+        SurveyActivity::OpenQuestion
+    })
+}
+
+fn strip_left_panel_edge(line: &str) -> &str {
+    line.strip_prefix(['│', '┃'])
+        .map_or(line, |rest| rest.strip_prefix(' ').unwrap_or(rest))
+}
+
+fn is_question_row(line: &str) -> bool {
+    if let Some(question) = line.strip_prefix("? ") {
+        // agy's idle footer can stay behind in the scrollback.
+        let footer = question
+            .strip_prefix("for shortcuts")
+            .is_some_and(|rest| rest.trim_end().is_empty() || rest.starts_with("  "));
+        return !footer && !question.trim().is_empty();
+    }
+    line.strip_prefix("Question ")
+        .and_then(|rest| rest.split_once(": "))
+        .and_then(|(position, _)| position.split_once('/'))
+        .is_some_and(|(k, n)| k.parse::<u16>().is_ok() && n.parse::<u16>().is_ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{survey_activity, SurveyActivity};
+
+    #[test]
+    fn survey_activity_tells_open_answered_and_unreadable_questions_apart() {
+        use SurveyActivity::{OpenQuestion, Running, Unclear};
+        const BANNER: &str = " How's the CLI experience so far? Help us improve:\n \
+             [1] Good  [2] Fine  [3] Bad  [0] Skip\n";
+        const NARROW: &str = " How's the CLI\n experience so far?\n Help us improve:\n \
+             [1] Good  [2] Fine\n [3] Bad  [0] Skip\n";
+        let old_question = format!("? Merge?\n{}", "  output\n".repeat(45));
+
+        for banner in [BANNER, NARROW] {
+            for (above, expected) in [
+                ("● Ran 2 commands\n  ? indented prose\n", Running),
+                ("? for shortcuts    accept-edits\n\n  Merging.\n", Running),
+                ("? Merge them?\n> Yes\n\n  Merging.\n", Running),
+                (
+                    "? Merge them?\n> 1. merge 2. deploy\n\n  Merging.\n",
+                    Running,
+                ),
+                (&old_question, Running),
+                ("? Merge them?\n  All four?\n", OpenQuestion),
+                ("? Merge all\nfour PRs?\n", OpenQuestion),
+                ("? for shared state, which store?\n", OpenQuestion),
+                ("Question 1/2: Merge?\n> 1. Yes\n  2. No\n", OpenQuestion),
+                ("? First?\n> Yes\n\n? Second?\n", OpenQuestion),
+                ("│ ? Merge them?\n", OpenQuestion),
+                ("? Which applies when x\n> 5 and y is unset?\n", Unclear),
+                ("? Which mark?\n● one\n", Unclear),
+            ] {
+                let screen = format!("{above}\n{banner}\nesc to cancel      accept-edits\n");
+                assert_eq!(survey_activity(&screen), Some(expected), "{screen}");
+            }
+        }
+
+        let idle = format!("? Merge them?\n\n{BANNER}\n? for shortcuts    accept-edits\n");
+        assert_eq!(survey_activity(&idle), None);
+        assert_eq!(survey_activity("? Merge them?\n\nesc to cancel\n"), None);
+    }
 }

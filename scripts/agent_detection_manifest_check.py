@@ -34,8 +34,12 @@ RULE_KEYS = {
     "regex",
     "line_regex",
 }
-BUILTIN_MATCHERS = {"agy_proactive_feedback_survey"}
-BUILTIN_MATCHER_ENGINE_VERSION = 6
+# Builtin matcher -> first engine version that has it.
+BUILTIN_MATCHERS = {
+    "agy_proactive_feedback_survey": 6,
+    "agy_survey_open_question": 7,
+    "agy_survey_running": 7,
+}
 GATE_KEYS = {"all", "any", "not", "contains", "regex", "line_regex"}
 INPUT_RULE_KEYS = GATE_KEYS | {"id", "kind", "priority", "region"}
 INPUT_KINDS = {"confirm", "select", "free_text", "unknown"}
@@ -62,9 +66,9 @@ MAX_MATCHER_CHARS = 512
 # bundled manifest's engine ships. Maps agent id to (bundled version, published
 # version, published sha256). Remove an entry once the bundled manifest ships.
 STAGED_PUBLISHED_MANIFESTS: dict[str, tuple[str, str, str]] = {
-    # Keep engine-1 agy clients on the published manifest until engine-6 ships.
+    # Keep engine-1 agy clients on the published manifest until engine-7 ships.
     "agy": (
-        "2026.12.26.4",
+        "2026.12.27.1",
         "2026.12.01.2",
         "b99c5e8520f6111473b37330fbb5a68d7dfbead44f1a60145be445504172f507",
     ),
@@ -180,9 +184,10 @@ def validate_manifest(path: Path, engine_version: int, *, optional_version: bool
                 f"{path}: rule {rule['id']} region {region!r} requires min_engine_version 3"
             )
         builtin = rule.get("builtin")
-        if builtin is not None and min_engine < BUILTIN_MATCHER_ENGINE_VERSION:
+        required = BUILTIN_MATCHERS[builtin] if builtin is not None else 0
+        if min_engine < required:
             raise CheckError(
-                f"{path}: rule {rule['id']} builtin {builtin!r} requires min_engine_version {BUILTIN_MATCHER_ENGINE_VERSION}"
+                f"{path}: rule {rule['id']} builtin {builtin!r} requires min_engine_version {required}"
             )
 
     for index, rule in enumerate(input_rules):
