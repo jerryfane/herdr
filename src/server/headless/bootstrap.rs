@@ -182,48 +182,37 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
     let loaded_config = config::Config::load();
     crate::platform::lock_server_memory(loaded_config.config.server.lock_memory);
     crate::platform::raise_server_priority(loaded_config.config.server.raise_priority);
-    let mut received = crate::server::handoff::receive(socket_path, token)?;
-    crate::server::handoff::log_import_result(received.manifest.panes.len());
+    let mut stream = crate::server::handoff::connect(socket_path)?;
     // The server that handed off, should this process have to give the unit's main
     // pid back to it.
-    let predecessor = crate::platform::unix_stream_peer_pid(&received.stream);
+    let predecessor = crate::platform::unix_stream_peer_pid(&stream);
     let commit_lost = std::cell::Cell::new(false);
 
     let (api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
     let event_hub = api::EventHub::default();
     let server_stop = crate::server::shutdown::ServerStop::default();
 
-    let mut imports = HashMap::new();
-    for (pane, fd) in received.manifest.panes.into_iter().zip(received.fds) {
-        let pane_id = pane.pane_id;
-        imports.insert(
-            pane_id,
-            crate::handoff_runtime::ImportedHandoffRuntime {
-                master_fd: fd,
-                state: pane,
-            },
-        );
-    }
-
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .on_thread_start(crate::platform::prepare_server_thread)
         .build()
-        .map_err(io::Error::other)?;
+        .map_err(io::Error::other)
+        .inspect_err(|err| crate::server::handoff::reject(&mut stream, err))?;
 
     let federation_store = Arc::new(std::sync::Mutex::new(
         crate::api::federation_store::FederationStore::default(),
     ));
     let result = rt.block_on(async {
-        let mut app = app::App::new_from_handoff(
+        let (mut app, manifest) = receive_and_restore(
+            &mut stream,
+            token,
             &loaded_config.config,
             config::config_diagnostic_summary(&loaded_config.diagnostics),
             api_rx,
             event_hub.clone(),
-            &received.manifest.snapshot,
-            &mut imports,
-        )?;
-        crate::server::handoff::report_restored(&mut received.stream)?;
+        )
+        .inspect_err(|err| crate::server::handoff::reject(&mut stream, err))?;
+        crate::server::handoff::report_restored(&mut stream)?;
         if std::env::var("HERDR_TEST_HANDOFF_IMPORT_FAIL").as_deref() == Ok("after_restored") {
             return Err(io::Error::other(
                 "test handoff import failure after restored",
@@ -257,15 +246,15 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
         )?;
         // Carried across before any client attaches, so the first title sent is
         // the override rather than the configured one it replaced.
-        server.api_window_title = received.manifest.api_window_title.take();
+        server.api_window_title = manifest.api_window_title;
         // A restart announced before the handoff still commits after it.
         server
             .host_shutdown_intent
-            .set(received.manifest.host_shutdown_intent);
+            .set(manifest.host_shutdown_intent);
         // Test fault: answer like a build without lost-commit recovery.
         let main_pid_recovery = crate::server::supervision::is_main_pid_successor()
             && std::env::var_os("HERDR_TEST_HANDOFF_NO_MAIN_PID_RECOVERY").is_none();
-        crate::server::handoff::report_ready(&mut received.stream, main_pid_recovery)?;
+        crate::server::handoff::report_ready(&mut stream, main_pid_recovery)?;
         let committed =
             if std::env::var("HERDR_TEST_HANDOFF_IMPORT_FAIL").as_deref() == Ok("commit_unread") {
                 // Test fault: block until `committed` is queued, then give up without
@@ -276,7 +265,7 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
                 // MSG_PEEK leaves the byte queued.
                 unsafe {
                     libc::recv(
-                        received.stream.as_raw_fd(),
+                        stream.as_raw_fd(),
                         (&raw mut byte).cast(),
                         1,
                         libc::MSG_PEEK,
@@ -287,7 +276,7 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
                 ))
             } else {
                 crate::server::handoff::wait_committed(
-                    &mut received.stream,
+                    &mut stream,
                     crate::server::handoff::COMMIT_TIMEOUT,
                 )
             };
@@ -308,7 +297,7 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
             .app
             .terminal_runtimes
             .nudge_child_redraw_after_handoff();
-        if let Err(err) = crate::server::handoff::report_owned(&mut received.stream) {
+        if let Err(err) = crate::server::handoff::report_owned(&mut stream) {
             warn!(err = %err, "failed to report handoff ownership; continuing as owner");
         }
         info!("handoff import server started");
@@ -319,7 +308,7 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
     rt.shutdown_timeout(Duration::from_millis(100));
     if commit_lost.get() {
         // Serving nothing by now: the server and every runtime were dropped above.
-        drop(received.stream);
+        drop(stream);
         crate::server::supervision::release_main_pid_before_exit_after_lost_commit(predecessor);
     }
     if let Err(err) = &result {
@@ -327,6 +316,41 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
     }
     crate::logging::shutdown("server");
     result
+}
+
+/// The import server's work before `restored`. Runs inside the async runtime, which the
+/// restored panes start their tasks on.
+#[cfg(unix)]
+fn receive_and_restore(
+    stream: &mut std::os::unix::net::UnixStream,
+    token: &str,
+    config: &config::Config,
+    config_diagnostic: Option<String>,
+    api_rx: tokio::sync::mpsc::UnboundedReceiver<api::ApiRequestMessage>,
+    event_hub: api::EventHub,
+) -> io::Result<(app::App, crate::server::handoff::HandoffManifest)> {
+    let (mut manifest, fds) = crate::server::handoff::receive(stream, token)?;
+    crate::server::handoff::log_import_result(manifest.panes.len());
+    let mut imports = HashMap::new();
+    for (pane, fd) in manifest.panes.drain(..).zip(fds) {
+        let pane_id = pane.pane_id;
+        imports.insert(
+            pane_id,
+            crate::handoff_runtime::ImportedHandoffRuntime {
+                master_fd: fd,
+                state: pane,
+            },
+        );
+    }
+    let app = app::App::new_from_handoff(
+        config,
+        config_diagnostic,
+        api_rx,
+        event_hub,
+        &manifest.snapshot,
+        &mut imports,
+    )?;
+    Ok((app, manifest))
 }
 
 #[cfg(not(unix))]

@@ -18,9 +18,10 @@ use tracing::{error, info, warn};
 
 #[cfg(unix)]
 const HANDOFF_VERSION: u32 = 1;
-/// Starts the line an import server sends instead of `validated` or `restored` when it
-/// gives up; the reason follows. A server from before this line fails the handoff on it
-/// as on any other unexpected answer, and an older import server just closes the stream.
+/// Starts the line an import server sends in place of its next answer when it gives up
+/// before `restored`; the reason follows ([`reject`]). After `restored` it only closes
+/// the stream. A server from before this line fails the handoff on it as on any other
+/// unexpected answer, and an older import server just closes the stream.
 #[cfg(unix)]
 const REJECTED: &str = "rejected ";
 #[cfg(unix)]
@@ -54,13 +55,6 @@ pub(crate) struct HandoffManifest {
     /// committed. Absent from manifests written before this field existed.
     #[serde(default)]
     pub host_shutdown_intent: Option<crate::platform::HostShutdownIntent>,
-}
-
-#[cfg(unix)]
-pub(crate) struct ReceivedHandoff {
-    pub manifest: HandoffManifest,
-    pub fds: Vec<RawFd>,
-    pub stream: UnixStream,
 }
 
 #[cfg(unix)]
@@ -315,33 +309,31 @@ pub(crate) fn wait_owned_ack(stream: &mut UnixStream, timeout: Duration) -> io::
 }
 
 #[cfg(unix)]
-pub(crate) fn receive(socket_path: &Path, token: &str) -> io::Result<ReceivedHandoff> {
-    let mut stream = UnixStream::connect(socket_path).inspect_err(log_import_failure)?;
-    match receive_on(&mut stream, token) {
-        Ok((manifest, fds)) => Ok(ReceivedHandoff {
-            manifest,
-            fds,
-            stream,
-        }),
-        Err(err) => {
-            // Logged first: the old server kills this process once it has the line.
-            log_import_failure(&err);
-            // Best effort: the old server may be what went away.
-            let _ = stream.write_all(format!("{REJECTED}{err}\n").as_bytes());
-            Err(err)
-        }
-    }
+pub(crate) fn connect(socket_path: &Path) -> io::Result<UnixStream> {
+    UnixStream::connect(socket_path).inspect_err(log_import_failure)
+}
+
+/// Tells the old server why this import server gives up. Only before
+/// [`report_restored`], and once: the old server reads one line.
+#[cfg(unix)]
+pub(crate) fn reject(stream: &mut UnixStream, err: &io::Error) {
+    // Logged first: the old server kills this process once it has the line.
+    log_import_failure(err);
+    // Best effort: the old server may be what went away.
+    let _ = stream.write_all(format!("{REJECTED}{err}\n").as_bytes());
 }
 
 #[cfg(unix)]
-fn receive_on(stream: &mut UnixStream, token: &str) -> io::Result<(HandoffManifest, Vec<RawFd>)> {
+pub(crate) fn receive(
+    stream: &mut UnixStream,
+    token: &str,
+) -> io::Result<(HandoffManifest, Vec<RawFd>)> {
     stream.write_all(token.as_bytes())?;
     stream.write_all(b"\n")?;
     stream.flush()?;
 
     let manifest_line = read_line_unbuffered(stream)?;
-    let manifest: HandoffManifest =
-        serde_json::from_str(&manifest_line).map_err(io::Error::other)?;
+    let manifest: HandoffManifest = serde_json::from_str(&manifest_line).map_err(manifest_error)?;
     if manifest.version != HANDOFF_VERSION {
         return Err(io::Error::other(format!(
             "unsupported handoff version {}",
@@ -373,6 +365,25 @@ fn receive_on(stream: &mut UnixStream, token: &str) -> io::Result<(HandoffManife
     stream.flush()?;
     let fds = recv_fds(stream, manifest.panes.len())?;
     Ok((manifest, fds))
+}
+
+/// Leaves out serde_json's own text, which quotes the value it could not read: the
+/// manifest holds private pane text, and this reason goes to the log and the API.
+#[cfg(unix)]
+fn manifest_error(err: serde_json::Error) -> io::Error {
+    use serde_json::error::Category;
+
+    let category = match err.classify() {
+        Category::Io => "io",
+        Category::Syntax => "syntax",
+        Category::Data => "data",
+        Category::Eof => "end of input",
+    };
+    io::Error::other(format!(
+        "can't read the handoff manifest ({category} error at line {} column {})",
+        err.line(),
+        err.column()
+    ))
 }
 
 #[cfg(unix)]
