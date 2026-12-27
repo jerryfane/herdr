@@ -12,6 +12,9 @@ const DEFAULT_RETAINED_LOG_FILES: usize = 0;
 /// How long the log drops lines after an error before it opens its file again, so a
 /// full disk costs one attempt per delay instead of one per line.
 const LOG_RETRY_DELAY: Duration = Duration::from_secs(30);
+/// Written before the first line after an error. It starts with a newline because the
+/// error can have cut off the last line.
+const LOG_GAP_MARKER: &[u8] = b"\nlog resumed after a write error, lines are missing\n";
 
 pub(crate) fn init_file_logging(file_name: &str) {
     let Ok(make_writer) = RotatingFileMakeWriter::new(
@@ -527,7 +530,10 @@ impl Write for RotatingFileGuard {
         if state.retry_at.is_some_and(|at| Instant::now() < at) {
             return Ok(buf.len());
         }
-        if state.rotate_if_needed(buf.len() as u64).is_err() {
+        let ready = state
+            .rotate_if_needed(buf.len() as u64)
+            .and_then(|()| state.mark_gap());
+        if ready.is_err() {
             state.pause_after_error();
             return Ok(buf.len());
         }
@@ -579,6 +585,19 @@ impl RotatingFileState {
         self.file = None;
         self.retry_at = Some(Instant::now() + LOG_RETRY_DELAY);
     }
+
+    fn mark_gap(&mut self) -> io::Result<()> {
+        if self.retry_at.is_none() {
+            return Ok(());
+        }
+        if let Some(file) = self.file.as_mut() {
+            file.write_all(LOG_GAP_MARKER)?;
+            self.current_size += LOG_GAP_MARKER.len() as u64;
+        }
+        self.retry_at = None;
+        Ok(())
+    }
+
     fn rotate_if_needed(&mut self, incoming_len: u64) -> io::Result<()> {
         if self.file.is_none() {
             self.open_current_file()?;
@@ -726,15 +745,16 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
+    #[cfg(target_os = "linux")]
+    fn let_the_retry_delay_pass(writer: &RotatingFileMakeWriter) {
+        writer.state.lock().unwrap().retry_at = Some(Instant::now());
+    }
+
     /// 2026-11-30: a disk that was full for a while ended the server log until the
     /// server was replaced a day later. `/dev/full` fails writes like a full disk.
     #[cfg(target_os = "linux")]
     #[test]
     fn the_log_continues_after_a_full_disk() {
-        fn let_the_retry_delay_pass(writer: &RotatingFileMakeWriter) {
-            writer.state.lock().unwrap().retry_at = Some(Instant::now());
-        }
-
         let path = temp_log_path("full-disk");
         let dir = path.parent().unwrap().to_path_buf();
         let writer = RotatingFileMakeWriter::new(dir.clone(), "herdr.log", 1024, 0).unwrap();
@@ -747,9 +767,56 @@ mod tests {
         let_the_retry_delay_pass(&writer);
         guard.write_all(b"back\n").unwrap();
 
-        assert_eq!(fs::read_to_string(&path).unwrap(), "back\n");
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "\nlog resumed after a write error, lines are missing\nback\n"
+        );
 
         let _ = fs::remove_dir_all(dir);
+    }
+
+    /// A pipe that nobody empties takes a part of a long line and then fails, like a
+    /// disk that fills up in the middle of a line.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_line_cut_off_by_a_full_disk_does_not_swallow_the_next_one() {
+        use std::io::Read;
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let (mut log, _) = io::pipe().unwrap();
+        let fd = log.as_raw_fd().to_string();
+        let writer =
+            RotatingFileMakeWriter::new(PathBuf::from("/proc/self/fd"), &fd, 0, 0).unwrap();
+        let filling = OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(format!("/proc/self/fd/{fd}"))
+            .unwrap();
+        writer.state.lock().unwrap().file = Some(filling);
+
+        let line = format!("cut {}\n", "x".repeat(4 * 1024 * 1024));
+        let mut guard = writer.make_writer();
+        guard.write_all(line.as_bytes()).unwrap();
+        let mut written = String::new();
+        log.read_to_string(&mut written).unwrap();
+        assert!(written.starts_with("cut x") && written.len() < line.len());
+
+        let_the_retry_delay_pass(&writer);
+        guard.write_all(b"back\n").unwrap();
+        guard.write_all(b"next\n").unwrap();
+        writer.state.lock().unwrap().file = None;
+        log.read_to_string(&mut written).unwrap();
+
+        let after_the_cut: Vec<_> = written.lines().skip(1).collect();
+        assert_eq!(
+            after_the_cut,
+            [
+                "log resumed after a write error, lines are missing",
+                "back",
+                "next"
+            ]
+        );
     }
 
     #[test]
