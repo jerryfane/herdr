@@ -164,6 +164,8 @@ const CHAT_CAPABILITIES: &[&str] = &[
     "agent_transcript_topic",
     "transcript_relay_entries",
     "transcript_agy",
+    "transcript_claude",
+    "transcript_codex",
     "agent_topic_suggestions",
     "agent_topics_switch",
     "agent_topics_switch_when_idle",
