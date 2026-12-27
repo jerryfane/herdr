@@ -194,19 +194,13 @@ const failedEnd = (errorMessage: string) => ({
   messages: [{ role: "assistant", stopReason: "error", errorMessage }],
 });
 
-const secret = "Zx9".repeat(12);
-for (const [error, shown] of [
-  ["401 invalid x-api-key", "401 invalid x-api-key"],
-  ["You have hit your usage limit", "You have hit your usage limit"],
-  [`401 Incorrect API key provided: sk-proj-${secret}`, "401 Incorrect API key provided: [redacted]"],
-  [`403 for https://me:${secret}@proxy.test/v1?key=${secret}&alt=sse`, "403 for https://[redacted]@proxy.test/v1?key=[redacted]&alt=sse"],
-  ["401 Authorization: Bearer abc-def-123", "401 Authorization: Bearer [redacted]"],
-  [`400 unknown account ${secret}`, "400 unknown account [redacted]"],
-  // The cut must not leave the start of a key it splits.
-  [`${"x ".repeat(250)}sk-ant-${secret}`, `${"x ".repeat(250)}[redacted]`],
-  ["y ".repeat(600), "y ".repeat(256)],
+for (const error of [
+  "401 invalid x-api-key",
+  "You have hit your usage limit",
+  // Herdr hides keys, and knows them only whole: no cut here may split one.
+  `${"x ".repeat(250)}sk-ant-${"Zx9".repeat(12)}`,
 ]) {
-  test(`a failed run says why, without secrets: ${shown.slice(0, 60)}`, async () => {
+  test(`a failed run says why: ${error.slice(0, 60)}`, async () => {
     const emit = await installExtension();
     const context = agentContext(false);
 
@@ -216,7 +210,7 @@ for (const [error, shown] of [
 
     expect(taken.map(({ params }) => [params.state, params.message])).toEqual([
       ["working", undefined],
-      ["idle", shown],
+      ["idle", error],
     ]);
   });
 }
@@ -253,6 +247,27 @@ test("an announced retry that never starts ends idle with the error", async () =
   expect(states(taken)).toEqual(["working"]);
   await waitFor(() => taken.length === 2);
   expect(taken[1].params).toMatchObject({ state: "idle", message: "529 Overloaded" });
+});
+
+test("an approval during the wait for a retry that never starts still ends idle", async () => {
+  process.env.HERDR_OMP_RETRY_GRACE_MS = "20";
+  const emit = await installExtension();
+  const context = agentContext(false);
+
+  emit("session_start", {}, context);
+  emit("agent_end", failedEnd("529 Overloaded"), context);
+  emit("auto_retry_start", { delayMs: 200 }, context);
+  emit("tool_approval_requested", { toolName: "bash" }, context);
+  await waitFor(() => taken.at(-1)?.params.state === "blocked");
+  emit("tool_approval_resolved", {}, context);
+  await waitFor(() => taken.at(-1)?.params.state === "idle");
+
+  expect(taken.map(({ params }) => [params.state, params.message])).toEqual([
+    ["working", undefined],
+    ["blocked", "bash approval"],
+    ["working", undefined],
+    ["idle", "529 Overloaded"],
+  ]);
 });
 
 test("a cancelled retry is idle at once", async () => {
