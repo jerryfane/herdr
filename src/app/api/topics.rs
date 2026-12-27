@@ -505,7 +505,7 @@ mod control {
                     return;
                 }
             };
-            self.follow_topic_changes(&target);
+            self.follow_topic_changes(&target.terminal_id, &target.control);
             // Suggestion state changes reach `agent.topics.changed` through
             // the agent's own `topic_update` stream this request follows.
             if matches!(command, TopicCommand::List) {
@@ -535,12 +535,6 @@ mod control {
             }
         }
 
-        /// Start following the agent's topic changes unless a reader already
-        /// does.
-        fn follow_topic_changes(&self, target: &TopicsTarget) {
-            self.follow_topic_changes_for(&target.terminal_id, &target.control, false);
-        }
-
         /// Learn for a `when_idle` switch which topics of `terminal_id` are
         /// active, if it offers a control: follow their changes, and ask for
         /// the list unless the kept one is current. Until the agent answered
@@ -550,38 +544,32 @@ mod control {
             let Some(control) = self.agent_controls.handle(terminal_id) else {
                 return;
             };
-            if self.follow_topic_changes_for(terminal_id, &control, true) {
-                control.list.mark_unfollowed();
-            }
+            self.follow_topic_changes(terminal_id, &control);
             if control.list.is_behind() {
                 start_topic_list_refresh(terminal_id, &control, &self.event_tx);
             }
         }
 
-        /// False when a reader already follows the changes. With `then_list`,
-        /// a new reader asks for the list once it follows them, so a change
-        /// between an earlier answer and its first update is not lost.
-        fn follow_topic_changes_for(
-            &self,
-            terminal_id: &str,
-            control: &ControlHandle,
-            then_list: bool,
-        ) -> bool {
+        /// Start following the agent's topic changes unless a reader already
+        /// does. What was kept until now is no longer trusted: the new reader
+        /// asks for the list once it follows the changes, so none is lost
+        /// between an earlier answer and its first update.
+        fn follow_topic_changes(&self, terminal_id: &str, control: &ControlHandle) {
             if !control.updates.claim() {
-                return false;
+                return;
             }
+            control.list.mark_unfollowed();
             let cloned_control = control.clone();
             let terminal_id = terminal_id.to_owned();
             let event_tx = self.event_tx.clone();
             let spawned =
                 crate::thread_spawn::spawn_named("herdr-agent-topic-updates", move || {
-                    read_topic_changes(&terminal_id, &cloned_control, then_list, &event_tx);
+                    read_topic_changes(&terminal_id, &cloned_control, &event_tx);
                     cloned_control.updates.release();
                 });
             if spawned.is_err() {
                 control.updates.release();
             }
-            true
         }
 
         /// The topic list kept for the agent's endpoint; before the agent
@@ -638,9 +626,9 @@ mod control {
             self.sync_topics_switch_for_topic_change(terminal_id, reason);
         }
 
-        /// The agent behind endpoint `generation` answered with topics Herdr
-        /// did not know, or failed to: arm a waiting `when_idle` switch
-        /// unless a topic is active.
+        /// The agent behind endpoint `generation` was asked for its topics,
+        /// and answered or failed to: arm a waiting `when_idle` switch unless
+        /// a topic is active.
         pub(crate) fn handle_agent_topics_asked(&mut self, terminal_id: &str, generation: u64) {
             if !self.agent_controls.is_current(terminal_id, generation) {
                 return;
@@ -660,7 +648,6 @@ mod control {
     fn read_topic_changes(
         terminal_id: &str,
         control: &ControlHandle,
-        then_list: bool,
         event_tx: &crate::events::AppEventSender,
     ) {
         let connection = match ControlConnection::open(&control.endpoint) {
@@ -683,9 +670,7 @@ mod control {
                 return;
             }
         };
-        if then_list {
-            start_topic_list_refresh(terminal_id, control, event_tx);
-        }
+        start_topic_list_refresh(terminal_id, control, event_tx);
         while let Some(change) = updates.next_change() {
             // The kept list takes what the change says for sure at once and
             // is refreshed from the agent behind it.
@@ -803,16 +788,15 @@ mod control {
     /// `agent.topics.changed` (`listed`) when the list changed. Each round
     /// retries a failed ask after each of [`TOPIC_LIST_RETRIES`], and only
     /// a round whose retries all failed counts as failed, so a list request
-    /// waiting for the round gets the retry's answer. A refresh of a list
-    /// that was behind ends with [`AppEvent::AgentTopicsAsked`].
+    /// waiting for the round gets the retry's answer. It ends with
+    /// [`AppEvent::AgentTopicsAsked`], as a switch may have begun to wait
+    /// for it at any moment.
     fn refresh_topic_list(
         terminal_id: &str,
         control: &ControlHandle,
         event_tx: &crate::events::AppEventSender,
     ) {
-        let mut was_behind = false;
         loop {
-            was_behind |= control.list.is_behind();
             let mut retries = TOPIC_LIST_RETRIES.iter();
             loop {
                 let ticket = control.list.ticket();
@@ -848,12 +832,10 @@ mod control {
                 }
             }
             if !control.list.end_refresh() {
-                if was_behind {
-                    let _ = event_tx.blocking_send(AppEvent::AgentTopicsAsked {
-                        terminal_id: terminal_id.to_owned(),
-                        generation: control.generation,
-                    });
-                }
+                let _ = event_tx.blocking_send(AppEvent::AgentTopicsAsked {
+                    terminal_id: terminal_id.to_owned(),
+                    generation: control.generation,
+                });
                 return;
             }
         }

@@ -14,7 +14,7 @@
 
 pub(crate) mod control;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
@@ -231,8 +231,9 @@ struct ListState {
     stored: u64,
     /// The ticket of the last change applied to `list`.
     changed: u64,
-    /// The last change started a topic, which `list` may not have yet.
-    started: bool,
+    /// The topics the changes since `list` started and did not end: `list`
+    /// may not have them yet.
+    started: HashSet<String>,
     /// Up to this ticket the agent's changes were not followed: what is kept
     /// from before says nothing about its topics now.
     unfollowed: u64,
@@ -324,7 +325,7 @@ impl ListCache {
         if state.stored.max(state.changed) <= state.unfollowed {
             return false;
         }
-        if state.started && state.stored < state.changed {
+        if !state.started.is_empty() {
             return true;
         }
         state.list.as_ref().is_some_and(|list| {
@@ -348,6 +349,12 @@ impl ListCache {
     pub(crate) fn mark_unfollowed(&self) {
         let mut state = self.lock();
         state.unfollowed = state.seq;
+        state.started.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_refreshing(&self) -> bool {
+        self.lock().refreshing
     }
 
     /// Fill an empty cache with `list`; what the cache holds afterwards.
@@ -391,6 +398,8 @@ impl ListCache {
         }
         if ticket < state.changed {
             list.stale = true;
+        } else {
+            state.started.clear();
         }
         let changed = match state.list.as_ref() {
             Some(kept) => kept.topics != list.topics || kept.suggestions != list.suggestions,
@@ -509,11 +518,13 @@ impl ListCache {
         state.changed = state.seq;
         match reason {
             AgentTopicChangeReason::Spawned | AgentTopicChangeReason::TurnStarted => {
-                state.started = true;
+                state.started.insert(topic_id.to_owned());
             }
             AgentTopicChangeReason::TurnSettled
             | AgentTopicChangeReason::Closed
-            | AgentTopicChangeReason::StartFailed => state.started = false,
+            | AgentTopicChangeReason::StartFailed => {
+                state.started.remove(topic_id);
+            }
             _ => {}
         }
         let Some(list) = state.list.as_mut() else {
@@ -918,6 +929,18 @@ mod tests {
         cache.refresh_failed(failure());
         assert!(!cache.end_refresh());
         assert!(cache.has_active_topics(), "topic b started");
+        cache.apply_change("b", AgentTopicChangeReason::TurnSettled);
+        assert!(!cache.has_active_topics());
+    }
+
+    #[test]
+    fn a_started_topic_stays_active_while_another_one_settles() {
+        let cache = ListCache::default();
+        let asked = cache.ticket();
+        cache.apply_change("b", AgentTopicChangeReason::Spawned);
+        cache.store(asked, answer(vec![topic("a", AgentTopicState::Running)], 1));
+        cache.apply_change("a", AgentTopicChangeReason::TurnSettled);
+        assert!(cache.has_active_topics(), "topic b still runs");
         cache.apply_change("b", AgentTopicChangeReason::TurnSettled);
         assert!(!cache.has_active_topics());
     }
