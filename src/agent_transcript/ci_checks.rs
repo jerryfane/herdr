@@ -24,8 +24,8 @@
 //!   `MAX_FETCHES = 2` concurrent workers, scales refresh intervals with the
 //!   number of wanted checks while keeping the most recently opened session
 //!   hot, skips `/jobs` on background-only running workflows, and stops
-//!   permanently once a PR is merged/closed, all its commit's checks have been
-//!   completed for `LATE_CHECK_GRACE`, or a workflow run completes.
+//!   permanently once a PR is merged/closed, `LATE_CHECK_GRACE` has passed since
+//!   its commit's checks ended and it was opened, or a workflow run completes.
 //! - Cache slots are classified into `Held::{Finished, Inactive, Current, Unknown}` using
 //!   the transcript record clock (not wall clock) so evicted ancient PRs never
 //!   resurrect as pending, confirmed non-active checks unpin on earlier turns,
@@ -96,8 +96,10 @@ const SCALED_REFRESH_PER_SLOT_SECS: u64 = 12;
 const WANTED_FOR: Duration = Duration::from_secs(60);
 /// Minimum interval between polls for an unfinished check.
 const STATUS_REFRESH: Duration = Duration::from_secs(25);
-/// How long an open PR is still polled after its last check ended: GitHub lists
-/// a job behind `needs:` only once the job before it has ended.
+/// How long an open PR is still polled after its last check ended or it was
+/// itself last changed: GitHub lists a job behind `needs:` only once the job
+/// before it has ended, and a PR's own checks only some time after it is opened,
+/// reopened or marked ready.
 const LATE_CHECK_GRACE: Duration = Duration::from_secs(60);
 /// How often an open PR with active checks re-checks `/pulls/{n}` for a new
 /// `head_sha` (unless a newer transcript mention supplies one sooner).
@@ -1891,6 +1893,7 @@ struct ChecksEnded {
     /// GitHub's end time of the newest check. Only ever compared with another
     /// of GitHub's times, never with the local clock, which can be wrong.
     newest_ms: Option<u64>,
+    pr_state: Option<PrState>,
     grace_ends: Instant,
 }
 
@@ -2076,9 +2079,11 @@ impl PrSlotState {
     }
 
     /// Starts the `LATE_CHECK_GRACE` window when every check on `sha` has
-    /// ended, restarts it when the head moved or a later check ended since, and
-    /// drops it while any check is open or unread. `github_ms` is GitHub's own
-    /// time, so checks that ended long ago need no further wait.
+    /// ended, restarts it when the head moved, a later check ended or a draft
+    /// was marked ready since, and drops it while any check is open or unread.
+    /// `github_ms` is GitHub's own time, so a PR whose checks ended and which was
+    /// last changed long ago needs no further wait. A later change of the PR
+    /// alone, such as a comment, never restarts the window: polling must end.
     fn note_checks_ended(
         &mut self,
         sha: &str,
@@ -2093,17 +2098,19 @@ impl PrSlotState {
             return;
         }
         let newest_ms = self.combined.as_ref().and_then(|c| c.snapshot.updated_ms);
-        if self
-            .checks_ended
-            .as_ref()
-            .is_none_or(|ended| ended.sha != sha || ended.newest_ms != newest_ms)
-        {
+        let meta = self.pr_meta.data.as_ref();
+        let pr_state = meta.map(|m| m.state);
+        if self.checks_ended.as_ref().is_none_or(|ended| {
+            ended.sha != sha || ended.newest_ms != newest_ms || ended.pr_state != pr_state
+        }) {
+            let changed_ms = newest_ms.max(meta.and_then(|m| m.updated_ms));
             let age_ms = github_ms
-                .zip(newest_ms)
-                .map_or(0, |(github, newest)| github.saturating_sub(newest));
+                .zip(changed_ms)
+                .map_or(0, |(github, changed)| github.saturating_sub(changed));
             self.checks_ended = Some(ChecksEnded {
                 sha: sha.to_owned(),
                 newest_ms,
+                pr_state,
                 grace_ends: now + LATE_CHECK_GRACE.saturating_sub(Duration::from_millis(age_ms)),
             });
         }
@@ -3320,8 +3327,6 @@ struct CiState {
     primary_rate_limit_generation: u64,
     secondary: SecondaryRateLimitState,
     auth_disabled_until: Option<Instant>,
-    /// GitHub's own time of the latest response.
-    github_ms: Option<u64>,
 }
 
 /// Detects GitHub's documented secondary rate-limit HTTP 403 responses
@@ -3553,7 +3558,6 @@ impl CiState {
         now: Instant,
         now_unix_ms: u64,
     ) -> RateLimitObservation {
-        self.github_ms = response.date_ms;
         let reserve = rate_limit_reserve(response.rate_limit_limit);
         let low_remaining = response
             .rate_limit_remaining
@@ -3724,6 +3728,8 @@ struct EndpointFetchResult {
     partial_error: bool,
     confirmed_at: Option<Instant>,
     confirmed_unix_ms: Option<u64>,
+    /// GitHub's own time of the confirming response.
+    confirmed_github_ms: Option<u64>,
 }
 
 enum FirstPageResponse<T> {
@@ -3732,6 +3738,7 @@ enum FirstPageResponse<T> {
         etag: Option<String>,
         at: Instant,
         unix_ms: u64,
+        github_ms: Option<u64>,
         stop: FetchStop,
     },
     Finished(EndpointFetchResult),
@@ -4246,6 +4253,7 @@ impl CiPoller {
                     partial_error: false,
                     confirmed_at: None,
                     confirmed_unix_ms: None,
+                    confirmed_github_ms: None,
                 });
             }
         };
@@ -4269,6 +4277,7 @@ impl CiPoller {
                             etag: resp.etag,
                             at: resp_now,
                             unix_ms: resp_unix_ms,
+                            github_ms: resp.date_ms,
                             stop,
                         },
                         None => FirstPageResponse::Finished(EndpointFetchResult {
@@ -4279,6 +4288,7 @@ impl CiPoller {
                             partial_error: false,
                             confirmed_at: None,
                             confirmed_unix_ms: None,
+                            confirmed_github_ms: None,
                         }),
                     },
                     304 => {
@@ -4294,6 +4304,7 @@ impl CiPoller {
                                 partial_error: false,
                                 confirmed_at: Some(resp_now),
                                 confirmed_unix_ms: Some(resp_unix_ms),
+                                confirmed_github_ms: resp.date_ms,
                             })
                         } else {
                             cache.etag = None;
@@ -4305,6 +4316,7 @@ impl CiPoller {
                                 partial_error: false,
                                 confirmed_at: None,
                                 confirmed_unix_ms: None,
+                                confirmed_github_ms: None,
                             })
                         }
                     }
@@ -4316,6 +4328,7 @@ impl CiPoller {
                         partial_error: false,
                         confirmed_at: None,
                         confirmed_unix_ms: None,
+                        confirmed_github_ms: None,
                     }),
                     403 if !obs.response_throttled => {
                         // Explicit permission denial is orthogonal to proactive
@@ -4329,6 +4342,7 @@ impl CiPoller {
                             partial_error: false,
                             confirmed_at: None,
                             confirmed_unix_ms: None,
+                            confirmed_github_ms: None,
                         })
                     }
                     _ => FirstPageResponse::Finished(EndpointFetchResult {
@@ -4339,6 +4353,7 @@ impl CiPoller {
                         partial_error: false,
                         confirmed_at: None,
                         confirmed_unix_ms: None,
+                        confirmed_github_ms: None,
                     }),
                 }
             }
@@ -4351,6 +4366,7 @@ impl CiPoller {
                     partial_error: false,
                     confirmed_at: None,
                     confirmed_unix_ms: None,
+                    confirmed_github_ms: None,
                 })
             }
             Err(HttpError::Transient(err)) => {
@@ -4372,6 +4388,7 @@ impl CiPoller {
                     partial_error: false,
                     confirmed_at: None,
                     confirmed_unix_ms: None,
+                    confirmed_github_ms: None,
                 })
             }
         }
@@ -4398,6 +4415,7 @@ impl CiPoller {
                 etag,
                 at,
                 unix_ms,
+                github_ms,
                 stop,
             } => {
                 cache.set_payload(sha, etag, parsed, at);
@@ -4407,6 +4425,7 @@ impl CiPoller {
                     partial_error: false,
                     confirmed_at: Some(at),
                     confirmed_unix_ms: Some(unix_ms),
+                    confirmed_github_ms: github_ms,
                 }
             }
             FirstPageResponse::Finished(res) => res,
@@ -4507,7 +4526,7 @@ impl CiPoller {
         cache: &mut CommitEndpointCache<CheckRunsPayload>,
     ) -> EndpointFetchResult {
         let page1_path = format!("/repos/{repo}/commits/{sha}/check-runs?per_page=100");
-        let (page1, page1_etag, page1_at, page1_unix_ms, mut stop) = match self
+        let (page1, page1_etag, page1_at, page1_unix_ms, page1_github_ms, mut stop) = match self
             .fetch_commit_first_page(
                 key,
                 EndpointKind::CheckRuns,
@@ -4521,8 +4540,9 @@ impl CiPoller {
                 etag,
                 at,
                 unix_ms,
+                github_ms,
                 stop,
-            } => (parsed, etag, at, unix_ms, stop),
+            } => (parsed, etag, at, unix_ms, github_ms, stop),
             FirstPageResponse::Finished(res) => return res,
         };
 
@@ -4562,6 +4582,7 @@ impl CiPoller {
                 partial_error: false,
                 confirmed_at: Some(page1_at),
                 confirmed_unix_ms: Some(page1_unix_ms),
+                confirmed_github_ms: page1_github_ms,
             };
         }
 
@@ -4773,6 +4794,7 @@ impl CiPoller {
             partial_error,
             confirmed_at: Some(last_at),
             confirmed_unix_ms: Some(last_unix_ms),
+            confirmed_github_ms: page1_github_ms,
         }
     }
 
@@ -5085,9 +5107,12 @@ impl CiPoller {
 
             // An open PR settles only when BOTH Check Runs (non-empty,
             // complete) and Commit Statuses (complete) were confirmed on this
-            // poll and are currently fresh in `combined` with all jobs done for
-            // `LATE_CHECK_GRACE`, and the head was read in this poll too.
-            let github_ms = lock(&self.state).github_ms;
+            // poll and are currently fresh in `combined` with all jobs done, the
+            // `LATE_CHECK_GRACE` window is over, and the head was read in this
+            // poll too.
+            let github_ms = cr_res
+                .and_then(|r| r.confirmed_github_ms)
+                .max(cs_res.and_then(|r| r.confirmed_github_ms));
             pr.note_checks_ended(sha, eval_now, github_ms, stale_after);
             let open_pr_done = need_pr_meta
                 && cr_confirmed
@@ -7329,7 +7354,9 @@ mod tests {
                     return Err(HttpError::Transient("offline".into()));
                 }
                 let body = if path == "/repos/o/r/pulls/1" {
-                    pr_body("Open PR", "open", false, "aaaa1111")
+                    let mut pr = pr_body("Open PR", "open", false, "aaaa1111");
+                    pr["updated_at"] = json!("2025-12-06T05:30:00Z");
+                    pr
                 } else if path.ends_with("/check-runs?per_page=100") {
                     json!({"check_runs": [{"id": 1, "name": "ci", "status": "completed", "conclusion": "success", "completed_at": ended_at}]})
                 } else {
@@ -7347,6 +7374,103 @@ mod tests {
             clock.advance(Duration::from_secs(600));
             assert_eq!(read(), reopened, "ended at {ended_at}");
         }
+    }
+
+    /// 2026-11-17T13:14:15Z
+    const PR_OPENED_MS: u64 = 1_794_921_255_000;
+
+    /// A commit whose push check passed at 13:09:28. Its pull request is a draft
+    /// until `PR_OPENED_MS`; its own check starts 7 s later, takes 10 s, and is
+    /// listed only once it has started. Somebody comments every 25 s from then on.
+    fn pr_opened_on_a_passed_commit(
+        clock: &Arc<FakeClock>,
+        conclusion: &'static str,
+    ) -> MockHarness {
+        let github = clock.clone();
+        MockGitHub::build(move |path, _, _| {
+            let now_ms = github.unix_ms();
+            let open_secs = now_ms.checked_sub(PR_OPENED_MS).map(|ms| ms / 1000);
+            let mut response = if path == "/repos/o/r/pulls/1" {
+                let mut pr = pr_body("Open PR", "open", false, "aaaa1111");
+                pr["draft"] = json!(open_secs.is_none());
+                pr["updated_at"] = match open_secs {
+                    None => json!("2026-11-17T13:09:19Z"),
+                    Some(secs) => {
+                        let secs = 15 + secs / 25 * 25;
+                        json!(format!(
+                            "2026-11-17T13:{}:{:02}Z",
+                            14 + secs / 60,
+                            secs % 60
+                        ))
+                    }
+                };
+                ok_json("\"p\"", 4900, pr)
+            } else if path.ends_with("/check-runs?per_page=100") {
+                let mut runs = vec![
+                    json!({"id": 1, "name": "unit", "status": "completed", "conclusion": "success", "completed_at": "2026-11-17T13:09:28Z", "check_suite": {"id": 1}}),
+                ];
+                match open_secs {
+                    None | Some(0..7) => {}
+                    Some(7..17) => runs.push(json!({"id": 2, "name": "unit", "status": "in_progress", "check_suite": {"id": 2}})),
+                    Some(_) => runs.push(json!({"id": 2, "name": "unit", "status": "completed", "conclusion": conclusion, "completed_at": "2026-11-17T13:14:32Z", "check_suite": {"id": 2}})),
+                }
+                ok_json("\"c\"", 4900, json!({"check_runs": runs}))
+            } else {
+                ok_json("\"s\"", 4900, json!({"state": "success", "statuses": []}))
+            }?;
+            response.date_ms = Some(now_ms);
+            Ok(response)
+        })
+    }
+
+    #[test]
+    fn a_new_pull_request_on_a_long_passed_commit_shows_its_own_checks() {
+        for (conclusion, result) in [
+            ("success", TranscriptCiCheckStatus::Passed),
+            ("failure", TranscriptCiCheckStatus::Failed),
+        ] {
+            let clock = FakeClock::new(PR_OPENED_MS + 2000);
+            let (client, calls, _, _) = pr_opened_on_a_passed_commit(&clock, conclusion);
+            let poller = Arc::new(CiPoller::new(client, clock.clone(), false));
+            let read = || {
+                let card = poller
+                    .select_and_build(pr_mentions(1), Some(0), 1_765_000_001_000)
+                    .remove(0);
+                (card.status, card.total)
+            };
+            assert_eq!(read(), (TranscriptCiCheckStatus::Passed, 1));
+            for _ in 0..4 {
+                clock.advance(Duration::from_secs(25));
+                assert_eq!(read(), (result, 2));
+            }
+
+            // The comments that go on do not keep the polling alive.
+            let settled_calls = calls.load(Ordering::SeqCst);
+            for _ in 0..4 {
+                clock.advance(Duration::from_secs(25));
+                assert_eq!(read(), (result, 2));
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), settled_calls);
+        }
+    }
+
+    #[test]
+    fn a_settled_draft_marked_ready_shows_the_checks_that_start_then() {
+        let clock = FakeClock::new(PR_OPENED_MS - 120_000);
+        let (client, _, _, _) = pr_opened_on_a_passed_commit(&clock, "failure");
+        let poller = Arc::new(CiPoller::new(client, clock.clone(), false));
+        let mut mentions = pr_mentions(1);
+        let read = |mentions: &[Mention]| {
+            poller.select_and_build(mentions.to_vec(), Some(0), 1_765_000_002_000)[0].status
+        };
+        assert_eq!(read(&mentions), TranscriptCiCheckStatus::Passed);
+
+        // `gh pr ready` names the pull request again.
+        clock.advance(Duration::from_secs(122));
+        mentions[0].updated_ms += 1000;
+        assert_eq!(read(&mentions), TranscriptCiCheckStatus::Passed);
+        clock.advance(Duration::from_secs(25));
+        assert_eq!(read(&mentions), TranscriptCiCheckStatus::Failed);
     }
 
     fn pr_mentions(count: u64) -> Vec<Mention> {
