@@ -852,6 +852,7 @@ mod tests {
             guest: false,
             compacting: None,
             skip_ci_checks: false,
+            known_written: false,
         };
         let bare = source.read_page(&request).unwrap();
         let mut full = bare.clone();

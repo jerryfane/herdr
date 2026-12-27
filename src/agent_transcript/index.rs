@@ -576,7 +576,9 @@ impl SessionIndex {
     pub(super) fn of_part(session: &Path, mut file: File) -> std::io::Result<Self> {
         let mut index = Self::new(session);
         index.is_part = true;
-        index.scan(&mut file)?;
+        let mut scanner = std::mem::take(&mut index.scanner);
+        scanner.scan(&mut file, &mut index)?;
+        index.scanner = scanner;
         index.records.shrink_to_fit();
         Ok(index)
     }

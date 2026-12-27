@@ -6145,11 +6145,8 @@ fn omp_new_session_in_agent_with_prior_turns_returns_empty_page_and_relocation_k
         .join("--tmp-relocated--")
         .join(old_path.file_name().unwrap());
 
-    let mut terminal = TerminalState::new(
-        "term-omp-new".into(),
-        parent.to_path_buf(),
-        crate::terminal::TerminalId::alloc(),
-    );
+    let mut terminal =
+        TerminalState::new(crate::terminal::TerminalId::alloc(), parent.to_path_buf());
     let old_ref = AgentSessionRef::path(old_path.display().to_string()).unwrap();
 
     // Agent runs multiple turns on old_path: turn end marks old_path as having content.
@@ -6158,8 +6155,8 @@ fn omp_new_session_in_agent_with_prior_turns_returns_empty_page_and_relocation_k
         "omp".into(),
         AgentState::Working,
         None,
-        Some(1),
         Some(old_ref.clone()),
+        Some(1),
     );
     assert!(!terminal.omp_session_known_to_have_content(&old_path));
     terminal.set_hook_authority_with_session_ref(
@@ -6167,8 +6164,8 @@ fn omp_new_session_in_agent_with_prior_turns_returns_empty_page_and_relocation_k
         "omp".into(),
         AgentState::Idle,
         None,
-        Some(2),
         Some(old_ref.clone()),
+        Some(2),
     );
     assert!(terminal.omp_session_known_to_have_content(&old_path));
 
