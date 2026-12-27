@@ -5880,6 +5880,58 @@ mod tests {
         assert_eq!(runtime.follow_cwd(), Some(cwd));
     }
 
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn windows_closing_a_pane_ends_a_program_that_outlives_its_shell() {
+        // `start` gives the first ping a console of its own, so closing the pane's
+        // terminal ends the shell and the second ping only.
+        let argv = [
+            "cmd.exe",
+            "/d",
+            "/c",
+            "start /min ping -n 60 127.0.0.1 & ping -n 60 127.0.0.1",
+        ]
+        .map(str::to_owned);
+        let (events, _event_rx) = crate::events::app_event_channel(8);
+        let runtime = PaneRuntime::spawn_argv_command(
+            PaneId::from_raw(42),
+            24,
+            80,
+            std::env::temp_dir(),
+            &argv,
+            &PaneLaunchEnv::default(),
+            AgentDetection::Disabled,
+            0,
+            crate::terminal_theme::TerminalTheme::default(),
+            None,
+            events,
+            Arc::new(Notify::new()),
+            Arc::new(RenderSignal::new()),
+        )
+        .unwrap();
+        let shell_pid = runtime.child_pid.load(Ordering::Acquire);
+        let started = std::time::Instant::now();
+        let (pids, _hold) = loop {
+            let session = crate::platform::hold_session(shell_pid);
+            if session.0.len() >= 3 {
+                break session;
+            }
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(10),
+                "the pane's programs did not start: {:?}",
+                session.0
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+
+        runtime.shutdown();
+
+        let ended =
+            wait_for_processes_to_exit(&pids, shell_pid, None, std::time::Duration::from_secs(5));
+        crate::platform::signal_processes(&pids, crate::platform::Signal::Kill);
+        assert!(ended, "a program of the pane outlived it");
+    }
+
     #[test]
     fn shutdown_liveness_treats_reaped_direct_child_as_gone() {
         assert!(!process_alive_for_shutdown(42, 42, true, |_| true));

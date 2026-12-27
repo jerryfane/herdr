@@ -2863,6 +2863,8 @@ pub fn session_process_commands(_child_pid: u32) -> Option<Vec<super::SessionPro
     None
 }
 
+pub(crate) const SERVER_DAEMON_ARGS: &[&str] = &["server"];
+
 pub fn session_processes(child_pid: u32) -> Vec<u32> {
     if child_pid == 0 {
         return Vec::new();
@@ -2870,6 +2872,15 @@ pub fn session_processes(child_pid: u32) -> Vec<u32> {
 
     let snapshot = ProcessSnapshot::new(snapshot_processes());
     session_processes_from_snapshot(child_pid, &snapshot)
+}
+
+/// What is left of the pane's processes once their ids are held: `listed` is from before
+/// that, `held` from after.
+fn held_session(child_pid: u32, listed: &ProcessSnapshot, held: &ProcessSnapshot) -> Vec<u32> {
+    let mut pids = session_processes_from_snapshot(child_pid, listed);
+    let held = session_processes_from_snapshot(child_pid, held);
+    pids.retain(|pid| held.contains(pid));
+    pids
 }
 
 fn session_processes_from_snapshot(child_pid: u32, snapshot: &ProcessSnapshot) -> Vec<u32> {
@@ -2931,12 +2942,15 @@ pub fn hold_processes(pids: &[u32]) -> ProcessHold {
 
 /// [`session_processes`], with the ids held for as long as the caller signals them.
 pub fn hold_session(child_pid: u32) -> (Vec<u32>, ProcessHold) {
-    let mut pids = session_processes(child_pid);
-    let hold = hold_processes(&pids);
+    if child_pid == 0 {
+        return (Vec::new(), hold_processes(&[]));
+    }
+
+    let listed = ProcessSnapshot::new(snapshot_processes());
+    let hold = hold_processes(&session_processes_from_snapshot(child_pid, &listed));
     // An id can have changed hands before it was held; from here on it cannot.
-    let held = session_processes(child_pid);
-    pids.retain(|pid| held.contains(pid));
-    (pids, hold)
+    let held = ProcessSnapshot::new(snapshot_processes());
+    (held_session(child_pid, &listed, &held), hold)
 }
 
 /// Only [`Signal::Kill`] acts. Windows has no signal that asks a process to end: closing
@@ -5695,6 +5709,46 @@ mod tests {
             super::session_processes_from_snapshot(10, &snapshot),
             vec![10, 20]
         );
+    }
+
+    #[test]
+    fn windows_session_processes_leave_out_a_detached_server_and_its_panes() {
+        let mut detached_server = vec!["herdr.exe"];
+        detached_server.extend(super::SERVER_DAEMON_ARGS);
+        let entry = |pid, parent_pid, name, argv: &[&str]| {
+            test_entry_with_creation_time(pid, parent_pid, name, argv, Some(100))
+        };
+        let snapshot = super::ProcessSnapshot::new(vec![
+            entry(10, 1, "powershell.exe", &["powershell.exe"]),
+            entry(20, 10, "herdr.exe", &["herdr.exe", "--session", "work"]),
+            entry(30, 20, "herdr.exe", &detached_server),
+            entry(40, 30, "cmd.exe", &["cmd.exe"]),
+            entry(50, 20, "node.exe", &["node.exe"]),
+        ]);
+
+        assert_eq!(
+            super::session_processes_from_snapshot(10, &snapshot),
+            vec![10, 20, 50]
+        );
+    }
+
+    #[test]
+    fn windows_held_session_keeps_programs_whose_shell_ended_meanwhile() {
+        let listed = super::ProcessSnapshot::new(vec![
+            test_entry_without_cmdline(10, 1, "powershell.exe", 100),
+            test_entry_without_cmdline(20, 10, "cmd.exe", 200),
+            test_entry_without_cmdline(30, 20, "node.exe", 300),
+            test_entry_without_cmdline(40, 10, "git.exe", 200),
+            test_entry_without_cmdline(50, 40, "less.exe", 300),
+        ]);
+        // The shell and cmd.exe have ended, and the id of git.exe is now a stranger's.
+        let held = super::ProcessSnapshot::new(vec![
+            test_entry_without_cmdline(30, 20, "node.exe", 300),
+            test_entry_without_cmdline(40, 1, "stranger.exe", 400),
+            test_entry_without_cmdline(50, 40, "less.exe", 300),
+        ]);
+
+        assert_eq!(super::held_session(10, &listed, &held), vec![30]);
     }
 
     #[test]

@@ -225,7 +225,7 @@ pub fn spawn_server_daemon() -> io::Result<u32> {
 fn build_server_daemon_command(exe: PathBuf) -> Command {
     let mut command = Command::new(&exe);
     command
-        .arg("server")
+        .args(crate::platform::SERVER_DAEMON_ARGS)
         // Redirect stdio to /dev/null
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())

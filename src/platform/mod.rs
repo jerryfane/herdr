@@ -852,6 +852,10 @@ pub use windows::*;
 #[cfg(not(windows))]
 pub(crate) use process_cwd as pane_process_cwd;
 
+/// The arguments a background server is started with.
+#[cfg(not(windows))]
+pub(crate) const SERVER_DAEMON_ARGS: &[&str] = &["server"];
+
 /// Whether the processes of a pane can still be found once its shell has ended.
 #[cfg(not(windows))]
 pub const SESSION_OUTLIVES_SHELL: bool = true;
