@@ -726,6 +726,10 @@ impl TerminalRuntime {
         self.0.child_pid()
     }
 
+    pub(crate) fn site_token(&self) -> Option<&str> {
+        self.0.site_token()
+    }
+
     pub(crate) fn current_size(&self) -> (u16, u16) {
         self.0.current_size()
     }

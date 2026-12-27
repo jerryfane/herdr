@@ -5650,7 +5650,7 @@ mod tests {
         cmd.env("CLAUDE_CONFIG_DIR", "/ambient-home");
         cmd.env("CLAUDE_CODE_OAUTH_TOKEN", "ambient-token");
 
-        apply_pane_launch_env(&mut cmd, &PaneLaunchEnv::default());
+        apply_pane_launch_env(&mut cmd, &PaneLaunchEnv::default(), "");
 
         assert_eq!(
             cmd.get_env("CLAUDE_CONFIG_DIR")
@@ -5703,7 +5703,7 @@ mod tests {
                 .map(|var| (*var).to_string())
                 .collect(),
         };
-        apply_pane_launch_env(&mut cmd, &PaneLaunchEnv::from_account(account_env));
+        apply_pane_launch_env(&mut cmd, &PaneLaunchEnv::from_account(account_env), "");
 
         assert!(
             cmd.get_env("CLAUDE_CODE_OAUTH_TOKEN").is_none(),
@@ -5736,7 +5736,7 @@ mod tests {
         cmd.env("ANTHROPIC_API_KEY", "fake-api-key");
         cmd.env("DISPLAY", ":42");
 
-        apply_pane_launch_env(&mut cmd, &PaneLaunchEnv::default());
+        apply_pane_launch_env(&mut cmd, &PaneLaunchEnv::default(), "");
 
         for key in keys {
             assert!(cmd.get_env(key).is_none(), "{key} must not leak into panes");
@@ -5799,7 +5799,7 @@ mod tests {
         let mut cmd = CommandBuilder::new("shell");
         cmd.env(FISH_HANDLE_REFLOW_ENV_VAR, "1");
         apply_pane_terminal_env(&mut cmd);
-        apply_pane_launch_env(&mut cmd, &PaneLaunchEnv::default());
+        apply_pane_launch_env(&mut cmd, &PaneLaunchEnv::default(), "");
         assert_eq!(
             cmd.get_env(FISH_HANDLE_REFLOW_ENV_VAR),
             Some(OsStr::new("1"))
@@ -5825,6 +5825,7 @@ mod tests {
         apply_pane_launch_env(
             &mut explicit,
             &PaneLaunchEnv::from_extra(vec![(FISH_HANDLE_REFLOW_ENV_VAR.into(), "1".into())]),
+            "",
         );
         assert_eq!(
             explicit.get_env(FISH_HANDLE_REFLOW_ENV_VAR),
@@ -5842,7 +5843,7 @@ mod tests {
         ];
         let mut cmd = CommandBuilder::new("shell");
         apply_pane_terminal_env(&mut cmd);
-        apply_pane_launch_env(&mut cmd, &PaneLaunchEnv::from_extra(extra.clone()));
+        apply_pane_launch_env(&mut cmd, &PaneLaunchEnv::from_extra(extra.clone()), "");
 
         for (key, value) in extra {
             assert_eq!(cmd.get_env(key), Some(OsStr::new(&value)));

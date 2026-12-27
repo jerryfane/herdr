@@ -825,7 +825,9 @@ pub(crate) fn handle_site_open_port(
 ) -> String {
     let targets = match query_pane_targets(api_tx, Some(&params.pane_id)) {
         Ok(targets) if !targets.is_empty() => targets,
-        Ok(_) => return error_response_json(request_id, "pane_not_found", "pane not found"),
+        Ok(_) => {
+            return error_response_json(request_id, "pane_not_found", "pane not found".to_string())
+        }
         Err((code, msg)) => return error_response_json(request_id, code, msg),
     };
     let pane_id = &targets[0].pane_id;
@@ -3054,7 +3056,8 @@ mod tests {
             .expect("reserve full budget");
         let err = registry
             .reserve_body_bytes(1)
-            .expect_err("exceeding aggregate memory cap must fail");
+            .err()
+            .expect("exceeding aggregate memory cap must fail");
         assert_eq!(err.0, "site_limit_exceeded");
         drop(lease1);
         assert!(registry.reserve_body_bytes(1024).is_ok());
@@ -3070,7 +3073,8 @@ mod tests {
         }
         let err = registry
             .acquire_tunnel("w1:p1", "site_cap", false)
-            .expect_err("exceeding per-pane HTTP cap must fail");
+            .err()
+            .expect("exceeding per-pane HTTP cap must fail");
         assert_eq!(err.0, "site_limit_exceeded");
         drop(leases);
     }
@@ -3193,10 +3197,10 @@ mod tests {
             interprocess::os::unix::uds_local_socket::Stream::from(server_unix),
         ));
         let running = Arc::new(AtomicBool::new(true));
-        let mut no_guard: Option<SiteStreamGuard<'_>> = None;
 
         let site_id = site.id.clone();
         let proxy_thread = std::thread::spawn(move || {
+            let mut no_guard: Option<SiteStreamGuard<'_>> = None;
             serve_site_http_stream_with(
                 &registry,
                 &mut api_stream,
