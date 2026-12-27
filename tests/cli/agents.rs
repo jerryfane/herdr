@@ -29,6 +29,53 @@ fn agent_explain_missing_file_reports_json_error() {
         .contains(missing.to_str().unwrap()));
 }
 
+#[test]
+fn agent_explain_reads_a_saved_screen_with_crlf_line_endings() {
+    let base = unique_test_dir();
+    let config_home = base.join("config");
+    let manifests = config_home.join("herdr-dev/agent-detection");
+    fs::create_dir_all(&manifests).unwrap();
+    fs::write(
+        manifests.join("claude.toml"),
+        r#"
+id = "claude"
+
+[[rules]]
+id = "below-rule"
+state = "blocked"
+region = "after_last_horizontal_rule"
+contains = ["marker"]
+"#,
+    )
+    .unwrap();
+    // Four line endings up to the last rule: one byte short for each lands inside its final `─`.
+    let screen = "output\n────\n❯ \n────\n  marker\n";
+    let explain = |name: &str, content: &str| {
+        let path = base.join(name);
+        fs::write(&path, content).unwrap();
+        run_named_cli_json(
+            &config_home,
+            &base.join("runtime"),
+            &[
+                "agent",
+                "explain",
+                "--file",
+                path.to_str().unwrap(),
+                "--agent",
+                "claude",
+                "--json",
+            ],
+        )
+    };
+
+    let lf = explain("lf.txt", screen);
+    let crlf = explain("crlf.txt", &screen.replace('\n', "\r\n"));
+
+    assert_eq!(lf["matched_rule"]["id"], "below-rule");
+    assert_eq!(crlf, lf);
+    cleanup_test_base(&base);
+}
+
 fn write_delayed_shell_and_fake_pi(
     base: &Path,
     shell_delay_seconds: &str,
