@@ -678,7 +678,8 @@ pub(crate) mod tests {
         pub(crate) path: PathBuf,
         dir: PathBuf,
         pub(crate) frames: mpsc::Receiver<Value>,
-        /// Push `topic_update` changes to every subscribed connection.
+        /// Push `topic_update` changes to every subscribed connection; a
+        /// `null` closes those connections instead.
         pub(crate) updates: mpsc::Sender<Value>,
     }
 
@@ -728,6 +729,12 @@ pub(crate) mod tests {
             let pushing = std::sync::Arc::clone(&subscribers);
             std::thread::spawn(move || {
                 for change in updates_rx {
+                    if change.is_null() {
+                        for stream in pushing.lock().unwrap().drain(..) {
+                            let _ = stream.shutdown(std::net::Shutdown::Both);
+                        }
+                        continue;
+                    }
                     let mut line = json!({"type": "topic_update", "change": change}).to_string();
                     line.push('\n');
                     for stream in pushing.lock().unwrap().iter_mut() {

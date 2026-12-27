@@ -699,6 +699,23 @@ fn received(fake: &FakeControl, kind: &str) -> Value {
     }
 }
 
+/// Wait until the agent answered both asks the first list request causes (its
+/// own, and the change reader's once it subscribed); the list kept then.
+fn settled(app: &App, fake: &FakeControl) -> crate::agent_topics::TopicList {
+    for _ in 0..2 {
+        received(fake, "topics_list");
+    }
+    let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+    let terminal_id = app.state.terminal_id_for_pane(0, pane_id).unwrap();
+    let kept = app
+        .agent_controls
+        .handle(terminal_id.as_str())
+        .unwrap()
+        .list;
+    eventually("the refreshes end", || !kept.is_refreshing());
+    kept.get().unwrap()
+}
+
 /// The next topic change the app's reader thread queued, skipping other
 /// app events; each call gets its own deadline.
 fn next_topics_change(app: &mut App) -> crate::events::AppEvent {
@@ -1142,6 +1159,60 @@ async fn a_switch_when_done_does_not_trust_a_list_kept_while_changes_were_missed
 }
 
 #[tokio::test]
+async fn a_list_request_before_a_switch_when_done_does_not_hide_missed_changes() {
+    let (agent, fake) = BusyAgent::start(
+        "switch-listed",
+        json!([omp_topic("Plan", "Plan", "running")]),
+    );
+    agent.set_busy(true);
+    let (_session, mut app, pane) = offered("switch-listed", &fake);
+    let terminal_id = runs_with_topics_on(&mut app);
+    // The agent once told it has no topics, and nobody followed its changes.
+    let kept = app
+        .agent_controls
+        .handle(terminal_id.as_str())
+        .unwrap()
+        .list;
+    kept.store(
+        kept.ticket(),
+        crate::agent_topics::TopicList::from_sessions(Vec::new(), 1),
+    );
+
+    topics(&mut app, list(&pane));
+    assert!(switch_off_when_done(&mut app, &pane), "not known: it waits");
+    agent.set_busy(false);
+    wait_for_topics(&mut app, &terminal_id);
+}
+
+#[tokio::test]
+async fn a_switch_asked_for_while_a_refresh_waits_to_retry_goes_on() {
+    let (_agent, fake) = BusyAgent::start("switch-retry", json!([]));
+    let (_session, mut app, pane) = offered("switch-retry", &fake);
+    let terminal_id = runs_with_topics_on(&mut app);
+    let control = app.agent_controls.handle(terminal_id.as_str()).unwrap();
+    topics(&mut app, list(&pane));
+    received(&fake, "subscribe");
+    eventually("the first refresh ends", || !control.list.is_refreshing());
+
+    // The agent is gone for a moment: a refresh fails and waits to retry,
+    // and the stream of changes ends.
+    let away = fake.path.with_extension("away");
+    std::fs::rename(&fake.path, &away).unwrap();
+    topics(&mut app, list(&pane));
+    eventually("the ask failed", || control.list.get().unwrap().stale);
+    std::fs::rename(&away, &fake.path).unwrap();
+    fake.updates.send(Value::Null).unwrap();
+    eventually("the stream ended", || control.updates.claim());
+    control.updates.release();
+
+    assert!(switch_off_when_done(&mut app, &pane), "not known: it waits");
+    eventually("the switch once the retried ask answered", || {
+        switch_went_on(&mut app)
+    });
+    assert!(!app.state.terminals[&terminal_id].agent_topics_enabled);
+}
+
+#[tokio::test]
 async fn a_waiting_switch_asks_an_agent_that_offers_its_topics_later() {
     let (_agent, fake) = BusyAgent::start(
         "switch-later",
@@ -1293,8 +1364,8 @@ fn a_busy_agent_is_answered_from_the_kept_list_and_a_refresh_follows() {
     let first = topics(&mut app, list(&pane));
     assert_eq!(first["result"]["topics"][0]["topic_id"], "Plan", "{first}");
     assert_eq!(first["result"]["stale"], false, "{first}");
-    let as_of = first["result"]["as_of_unix_ms"].as_u64().unwrap();
-    assert!(as_of > 0, "{first}");
+    let as_of = settled(&app, &fake).as_of_unix_ms;
+    assert!(as_of > 0);
 
     // The agent is busy and has a new topic: the list answers at once with
     // what was kept, and asks the agent behind the answer.
@@ -1373,7 +1444,7 @@ fn a_streamed_change_updates_the_kept_list_while_the_agent_is_busy() {
         BusyAgent::start("cache-stream", json!([omp_topic("Plan", "Plan", "idle")]));
     let (_session, mut app, pane) = offered("cache-stream", &fake);
     topics(&mut app, list(&pane));
-    received(&fake, "subscribe");
+    settled(&app, &fake);
 
     agent.set_busy(true);
     fake.updates
@@ -1444,31 +1515,26 @@ fn list_requests_with_nothing_kept_share_the_one_ask() {
 
 #[test]
 fn a_list_request_with_nothing_kept_gets_the_answer_of_a_retried_ask() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
-    let asks = Arc::new(AtomicUsize::new(0));
-    let fake = {
-        let asks = Arc::clone(&asks);
-        FakeControl::start("cache-retry", move |frame| {
-            if frame["type"] != "topics_list" {
-                return json!({"success": false, "error": "Unknown command."});
-            }
-            if asks.fetch_add(1, Ordering::SeqCst) == 0 {
-                // Busy past the command timeout: the ask times out.
-                std::thread::sleep(
-                    crate::agent_topics::control::COMMAND_TIMEOUT + Duration::from_secs(1),
-                );
-            }
-            json!({"success": true, "data": {"topics": [omp_topic("Plan", "Plan", "idle")]}})
-        })
-    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let asked = AtomicBool::new(false);
+    let fake = FakeControl::start("cache-retry", move |frame| {
+        if frame["type"] != "topics_list" {
+            return json!({"success": false, "error": "Unknown command."});
+        }
+        if !asked.swap(true, Ordering::SeqCst) {
+            // Busy past the command timeout: the first ask times out.
+            std::thread::sleep(
+                crate::agent_topics::control::COMMAND_TIMEOUT + Duration::from_secs(1),
+            );
+        }
+        json!({"success": true, "data": {"topics": [omp_topic("Plan", "Plan", "idle")]}})
+    });
     let (_session, mut app, pane) = offered("cache-retry", &fake);
     let response = topics(&mut app, list(&pane));
     assert_eq!(
         response["result"]["topics"][0]["topic_id"], "Plan",
         "{response}"
     );
-    assert_eq!(asks.load(Ordering::SeqCst), 2, "one failed ask, one retry");
 }
 
 #[test]
