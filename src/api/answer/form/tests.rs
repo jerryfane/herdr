@@ -2530,7 +2530,7 @@ impl Omp19Dialog {
                 } else {
                     text.replace("\r\n", " ").replace(['\r', '\n'], " ")
                 };
-                if let Some(at) = self.paste_loses {
+                if let Some(at) = self.paste_loses.filter(|_| input.multiline) {
                     flat.remove(at);
                 }
                 let c = self.text_cursor[active].min(self.text[active].len());
