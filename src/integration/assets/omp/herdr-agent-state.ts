@@ -2,7 +2,7 @@
 // managed by herdr; reinstalling or updating the integration overwrites this file.
 // add custom hooks/plugins beside this file instead of editing it.
 // HERDR_INTEGRATION_ID=omp
-// HERDR_INTEGRATION_VERSION=19
+// HERDR_INTEGRATION_VERSION=20
 // @ts-nocheck
 
 import net from "node:net";
@@ -21,6 +21,17 @@ const nestedOmpSession = process.env.OMPCODE === "1";
 
 function enabled() {
   return HERDR_ENV === "1" && !!socketPath && !!paneId && !nestedOmpSession;
+}
+
+// A server that is shutting down, being replaced or too busy answers
+// `server_unavailable`: it did not take the report. Any other answer settles
+// it, since sending the same report again would get the same one.
+function isAcknowledgement(response: string): boolean {
+  try {
+    return JSON.parse(response)?.error?.code !== "server_unavailable";
+  } catch {
+    return false;
+  }
 }
 
 function sendRequestAttempt(request: unknown, timeoutMs: number): Promise<boolean> {
@@ -42,20 +53,25 @@ function sendRequestAttempt(request: unknown, timeoutMs: number): Promise<boolea
     };
 
     const socket = net.createConnection(socketEndpoint!);
+    let response = "";
+    socket.setEncoding("utf8");
     socket.on("error", () => finish(false));
     socket.on("connect", () => socket.write(`${JSON.stringify(request)}\n`));
-    socket.on("data", () => finish(true));
+    socket.on("data", (chunk) => {
+      response += chunk;
+      const newline = response.indexOf("\n");
+      if (newline !== -1) {
+        finish(isAcknowledgement(response.slice(0, newline)));
+      }
+    });
     socket.on("end", () => finish(false));
     timeout = setTimeout(() => finish(false), timeoutMs);
     timeout.unref?.();
   });
 }
 
-async function sendRequestNow(request: unknown): Promise<void> {
-  if (await sendRequestAttempt(request, 500)) {
-    return;
-  }
-  await sendRequestAttempt(request, 1500);
+async function sendRequestNow(request: unknown): Promise<boolean> {
+  return (await sendRequestAttempt(request, 500)) || (await sendRequestAttempt(request, 1500));
 }
 
 // Every report goes through this one FIFO, so Herdr receives them in the
@@ -66,27 +82,39 @@ async function sendRequestNow(request: unknown): Promise<void> {
 type OutboxItem = {
   request: unknown;
   replaceable: boolean;
+  // Herdr keeps a wrong status when this report is lost: a state report, or
+  // the session report without which it ignores the states after it.
+  status: boolean;
   settle?: () => void;
 };
 
 const outbox: OutboxItem[] = [];
 let outboxDraining = false;
+// Called once the outbox is empty after Herdr did not take a status report.
+let onStatusLost: (() => void) | undefined;
 
 async function drainOutbox(): Promise<void> {
   if (outboxDraining) {
     return;
   }
   outboxDraining = true;
+  let statusLost = false;
   for (let item = outbox.shift(); item; item = outbox.shift()) {
-    await sendRequestNow(item.request).catch(() => {});
+    const delivered = await sendRequestNow(item.request).catch(() => false);
+    if (item.status && !delivered) {
+      statusLost = true;
+    }
     item.settle?.();
   }
   outboxDraining = false;
+  if (statusLost) {
+    onStatusLost?.();
+  }
 }
 
-function sendRequest(request: unknown): Promise<void> {
+function sendRequest(request: unknown, status = false): Promise<void> {
   const { promise, resolve } = Promise.withResolvers<void>();
-  outbox.push({ request, replaceable: false, settle: resolve });
+  outbox.push({ request, replaceable: false, status, settle: resolve });
   void drainOutbox();
   return promise;
 }
@@ -100,6 +128,8 @@ const idleDebounceMs = parseDurationEnv("HERDR_OMP_IDLE_DEBOUNCE_MS", 250);
 // often: a job that ends without starting a run must still reach Herdr.
 const jobRefreshMs = parseDurationEnv("HERDR_OMP_JOB_REFRESH_MS", 60_000);
 const retryGraceMs = parseDurationEnv("HERDR_OMP_RETRY_GRACE_MS", 2500);
+// The wait before a status Herdr did not take is sent again.
+const statusResendMs = parseDurationEnv("HERDR_OMP_STATUS_RESEND_MS", 10_000);
 const retryableErrorPattern =
   /overloaded|provider.?returned.?error|rate.?limit|too many requests|429|500|502|503|504|service.?unavailable|server.?error|internal.?error|network.?error|connection.?error|connection.?refused|connection.?lost|websocket.?closed|websocket.?error|other side closed|fetch failed|upstream.?connect|reset before headers|socket hang up|ended without|http2 request did not get a response|timed? out|timeout|terminated|retry delay/i;
 let reportSeq = Date.now() * 1000;
@@ -214,7 +244,7 @@ function reportSession(sessionStartSource = "startup"): Promise<void> {
     return Promise.resolve();
   }
 
-  return sendRequest({
+  const request = {
     id: `${source}:session:${Date.now()}:${Math.random().toString(36).slice(2)}`,
     method: "pane.report_agent_session",
     params: {
@@ -225,7 +255,8 @@ function reportSession(sessionStartSource = "startup"): Promise<void> {
       session_start_source: sessionStartSource,
       ...sessionRef,
     },
-  });
+  };
+  return sendRequest(request, true);
 }
 
 type AgentControl = { socketPath: string; token: string; protocol: number };
@@ -381,7 +412,11 @@ function queueState(
   boundary: boolean,
   compacting?: CompactingPayload,
 ): void {
-  const item = { request: stateRequest(state, message, compacting), replaceable: !boundary };
+  const item = {
+    request: stateRequest(state, message, compacting),
+    replaceable: !boundary,
+    status: true,
+  };
   const last = outbox.length - 1;
   if (!boundary && last >= 0 && outbox[last].replaceable) {
     outbox[last] = item;
@@ -431,7 +466,6 @@ export default function (pi) {
 
   let agentActive = false;
   let retryHoldActive = false;
-  let failureBlocked = false;
   let failureMessage: string | undefined;
   let blockedCount = 0;
   let blockedMessage: string | undefined;
@@ -441,6 +475,7 @@ export default function (pi) {
   let lastCompactingKey: string | undefined;
   let idleTimer: ReturnType<typeof setTimeout> | undefined;
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
+  let resendTimer: ReturnType<typeof setTimeout> | undefined;
   let rootSession = false;
   // The assistant's last words since the last reported prompt.
   let lastAssistantText: string | undefined;
@@ -481,7 +516,6 @@ export default function (pi) {
 
   function clearFailureState() {
     retryHoldActive = false;
-    failureBlocked = false;
     failureMessage = undefined;
   }
 
@@ -489,17 +523,25 @@ export default function (pi) {
     if (blockedCount > 0) {
       return { state: "blocked" as const, message: blockedMessage };
     }
-    if (failureBlocked) {
-      return { state: "blocked" as const, message: failureMessage };
-    }
     if (agentActive || retryHoldActive) {
       return { state: "working" as const, message: undefined };
     }
-    return { state: "idle" as const, message: undefined };
+    // A failed run waits for the next prompt, not for an answer.
+    return { state: "idle" as const, message: failureMessage };
   }
 
   function compactingKey(state: CompactingState | undefined): string | undefined {
     return state ? `${state.manual ? "m" : "a"}:${state.reason ?? ""}` : undefined;
+  }
+
+  function activeCompacting(): CompactingPayload | undefined {
+    return compacting
+      ? {
+          active: true,
+          ...(compacting.reason ? { reason: compacting.reason } : {}),
+          manual: compacting.manual,
+        }
+      : undefined;
   }
 
   // `boundary`: the state ends a run (see `queueState`).
@@ -510,20 +552,32 @@ export default function (pi) {
     if (!force && !compactingChanged && next.state === lastState && next.message === lastMessage) {
       return;
     }
-    const compactingPayload: CompactingPayload | undefined = compacting
-      ? {
-          active: true,
-          ...(compacting.reason ? { reason: compacting.reason } : {}),
-          manual: compacting.manual,
-        }
-      : compactingChanged
-        ? { active: false }
-        : undefined;
+    const compactingPayload =
+      activeCompacting() ?? (compactingChanged ? { active: false as const } : undefined);
     lastState = next.state;
     lastMessage = next.message;
     lastCompactingKey = nextCompactingKey;
     queueState(next.state, next.message, boundary || compactingChanged, compactingPayload);
     syncJobRefresh();
+  }
+
+  // Send the newest reported status again, not the lost report: Herdr may have
+  // taken a newer one since. If this is lost too, the outbox asks again, so
+  // at most one resend is waiting or under way.
+  function resendStatus() {
+    resendTimer = undefined;
+    void reportSession();
+    if (lastState) {
+      queueState(lastState, lastMessage, true, activeCompacting());
+      syncJobRefresh();
+    }
+  }
+
+  function scheduleResend() {
+    if (!resendTimer && statusResendMs > 0) {
+      resendTimer = setTimeout(resendStatus, statusResendMs);
+      resendTimer.unref?.();
+    }
   }
 
   function scheduleIdle() {
@@ -539,15 +593,13 @@ export default function (pi) {
   function holdForRetry(message: string) {
     clearPendingTimers();
     retryHoldActive = true;
-    failureBlocked = false;
     failureMessage = message;
     publishState();
 
     retryTimer = setTimeout(() => {
       retryTimer = undefined;
       retryHoldActive = false;
-      failureBlocked = true;
-      publishState();
+      publishState(false, true);
     }, retryGraceMs);
     retryTimer.unref?.();
   }
@@ -558,6 +610,7 @@ export default function (pi) {
     }
     const firstActivation = !rootSession;
     rootSession = true;
+    onStatusLost = scheduleResend;
     updateSessionRef(ctx);
     void reportSession(sessionStartSource);
     // Herdr accepts the control socket only after the session report named
@@ -793,6 +846,9 @@ export default function (pi) {
   pi.on("session_shutdown", () => {
     if (rootSession) {
       clearPendingTimers();
+      onStatusLost = undefined;
+      clearTimer(resendTimer);
+      resendTimer = undefined;
       compacting = undefined;
       if (jobRefresh) {
         clearInterval(jobRefresh);
