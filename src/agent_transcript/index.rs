@@ -16,6 +16,8 @@ use crate::api::schema::{TranscriptSubagent, TranscriptSubagentStatus};
 
 pub(super) const NO_PARENT: u32 = u32::MAX;
 
+/// omp's `custom` entry naming an archive part it moved older entries to.
+const SEGMENT_TYPE: &str = "session-archive-segment";
 /// omp's `custom_message` for a topic the agent suggests (`topic_suggest`).
 const SUGGESTION_TYPE: &str = "topic-suggestion";
 /// omp's hidden `custom` entry recording a suggestion's new state; the
@@ -277,6 +279,16 @@ pub(super) struct SessionIndex {
     suggestions: HashMap<Box<str>, u32>,
     /// Suggestion id → its `topic-suggestion-state` records, in file order.
     suggestion_states: HashMap<Box<str>, Vec<u32>>,
+    /// What omp moved out of this file, from its `session-archive-segment`
+    /// entries, in file order.
+    pub(super) segments: Vec<Segment>,
+    /// Set for an archive part (see `archive`), which is only ever paged:
+    /// the hints of live state are not looked for.
+    is_part: bool,
+    /// Parent ids an archive part does not hold itself, by record.
+    pub(super) orphans: HashMap<u32, Box<str>>,
+    /// An archive part's assistant records that may show a local image.
+    pub(super) image_replies: Vec<u32>,
     /// Lines that were not valid JSON entries; skipped.
     pub(super) malformed: u64,
     /// Record indices of the active branch (root first), all of it.
@@ -293,6 +305,36 @@ pub(super) struct SessionIndex {
     pub(super) subagent_cache: RefCell<SubagentIndexCache>,
     /// Cached `history.db` recap lookup.
     pub(super) history_recap_cache: RefCell<Option<CachedHistoryRecap>>,
+}
+
+/// One archiving: the part the older entries went to, and the entries kept
+/// whose parent went with them, each with that original parent.
+#[derive(Debug)]
+pub(super) struct Segment {
+    record: u32,
+    pub(super) part: u32,
+    pub(super) links: Vec<(Box<str>, Option<Box<str>>)>,
+}
+
+#[derive(Deserialize)]
+struct SegmentLine<'a> {
+    #[serde(borrow)]
+    data: SegmentData<'a>,
+}
+
+#[derive(Deserialize)]
+struct SegmentData<'a> {
+    part: u32,
+    #[serde(rename = "reparentedLinks", borrow, default)]
+    links: Vec<SegmentLink<'a>>,
+}
+
+#[derive(Deserialize)]
+struct SegmentLink<'a> {
+    #[serde(rename = "entryId", borrow)]
+    entry_id: Cow<'a, str>,
+    #[serde(rename = "originalParentId", borrow, default)]
+    original_parent_id: Option<Cow<'a, str>>,
 }
 
 #[derive(Deserialize)]
@@ -371,6 +413,10 @@ impl SessionIndex {
             results: HashMap::new(),
             suggestions: HashMap::new(),
             suggestion_states: HashMap::new(),
+            segments: Vec::new(),
+            is_part: false,
+            orphans: HashMap::new(),
+            image_replies: Vec::new(),
             malformed: 0,
             branch: Vec::new(),
             branch_start: 0,
@@ -380,6 +426,30 @@ impl SessionIndex {
             subagent_cache: RefCell::new(SubagentIndexCache::default()),
             history_recap_cache: RefCell::new(None),
         }
+    }
+
+    /// The index of one archive part of `session`, a file that is complete.
+    pub(super) fn of_part(session: &Path, mut file: File) -> std::io::Result<Self> {
+        let mut index = Self::new(session);
+        index.is_part = true;
+        index.scan(&mut file)?;
+        index.records.shrink_to_fit();
+        Ok(index)
+    }
+
+    /// The newest record of entry `id`.
+    pub(super) fn find(&self, id: &str) -> Option<u32> {
+        self.by_id.get(id).copied()
+    }
+
+    /// Every entry id with its record.
+    pub(super) fn ids(&self) -> impl Iterator<Item = (&str, u32)> {
+        self.by_id.iter().map(|(id, &record)| (&**id, record))
+    }
+
+    /// Whether `record` is one of the [`Segment`] entries.
+    pub(super) fn is_segment(&self, record: u32) -> bool {
+        self.segments.iter().any(|segment| segment.record == record)
     }
 
     /// The visible active branch: record indices in file order.
@@ -608,6 +678,7 @@ impl SessionIndex {
                         match message.and_then(|m| m.tool_name.as_deref()) {
                             Some("todo") => Kind::TodoResult,
                             Some("task") => Kind::TaskResult,
+                            _ if self.is_part => Kind::ToolResult,
                             Some("wait") if wait_settles_task(body) => Kind::WaitResult,
                             Some(tool)
                                 if super::ci_checks::is_shell_tool(tool)
@@ -661,8 +732,30 @@ impl SessionIndex {
                     None => Kind::Hidden,
                 }
             }
+            "custom" if head.custom_type.as_deref() == Some(SEGMENT_TYPE) => {
+                if let Ok(line) = serde_json::from_slice::<SegmentLine>(body) {
+                    let own = |id: Cow<'_, str>| Box::<str>::from(id.as_ref());
+                    self.segments.push(Segment {
+                        record: index,
+                        part: line.data.part,
+                        links: line
+                            .data
+                            .links
+                            .into_iter()
+                            .map(|link| (own(link.entry_id), link.original_parent_id.map(own)))
+                            .collect(),
+                    });
+                }
+                Kind::Hidden
+            }
             _ => Kind::Hidden,
         };
+        if self.is_part
+            && kind == Kind::Assistant
+            && super::inline_images::line_may_contain_image(body)
+        {
+            self.image_replies.push(index);
+        }
         let failed = matches!(
             kind,
             Kind::ToolResult | Kind::TaskResult | Kind::WaitResult | Kind::ReviewResult
@@ -680,6 +773,7 @@ impl SessionIndex {
                         .is_some_and(super::ci_checks::is_shell_tool)
             });
         let has_ci_hint = match kind {
+            _ if self.is_part => false,
             Kind::Assistant => {
                 contains(body, b"\"toolCall\"")
                     && (contains(body, b"gh ")
@@ -697,6 +791,11 @@ impl SessionIndex {
             .as_deref()
             .and_then(|parent| self.by_id.get(parent).copied())
             .unwrap_or(NO_PARENT);
+        if self.is_part && parent == NO_PARENT {
+            if let Some(parent) = head.parent_id.as_deref() {
+                self.orphans.insert(index, parent.into());
+            }
+        }
         let id: Box<str> = id.as_ref().into();
         self.by_id.insert(id.clone(), index);
         self.records.push(Record {

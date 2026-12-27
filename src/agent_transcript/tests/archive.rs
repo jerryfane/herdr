@@ -1,0 +1,510 @@
+//! Paging on into what omp archived out of a long session, over synthetic
+//! sessions archived the way omp does it.
+
+use std::path::{Path, PathBuf};
+
+use serde_json::{json, Value};
+
+use super::{call, request, text, user_origins, user_texts, Fixture};
+use crate::agent_transcript::{
+    archive, contains_reply_image, read_page, BrokeredPrompt, ImageScope, Page, PageRequest,
+};
+use crate::api::schema::TranscriptEntry;
+use crate::terminal::TurnOrigin;
+
+fn part_path(session: &Path, part: u32) -> PathBuf {
+    session
+        .with_extension("")
+        .join(format!("archive/part-{part:04}.jsonl"))
+}
+
+/// Archives everything before `kept_from` as part `part`, as omp does: the
+/// entries `carried` stay as copies, the entries `protected` (ancestors of a
+/// side branch) stay instead of going to the part.
+fn archive_before(
+    session: &Fixture,
+    part: u32,
+    kept_from: &str,
+    carried: &[&str],
+    protected: &[&str],
+) {
+    let content = std::fs::read_to_string(&session.path).unwrap();
+    let mut lines: Vec<Value> = content
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let mut tail = lines.split_off(
+        lines
+            .iter()
+            .position(|line| line["id"] == *kept_from)
+            .unwrap(),
+    );
+    let older = lines.split_off(2);
+    let is_segment = |line: &Value| line["customType"] == "session-archive-segment";
+    let named = |line: &Value, ids: &[&str]| ids.iter().any(|id| line["id"] == **id);
+
+    let mut archived = vec![
+        lines[0].clone(),
+        json!({"type": "session", "version": 3, "id": format!("part-{part}"), "archivedFrom": "sess-1"}),
+    ];
+    archived.extend(
+        older
+            .iter()
+            .filter(|line| !is_segment(line) && !named(line, protected))
+            .cloned(),
+    );
+
+    let segment = format!("arch-seg-{part:04}-abcd");
+    let mut kept: Vec<Value> = older
+        .iter()
+        .filter(|line| named(line, protected))
+        .cloned()
+        .collect();
+    let mut last = kept
+        .last()
+        .map_or(json!(segment), |line| line["id"].clone());
+    for line in older
+        .iter()
+        .filter(|line| is_segment(line) || named(line, carried))
+    {
+        let mut line = line.clone();
+        line["parentId"] = last;
+        last = line["id"].clone();
+        kept.push(line);
+    }
+    let tail_ids: Vec<Value> = tail.iter().map(|line| line["id"].clone()).collect();
+    let mut links = Vec::new();
+    for line in &mut tail {
+        let parent = line["parentId"].clone();
+        if parent.is_null()
+            || tail_ids.contains(&parent)
+            || protected.iter().any(|id| parent == **id)
+        {
+            continue;
+        }
+        links.push(json!({"entryId": line["id"], "originalParentId": parent}));
+        line["parentId"] = last.clone();
+    }
+    lines.push(json!({
+        "type": "custom", "customType": "session-archive-segment", "id": segment,
+        "parentId": null, "timestamp": "2026-10-23T10:05:00.000Z",
+        // Where the entry says the part is does not count.
+        "data": {"file": "/nowhere/part-0009.jsonl", "part": part, "reparentedLinks": links},
+    }));
+    lines.extend(kept);
+    lines.extend(tail);
+    for line in &mut lines[3..] {
+        if line["parentId"].is_null() {
+            line["parentId"] = json!(segment);
+        }
+    }
+
+    let jsonl = |lines: &[Value]| {
+        lines
+            .iter()
+            .map(|line| format!("{line}\n"))
+            .collect::<String>()
+    };
+    let path = part_path(&session.path, part);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, jsonl(&archived)).unwrap();
+    let rewritten = session.path.with_extension("tmp");
+    std::fs::write(&rewritten, jsonl(&lines)).unwrap();
+    std::fs::rename(&rewritten, &session.path).unwrap();
+}
+
+/// The pages from the newest one (or from before `from`) to the start.
+fn pages(session: &Fixture, from: Option<&str>, base: &PageRequest) -> Vec<Page> {
+    let mut before = from.map(str::to_owned);
+    let mut pages = Vec::new();
+    loop {
+        let request = PageRequest {
+            before: before.take(),
+            ..base.clone()
+        };
+        let page = read_page(&session.path, &request).unwrap();
+        before.clone_from(&page.before);
+        pages.push(page);
+        if before.is_none() {
+            return pages;
+        }
+        assert!(pages.len() < 100, "paging never ends");
+    }
+}
+
+fn entries(pages: &[Page]) -> Vec<TranscriptEntry> {
+    pages
+        .iter()
+        .rev()
+        .flat_map(|page| page.entries.clone())
+        .collect()
+}
+
+fn walk(session: &Fixture, base: &PageRequest) -> Vec<TranscriptEntry> {
+    entries(&pages(session, None, base))
+}
+
+fn turns(limit: u32) -> PageRequest {
+    request(None, None, Some(limit))
+}
+
+/// Four turns; the second and the third go on where [`archived_twice`] cuts.
+struct Conversation {
+    session: Fixture,
+    reminder: String,
+    todo: String,
+    first_kept: String,
+    second_kept: String,
+}
+
+fn conversation(tag: &str) -> Conversation {
+    let mut session = Fixture::new(tag);
+    session.user("prompt one");
+    session.assistant(
+        vec![call("c1", "bash", Some("Checking"), json!({}))],
+        "toolUse",
+    );
+    session.result("c1", "bash", false, json!({}));
+    session.assistant(vec![text("reply one ![plot](/tmp/plot.png)")], "stop");
+    let reminder = session.push(json!({"type": "custom", "customType": "reminder", "data": {}}));
+    session.user("prompt two");
+    session.assistant(
+        vec![
+            call("t2", "todo", None, json!({})),
+            call("c2", "bash", Some("Building"), json!({})),
+        ],
+        "toolUse",
+    );
+    let todo = session.result(
+        "t2",
+        "todo",
+        false,
+        json!({"phases": [{"name": "Work", "tasks": [{"content": "build", "status": "pending"}]}]}),
+    );
+    session.result("c2", "bash", true, json!({}));
+    let first_kept = session.assistant(vec![text("still on two")], "stop");
+    session.push(json!({"type": "compaction", "summary": "s", "tokensBefore": 50_000}));
+    session.user("prompt three");
+    session.assistant(vec![text("three breaks off")], "error");
+    let second_kept = session.assistant(vec![text("three after a retry")], "stop");
+    session.push(json!({"type": "compaction", "summary": "s", "tokensBefore": 80_000}));
+    session.user("prompt four");
+    session.assistant(vec![text("reply four")], "stop");
+    Conversation {
+        session,
+        reminder,
+        todo,
+        first_kept,
+        second_kept,
+    }
+}
+
+impl Conversation {
+    fn archive_first(&self) {
+        let carried = [&*self.reminder, &*self.todo];
+        archive_before(&self.session, 1, &self.first_kept, &carried, &[]);
+    }
+
+    fn archive_second(&self) {
+        let carried = [&*self.reminder, &*self.todo];
+        archive_before(&self.session, 2, &self.second_kept, &carried, &[]);
+    }
+}
+
+fn archived_twice(tag: &str) -> Conversation {
+    let conversation = conversation(tag);
+    conversation.archive_first();
+    conversation.archive_second();
+    conversation
+}
+
+#[test]
+fn a_session_archived_twice_pages_like_one_file() {
+    let whole = conversation("archive-whole").session;
+    let archived = archived_twice("archive-twice").session;
+    let all = walk(&whole, &turns(50));
+    assert!(all
+        .iter()
+        .any(|entry| matches!(entry, TranscriptEntry::Plan { .. })));
+
+    for limit in [1, 2, 50] {
+        let pages = pages(&archived, None, &turns(limit));
+        assert_eq!(entries(&pages), all, "limit {limit}");
+        // Older entries were promised only where there were some.
+        assert!(pages.iter().all(|page| !page.entries.is_empty()));
+    }
+    for max_bytes in [1, 400, 100_000] {
+        let budget = PageRequest {
+            max_bytes: Some(max_bytes),
+            ..turns(50)
+        };
+        assert_eq!(walk(&archived, &budget), all, "max_bytes {max_bytes}");
+    }
+
+    // The newest page ends where the file does, and says there is more.
+    let newest = read_page(&archived.path, &turns(50)).unwrap();
+    assert_eq!(user_texts(&newest.entries), ["prompt four"]);
+    assert!(newest.before.is_some());
+    // The same page again has the same cursors.
+    let again = |before: &Option<String>| {
+        let request = request(before.as_deref(), None, Some(1));
+        read_page(&archived.path, &request).unwrap().before
+    };
+    assert!(again(&newest.before).is_some());
+    assert_eq!(again(&newest.before), again(&newest.before));
+}
+
+#[test]
+fn a_cursor_survives_archiving_while_paging() {
+    let whole = conversation("archive-mid-whole").session;
+    let all = walk(&whole, &turns(1));
+    for held in 1..=3 {
+        for archivings in 1..=2 {
+            let conversation = conversation("archive-mid");
+            let session = &conversation.session;
+            let mut before = None;
+            let mut read = Vec::new();
+            for _ in 0..held {
+                let page = session.page(before.as_deref(), None, Some(1));
+                before.clone_from(&page.before);
+                read.push(page);
+            }
+            conversation.archive_first();
+            if archivings == 2 {
+                conversation.archive_second();
+            }
+            read.extend(pages(session, before.as_deref(), &turns(1)));
+            assert_eq!(
+                entries(&read),
+                all,
+                "archived {archivings} times after {held} pages"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_side_branch_kept_in_the_file_leaves_no_gap() {
+    let build = |tag| {
+        let mut session = Fixture::new(tag);
+        let first = session.user("prompt one");
+        let fork = session.assistant(vec![text("reply one")], "stop");
+        session.user("prompt two");
+        session.assistant(vec![text("reply two")], "stop");
+        let kept = session.user("prompt three");
+        let tip = session.assistant(vec![text("reply three")], "stop");
+        let aside = json!({"type": "custom", "customType": "label", "data": {}});
+        session.push_under(aside.clone(), Some(&fork));
+        session.push_under(aside, Some(&tip));
+        session.user("prompt four");
+        (session, first, fork, kept)
+    };
+    let (whole, ..) = build("archive-fork-whole");
+    let (archived, first, fork, kept) = build("archive-fork");
+    archive_before(&archived, 1, &kept, &[], &[&first, &fork]);
+    assert_eq!(walk(&archived, &turns(1)), walk(&whole, &turns(1)));
+}
+
+#[test]
+fn history_ends_at_a_part_that_cannot_be_read() {
+    let users = |session: &Fixture| {
+        let entries = walk(session, &turns(1));
+        user_texts(&entries)
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let damage: [(&str, &dyn Fn(&Path)); 3] = [
+        ("missing", &|part| std::fs::remove_file(part).unwrap()),
+        ("garbled", &|part| {
+            std::fs::write(part, "{\"type\":\n\0\n").unwrap()
+        }),
+        ("folder", &|part| {
+            std::fs::remove_file(part).unwrap();
+            std::fs::create_dir(part).unwrap();
+        }),
+    ];
+    for (name, damage) in damage {
+        let session = archived_twice("archive-damaged").session;
+        // The parts are indexed before the first one is lost.
+        assert_eq!(users(&session).len(), 4);
+        damage(&part_path(&session.path, 1));
+        assert_eq!(users(&session), ["prompt three", "prompt four"], "{name}");
+        damage(&part_path(&session.path, 2));
+        assert_eq!(users(&session), ["prompt four"], "{name}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn links_out_of_the_archive_folder_are_refused() {
+    let read = |session: &Fixture| walk(session, &turns(50));
+    for linked in ["archive/part-0002.jsonl", "archive", ""] {
+        let session = archived_twice("archive-linked").session;
+        let own = session.path.with_extension("");
+        let path = if linked.is_empty() {
+            own.clone()
+        } else {
+            own.join(linked)
+        };
+        let elsewhere = session.path.with_file_name("elsewhere");
+        std::fs::rename(&path, &elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
+        assert_eq!(user_texts(&read(&session)), ["prompt four"], "{linked}");
+        let newest = read_page(&session.path, &turns(50)).unwrap();
+        assert_eq!(newest.before, None);
+    }
+}
+
+#[test]
+fn a_guest_sees_the_same_of_archived_history_as_of_one_file() {
+    let image = Path::new("/tmp/plot.png");
+    let build = |tag, clear: bool| {
+        let mut session = Fixture::new(tag);
+        session.user("prompt one");
+        session.assistant(vec![text("reply one ![plot](/tmp/plot.png)")], "stop");
+        if clear {
+            session.push(json!({"type": "reset_boundary"}));
+        }
+        session.user("prompt two");
+        session.assistant(vec![text("reply two")], "stop");
+        session.user("prompt three");
+        let kept = session.assistant(vec![text("reply three")], "stop");
+        session.user("prompt four");
+        (session, kept)
+    };
+    for clear in [false, true] {
+        let (whole, _) = build("archive-guest-whole", clear);
+        let (archived, kept) = build("archive-guest", clear);
+        archive_before(&archived, 1, &kept, &[], &[]);
+        let at = |n| whole.ms(n);
+        let shift = u32::from(clear);
+        let prompts = vec![
+            BrokeredPrompt::new("prompt two", at(3 + shift), TurnOrigin::Mine),
+            BrokeredPrompt::new("prompt three", at(5 + shift), TurnOrigin::Other),
+        ];
+        for guest in [false, true] {
+            let base = PageRequest {
+                brokered_prompts: prompts.clone(),
+                guest,
+                ..turns(1)
+            };
+            let mut seen = walk(&archived, &base);
+            assert_eq!(seen, walk(&whole, &base));
+            let mut page = archived.newest();
+            page.entries = std::mem::take(&mut seen);
+            let mut origins = vec![
+                (
+                    "prompt two".to_owned(),
+                    (!guest).then_some(TurnOrigin::Mine),
+                ),
+                ("prompt three".to_owned(), Some(TurnOrigin::Other)),
+                ("prompt four".to_owned(), None),
+            ];
+            if !clear {
+                origins.insert(0, ("prompt one".to_owned(), None));
+            }
+            assert_eq!(user_origins(&page), origins);
+        }
+        // An image is served where its reply is shown.
+        let shown = contains_reply_image(&archived.path, &ImageScope::default(), image).unwrap();
+        assert_eq!(shown, !clear);
+    }
+}
+
+#[test]
+fn live_reads_never_wait_for_the_archive() {
+    let mut session = archived_twice("archive-live").session;
+    let path = session.path.clone();
+    // As if another client's first page into a huge part were being indexed.
+    let (after, newest) = archive::with_archive(&path, |_| {
+        let newest = session.newest();
+        session.assistant(vec![text("one more")], "stop");
+        (session.page(None, Some(&newest.after), None), newest)
+    });
+    assert_eq!(user_texts(&newest.entries), ["prompt four"]);
+    assert!(matches!(
+        &after.entries[..],
+        [TranscriptEntry::Reply { text, .. }, TranscriptEntry::TurnEnd { .. }] if text == "one more"
+    ));
+}
+
+/// Time and memory of the first page into a 500 MB part, and of the next.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "writes a 500 MB file"]
+fn first_page_into_a_huge_part() {
+    use std::io::Write as _;
+
+    let mut session = Fixture::new("archive-huge");
+    let first = session.user("prompt one");
+    let kept = session.user("prompt two");
+    archive_before(&session, 1, &kept, &[], &[]);
+    let part = part_path(&session.path, 1);
+    let mut file = std::io::BufWriter::new(
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&part)
+            .unwrap(),
+    );
+    let output = "some output of a tool\\n".repeat(1_000);
+    let mut parent = first;
+    for n in 0..80_000 {
+        let id = format!("{:08x}", 0x1000_0000 + n);
+        let message = match n % 4 {
+            0 => r#"{"role":"user","content":[{"type":"text","text":"go on"}]}"#.to_owned(),
+            1 => format!(
+                r#"{{"role":"assistant","stopReason":"toolUse","content":[{{"type":"toolCall","id":"toolu_{n:026}","name":"bash","arguments":{{}}}}]}}"#
+            ),
+            2 => format!(
+                r#"{{"role":"toolResult","toolCallId":"toolu_{:026}","toolName":"bash","content":[{{"type":"text","text":"{output}"}}]}}"#,
+                n - 1
+            ),
+            _ => r#"{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"done"}]}"#.to_owned(),
+        };
+        writeln!(
+            file,
+            r#"{{"type":"message","id":"{id}","parentId":"{parent}","timestamp":"2026-10-23T10:00:00.000Z","message":{message}}}"#
+        )
+        .unwrap();
+        parent = id;
+    }
+    file.into_inner().unwrap().sync_all().unwrap();
+    // The kept entry continues the last archived one.
+    let content = std::fs::read_to_string(&session.path).unwrap();
+    let link = format!(r#""originalParentId":"{parent}""#);
+    let old = format!(r#""originalParentId":"{}""#, "00000001");
+    assert!(content.contains(&old));
+    std::fs::write(&session.path, content.replace(&old, &link)).unwrap();
+
+    let resident = || {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let line = |name: &str| {
+            let line = status.lines().find(|line| line.starts_with(name)).unwrap();
+            line.split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse::<u64>()
+                .unwrap()
+                / 1024
+        };
+        (line("VmRSS:"), line("VmHWM:"))
+    };
+    let newest = session.newest();
+    let before_mb = resident();
+    let mut before = newest.before;
+    for page in ["first", "second", "third"] {
+        let started = std::time::Instant::now();
+        let read = session.page(before.as_deref(), None, None);
+        eprintln!(
+            "{page} page into {} MB: {:?}, {} entries, resident MB (now, peak) {:?} -> {:?}",
+            std::fs::metadata(&part).unwrap().len() / 1_000_000,
+            started.elapsed(),
+            read.entries.len(),
+            before_mb,
+            resident(),
+        );
+        assert_eq!(user_texts(&read.entries).len(), 20);
+        before = read.before;
+    }
+}

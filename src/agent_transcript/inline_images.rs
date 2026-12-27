@@ -104,6 +104,11 @@ pub(crate) fn reply_may_contain_image(text: &str) -> bool {
     text.contains("![") || contains_ascii_case_insensitive(text.as_bytes(), b"<img")
 }
 
+/// The same over a whole raw session line, before it is parsed.
+pub(super) fn line_may_contain_image(line: &[u8]) -> bool {
+    find_subslice(line, b"![").is_some() || contains_ascii_case_insensitive(line, b"<img")
+}
+
 /// Extract all normalized local image paths referenced by Markdown `![alt](dest)`
 /// or HTML `<img src="dest">` in an assistant reply, ignoring fenced code blocks,
 /// indented code blocks, inline code spans, and HTML comments. Linear time in
