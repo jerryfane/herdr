@@ -209,6 +209,8 @@ pub(crate) struct ClaudeUninstallResult {
     pub hook_path: PathBuf,
     pub settings_path: PathBuf,
     pub removed_hook_file: bool,
+    /// Why the hook file had to stay.
+    pub kept_hook_file: Option<&'static str>,
     pub updated_settings: bool,
 }
 
@@ -218,6 +220,8 @@ pub(crate) struct CodexUninstallResult {
     pub hooks_path: PathBuf,
     pub config_path: PathBuf,
     pub removed_hook_file: bool,
+    /// Why the hook file had to stay.
+    pub kept_hook_file: Option<&'static str>,
     pub updated_hooks: bool,
 }
 
