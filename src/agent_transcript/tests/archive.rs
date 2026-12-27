@@ -314,7 +314,8 @@ fn history_ends_at_a_part_that_cannot_be_read() {
             .map(str::to_owned)
             .collect::<Vec<_>>()
     };
-    let damage: [(&str, &dyn Fn(&Path)); 3] = [
+    type Damage<'a> = (&'a str, &'a dyn Fn(&Path));
+    let damage: [Damage<'_>; 3] = [
         ("missing", &|part| std::fs::remove_file(part).unwrap()),
         ("garbled", &|part| {
             std::fs::write(part, "{\"type\":\n\0\n").unwrap()
