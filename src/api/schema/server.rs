@@ -315,6 +315,10 @@ pub struct ServerCapabilities {
     /// preview and project-folder browsing).
     #[serde(default)]
     pub fs_read_file: bool,
+    /// Serves `fs.stat_file` and `fs.read_range` to inspect and read regular
+    /// files in bounded pieces without holding whole files in memory.
+    #[serde(default)]
+    pub fs_read_range: bool,
     /// Advertised in guest `ping` replies when guests have access to the full
     /// Chat tools panel (`fs.list_dir`, `fs.read_file`, full transcript
     /// details, subagent/review transcripts, and `agent.transcript.image`

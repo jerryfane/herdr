@@ -239,6 +239,12 @@ pub(in crate::api::server) fn start(tag: &str) -> Harness {
                                 message.respond_to,
                             );
                         }
+                        Method::FsStatFile(_) | Method::FsReadRange(_) => {
+                            app.handle_deferred_fs_range_request(
+                                message.request,
+                                message.respond_to,
+                            );
+                        }
                         method if method.is_agent_topics() => {
                             app.handle_deferred_topics_request(message.request, message.respond_to);
                         }

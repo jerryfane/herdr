@@ -34,7 +34,8 @@ use super::{
 };
 use crate::api::schema::{
     AgentGroupFolder, AgentInfo, AgentTranscriptImageParams, AgentTranscriptParams, EmptyParams,
-    ErrorResponse, FsListDirParams, FsReadFileParams, GramGetFileChunkParams, GramGetFileParams,
+    ErrorResponse, FsListDirParams, FsReadFileParams, FsReadRangeParams, FsStatFileParams,
+    GramGetFileChunkParams, GramGetFileParams,
     GramPostParams, GramRelayBoundPostParams, GramRelayCall, GramRelayParams, GramRelayPostParams,
     GramUploadChunkParams, GramUploadDiscardParams, GuestAgentProbeParams, GuestAuditEvent,
     GuestAuditFile, GuestFolderTarget, GuestGrantInfo, Method, PaneHistoryParams,
@@ -769,6 +770,7 @@ fn project_pong(result: ResponseResult) -> Option<serde_json::Value> {
             "transcript_images": true,
             "transcript_compacting": true,
             "fs_read_file": true,
+            "fs_read_range": true,
             "guest_tools": true,
             "pane_show_tool": true
         },
@@ -1211,6 +1213,50 @@ fn project_file_read(result: ResponseResult) -> Option<serde_json::Value> {
         "name": name,
         "size": size,
         "data_base64": data_base64,
+    }))
+}
+
+fn project_file_stat(result: ResponseResult) -> Option<serde_json::Value> {
+    let ResponseResult::FileStat {
+        path,
+        name,
+        mime,
+        size,
+        modified_unix_ms,
+        version,
+    } = result
+    else {
+        return None;
+    };
+    Some(serde_json::json!({
+        "type": "file_stat",
+        "path": path,
+        "name": name,
+        "mime": mime,
+        "size": size,
+        "modified_unix_ms": modified_unix_ms,
+        "version": version,
+    }))
+}
+
+fn project_file_range(result: ResponseResult) -> Option<serde_json::Value> {
+    let ResponseResult::FileRange {
+        offset,
+        bytes_base64,
+        eof,
+        size,
+        version,
+    } = result
+    else {
+        return None;
+    };
+    Some(serde_json::json!({
+        "type": "file_range",
+        "offset": offset,
+        "bytes_base64": bytes_base64,
+        "eof": eof,
+        "size": size,
+        "version": version,
     }))
 }
 
@@ -2268,6 +2314,149 @@ fn serve_request(
             write_text_line_allow_disconnect(
                 stream,
                 &guest_reply(&id, &response, project_file_read),
+            )
+        }
+        Method::FsStatFile(params) => {
+            let agent = match params
+                .target
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(target) => match resolve_target(guest, target, api_tx) {
+                    TargetState::Forbidden => return forbidden(stream),
+                    TargetState::Paused { .. } | TargetState::Gone => return paused(stream),
+                    TargetState::Live(agent) => agent,
+                },
+                None if guest.grant.is_folder() => {
+                    return write_text_line_allow_disconnect(
+                        stream,
+                        &error_response_json(
+                            id,
+                            "invalid_params",
+                            "folder guests must pass `target` naming an agent in the shared folder"
+                                .into(),
+                        ),
+                    );
+                }
+                None => match grant_state(guest, api_tx) {
+                    GrantState::Live(agent) => agent,
+                    GrantState::Paused { .. } | GrantState::Gone => return paused(stream),
+                },
+            };
+            let Some(root) = guest_project_root(&agent) else {
+                return forbidden(stream);
+            };
+            let canonical = match resolve_guest_path(&root, Some(&params.path), false) {
+                Ok(path) => path,
+                Err(GuestPathError::Forbidden) => return forbidden(stream),
+                Err(GuestPathError::NotFound) => {
+                    return write_text_line_allow_disconnect(
+                        stream,
+                        &error_response_json(id, "not_found", "file not found".into()),
+                    );
+                }
+                Err(GuestPathError::InvalidParams(message)) => {
+                    return write_text_line_allow_disconnect(
+                        stream,
+                        &error_response_json(id, "invalid_params", message.into()),
+                    );
+                }
+            };
+            let scope = folder_scope(
+                guest,
+                GuestFolderTarget::Terminal {
+                    terminal_id: agent.terminal_id.clone(),
+                    require_running: true,
+                },
+            );
+            let request = Request {
+                id: id.clone(),
+                method: Method::FsStatFile(FsStatFileParams {
+                    path: canonical.to_string_lossy().into_owned(),
+                    target: None,
+                    root_bound: Some(root),
+                }),
+            };
+            let response =
+                dispatch_scoped_to_app_with_timeout(request, scope.as_ref(), api_tx, None);
+            note_scoped_gate_rejection(&response, guest, method, ends);
+            write_text_line_allow_disconnect(
+                stream,
+                &guest_reply(&id, &response, project_file_stat),
+            )
+        }
+        Method::FsReadRange(params) => {
+            let agent = match params
+                .target
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(target) => match resolve_target(guest, target, api_tx) {
+                    TargetState::Forbidden => return forbidden(stream),
+                    TargetState::Paused { .. } | TargetState::Gone => return paused(stream),
+                    TargetState::Live(agent) => agent,
+                },
+                None if guest.grant.is_folder() => {
+                    return write_text_line_allow_disconnect(
+                        stream,
+                        &error_response_json(
+                            id,
+                            "invalid_params",
+                            "folder guests must pass `target` naming an agent in the shared folder"
+                                .into(),
+                        ),
+                    );
+                }
+                None => match grant_state(guest, api_tx) {
+                    GrantState::Live(agent) => agent,
+                    GrantState::Paused { .. } | GrantState::Gone => return paused(stream),
+                },
+            };
+            let Some(root) = guest_project_root(&agent) else {
+                return forbidden(stream);
+            };
+            let canonical = match resolve_guest_path(&root, Some(&params.path), false) {
+                Ok(path) => path,
+                Err(GuestPathError::Forbidden) => return forbidden(stream),
+                Err(GuestPathError::NotFound) => {
+                    return write_text_line_allow_disconnect(
+                        stream,
+                        &error_response_json(id, "not_found", "file not found".into()),
+                    );
+                }
+                Err(GuestPathError::InvalidParams(message)) => {
+                    return write_text_line_allow_disconnect(
+                        stream,
+                        &error_response_json(id, "invalid_params", message.into()),
+                    );
+                }
+            };
+            let scope = folder_scope(
+                guest,
+                GuestFolderTarget::Terminal {
+                    terminal_id: agent.terminal_id.clone(),
+                    require_running: true,
+                },
+            );
+            let request = Request {
+                id: id.clone(),
+                method: Method::FsReadRange(FsReadRangeParams {
+                    path: canonical.to_string_lossy().into_owned(),
+                    target: None,
+                    offset: params.offset,
+                    length: params.length,
+                    version: params.version,
+                    root_bound: Some(root),
+                }),
+            };
+            let response =
+                dispatch_scoped_to_app_with_timeout(request, scope.as_ref(), api_tx, None);
+            note_scoped_gate_rejection(&response, guest, method, ends);
+            write_text_line_allow_disconnect(
+                stream,
+                &guest_reply(&id, &response, project_file_range),
             )
         }
         Method::PromptLogList(params) => {
@@ -8187,6 +8376,141 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn guest_fs_stat_and_read_range_match_fs_read_file_and_detect_file_changed() {
+        use base64::Engine as _;
+
+        let harness = start("guest-fs-range");
+        let dir = std::env::temp_dir().join(format!(
+            "herdr-guest-fs-range-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let work_dir = dir.join("work");
+        let sub_dir = work_dir.join("src");
+        let outside_dir = dir.join("outside");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        std::fs::write(work_dir.join("report.pdf"), b"%PDF-1.7\nhello guest range!").unwrap();
+        std::fs::write(work_dir.join(".hidden"), b"dotfile").unwrap();
+        std::fs::write(work_dir.join(".env"), b"KEY=placeholder").unwrap();
+        std::fs::write(sub_dir.join("main.rs"), b"fn main() {}").unwrap();
+        std::fs::write(outside_dir.join("secret.txt"), b"top-secret").unwrap();
+        std::os::unix::fs::symlink(outside_dir.join("secret.txt"), work_dir.join("escape-file"))
+            .unwrap();
+        std::os::unix::fs::symlink(&outside_dir, work_dir.join("escape-dir")).unwrap();
+        std::os::unix::fs::symlink(
+            outside_dir.join("nonexistent"),
+            work_dir.join("dangling-escape"),
+        )
+        .unwrap();
+
+        let work_dir_for_terminal = work_dir.clone();
+        harness.with_granted_terminal(move |terminal| {
+            terminal.cwd = work_dir_for_terminal;
+        });
+
+        let guest = harness.admit();
+
+        // 1. stat_file + read_range in pieces joins to the exact file bytes.
+        let stat = harness.call(
+            &guest,
+            json!({"id": "s1", "method": "fs.stat_file", "params": {"path": "report.pdf"}}),
+        );
+        assert_eq!(stat[0]["result"]["type"], "file_stat", "{stat:?}");
+        assert_eq!(stat[0]["result"]["name"], "report.pdf");
+        assert_eq!(stat[0]["result"]["mime"], "application/pdf");
+        assert_eq!(stat[0]["result"]["size"], 27);
+        let v1 = stat[0]["result"]["version"].as_str().unwrap().to_string();
+
+        let p1 = harness.call(
+            &guest,
+            json!({"id": "g1", "method": "fs.read_range", "params": {"path": "report.pdf", "offset": 0, "length": 10, "version": v1}}),
+        );
+        assert_eq!(p1[0]["result"]["type"], "file_range", "{p1:?}");
+        assert_eq!(p1[0]["result"]["eof"], false);
+        let p2 = harness.call(
+            &guest,
+            json!({"id": "g2", "method": "fs.read_range", "params": {"path": "report.pdf", "offset": 10, "length": 64, "version": v1}}),
+        );
+        assert_eq!(p2[0]["result"]["eof"], true);
+        let mut joined = base64::engine::general_purpose::STANDARD
+            .decode(p1[0]["result"]["bytes_base64"].as_str().unwrap())
+            .unwrap();
+        joined.extend_from_slice(
+            &base64::engine::general_purpose::STANDARD
+                .decode(p2[0]["result"]["bytes_base64"].as_str().unwrap())
+                .unwrap(),
+        );
+        assert_eq!(joined, b"%PDF-1.7\nhello guest range!");
+
+        // 2. Swapping the file between pieces yields file_changed.
+        let replacement = work_dir.join("report.pdf.tmp");
+        std::fs::write(&replacement, b"%PDF-1.7\nswapped guest xyz!").unwrap();
+        std::fs::rename(&replacement, work_dir.join("report.pdf")).unwrap();
+        let changed = harness.call(
+            &guest,
+            json!({"id": "g3", "method": "fs.read_range", "params": {"path": "report.pdf", "offset": 10, "length": 16, "version": v1}}),
+        );
+        assert_eq!(code(&changed), "file_changed", "{changed:?}");
+
+        // 3. Refusal/allowance table: guest fs.stat_file and fs.read_range match fs.read_file identically.
+        let cases: Vec<(&str, Option<&str>, String)> = vec![
+            ("rel_inside", None, "src/main.rs".into()),
+            (
+                "abs_inside",
+                Some("llm-opt"),
+                work_dir.join("report.pdf").to_string_lossy().into(),
+            ),
+            ("dotfile_inside", None, ".hidden".into()),
+            ("secret_inside", None, ".env".into()),
+            ("other_pane", Some(harness.pane_ids[1].as_str()), "report.pdf".into()),
+            ("parent_escape", None, "../outside/secret.txt".into()),
+            ("nested_escape", None, "src/../../outside/secret.txt".into()),
+            (
+                "abs_outside",
+                None,
+                outside_dir.join("secret.txt").to_string_lossy().into(),
+            ),
+            ("tilde_secret", None, "~/secret.txt".into()),
+            ("symlink_outside", None, "escape-file".into()),
+            ("symlink_dir_outside", None, "escape-dir/secret.txt".into()),
+            ("dangling_symlink", None, "dangling-escape".into()),
+            ("system_hosts", None, "/etc/hosts".into()),
+            (
+                "system_probe",
+                None,
+                "/etc/herdr-definitely-nonexistent-probe".into(),
+            ),
+            ("missing_inside", None, "nope.txt".into()),
+            ("dir_inside", None, "src".into()),
+        ];
+
+        for (label, target, path) in cases {
+            let mut rf_params = json!({"path": path});
+            let mut sf_params = json!({"path": path});
+            let mut rr_params = json!({"path": path, "offset": 0, "length": 32});
+            if let Some(t) = target {
+                rf_params["target"] = json!(t);
+                sf_params["target"] = json!(t);
+                rr_params["target"] = json!(t);
+            }
+            let rf = harness.call(&guest, json!({"id": "rf", "method": "fs.read_file", "params": rf_params}));
+            let sf = harness.call(&guest, json!({"id": "sf", "method": "fs.stat_file", "params": sf_params}));
+            let rr = harness.call(&guest, json!({"id": "rr", "method": "fs.read_range", "params": rr_params}));
+
+            let rf_err = rf[0].get("error").and_then(|e| e.get("code")).cloned();
+            let sf_err = sf[0].get("error").and_then(|e| e.get("code")).cloned();
+            let rr_err = rr[0].get("error").and_then(|e| e.get("code")).cloned();
+            assert_eq!(sf_err, rf_err, "guest case {label}: stat_file ({sf:?}) != read_file ({rf:?})");
+            assert_eq!(rr_err, rf_err, "guest case {label}: read_range ({rr:?}) != read_file ({rf:?})");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn guest_prompt_log_list_is_scoped_to_granted_pane_and_mark_read_is_refused() {
         let harness = start("guest-prompt-log");
         let guest = harness.admit();
@@ -8734,6 +9058,7 @@ pub(super) mod tests {
                 "transcript_images": true,
                 "transcript_compacting": true,
                 "fs_read_file": true,
+                "fs_read_range": true,
                 "guest_tools": true,
                 "pane_show_tool": true
             }),

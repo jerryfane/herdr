@@ -136,6 +136,8 @@ const TABLE: &[(&str, &str)] = &[
     ("agent.kinds", "terminal"),
     ("fs.list_dir", "terminal"),
     ("fs.read_file", "terminal"),
+    ("fs.stat_file", "terminal"),
+    ("fs.read_range", "terminal"),
     ("pane.split", "terminal"),
     ("pane.swap", "-"),
     ("pane.move", "-"),

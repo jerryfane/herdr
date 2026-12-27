@@ -153,6 +153,7 @@ fn mcp_ticked_agent_read_transcript_prompt_and_audit_succeed() {
     let pong = read_reply(&mut stream).unwrap();
     assert_eq!(pong["result"]["type"], "pong");
     assert!(pong["result"]["capabilities"].get("fs_read_file").is_none());
+    assert!(pong["result"]["capabilities"].get("fs_read_range").is_none());
     assert!(pong["result"]["capabilities"].get("guest_tools").is_none());
     assert!(pong["result"]["capabilities"]
         .get("gitmoot_message_show")
@@ -387,6 +388,8 @@ fn mcp_forbidden_rpc_classes_are_denied_and_audited() {
         // Filesystem RPCs
         json!({"id": "f11", "method": "fs.list_dir", "params": {"target": harness.pane_ids[0]}}),
         json!({"id": "f12", "method": "fs.read_file", "params": {"target": harness.pane_ids[0], "path": "README.md"}}),
+        json!({"id": "f12b", "method": "fs.stat_file", "params": {"target": harness.pane_ids[0], "path": "README.md"}}),
+        json!({"id": "f12c", "method": "fs.read_range", "params": {"target": harness.pane_ids[0], "path": "README.md", "offset": 0, "length": 16}}),
         // Guest / Owner / MCP admin RPCs
         json!({"id": "f13", "method": "guest.list", "params": {}}),
         json!({"id": "f14", "method": "guest.revoke", "params": {"guest_id": "x"}}),
@@ -422,6 +425,8 @@ fn mcp_forbidden_rpc_classes_are_denied_and_audited() {
         .collect();
     assert!(denied_methods.contains(&"pane.send_text"));
     assert!(denied_methods.contains(&"fs.read_file"));
+    assert!(denied_methods.contains(&"fs.stat_file"));
+    assert!(denied_methods.contains(&"fs.read_range"));
     assert!(denied_methods.contains(&"mcp.grant.create"));
     assert!(denied_methods.contains(&"guest.list"));
     assert!(denied_methods.contains(&"gitmoot.message.show"));

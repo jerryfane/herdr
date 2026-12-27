@@ -3538,6 +3538,17 @@ impl HeadlessServer {
         }
         if matches!(
             &msg.request.method,
+            api::schema::Method::FsStatFile(_) | api::schema::Method::FsReadRange(_)
+        ) {
+            // Read-only: stat, MIME sniffing, range seeks/reads, and base64
+            // encoding run on a worker thread so disk I/O never stalls the
+            // main loop.
+            self.app
+                .handle_deferred_fs_range_request(msg.request, msg.respond_to);
+            return changed;
+        }
+        if matches!(
+            &msg.request.method,
             api::schema::Method::WorktreeCreate(_)
                 | api::schema::Method::WorktreeRemove(_)
                 | api::schema::Method::WorktreeList(_)

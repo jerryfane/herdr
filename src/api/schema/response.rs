@@ -186,6 +186,21 @@ pub enum ResponseResult {
         size: u64,
         data_base64: String,
     },
+    FileStat {
+        path: String,
+        name: String,
+        mime: String,
+        size: u64,
+        modified_unix_ms: u64,
+        version: String,
+    },
+    FileRange {
+        offset: u64,
+        bytes_base64: String,
+        eof: bool,
+        size: u64,
+        version: String,
+    },
     AgentView {
         active: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -118,6 +118,8 @@ const READ: &[&str] = &[
     "worktree.list",
     "fs.list_dir",
     "fs.read_file",
+    "fs.stat_file",
+    "fs.read_range",
     "machine.status",
     "plugin.list",
     "plugin.action.list",

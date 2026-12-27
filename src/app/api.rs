@@ -5,6 +5,7 @@ mod agent_view;
 pub(super) mod agents;
 mod env;
 mod fence;
+pub(crate) mod fs;
 mod gram;
 pub(crate) mod gram_notify;
 #[cfg(unix)]
@@ -2117,6 +2118,8 @@ impl App {
             Method::AgentKinds(_) => return self.handle_agent_kinds(request.id),
             Method::FsListDir(params) => return self.handle_fs_list_dir(request.id, params),
             Method::FsReadFile(params) => return self.handle_fs_read_file(request.id, params),
+            Method::FsStatFile(params) => return self.handle_fs_stat_file(request.id, params),
+            Method::FsReadRange(params) => return self.handle_fs_read_range(request.id, params),
             Method::AgentPrompt(_) | Method::AgentPromptPinned(_) => {
                 return responses::encode_error(
                     request.id,
@@ -2469,45 +2472,9 @@ impl App {
         const DEFAULT_MAX_BYTES: u64 = 2 * 1024 * 1024;
         const HARD_MAX_BYTES: u64 = 10 * 1024 * 1024;
 
-        let raw = params.path.trim();
-        if raw.is_empty() || raw.contains('\0') {
-            return responses::encode_error(id, "invalid_params", "path must be non-empty");
-        }
-
-        let resolved = if !std::path::Path::new(raw).is_absolute()
-            && !raw.starts_with('~')
-            && params.target.is_some()
-        {
-            let target = params.target.as_deref().unwrap_or_default();
-            let resolved_target = match self.resolve_agent_target(target) {
-                Ok(resolved) => resolved,
-                Err(err) => {
-                    let body = self.agent_target_error_body(err);
-                    return responses::encode_error(id, &body.code, body.message);
-                }
-            };
-            let cwd = self
-                .lookup_runtime(resolved_target.ws_idx, resolved_target.pane_id)
-                .and_then(|(rt, _)| rt.cwd())
-                .or_else(|| {
-                    self.state
-                        .workspaces
-                        .get(resolved_target.ws_idx)
-                        .and_then(|ws| ws.terminal_id(resolved_target.pane_id))
-                        .and_then(|tid| self.state.terminals.get(tid))
-                        .filter(|t| !t.cwd.as_os_str().is_empty())
-                        .map(|t| t.cwd.clone())
-                });
-            let Some(cwd) = cwd else {
-                return responses::encode_error(
-                    id,
-                    "invalid_params",
-                    "target agent has no working directory",
-                );
-            };
-            cwd.join(raw)
-        } else {
-            resolve_list_dir_path(Some(raw))
+        let resolved = match self.resolve_fs_request_path(&params.path, params.target.as_deref()) {
+            Ok(path) => path,
+            Err(body) => return responses::encode_error(id, &body.code, body.message),
         };
 
         let canonical = match std::fs::canonicalize(&resolved) {

@@ -209,6 +209,8 @@ operations::define_operations! {
     AgentKinds(EmptyParams) => "agent.kinds", false, false;
     FsListDir(FsListDirParams) => "fs.list_dir", false, false;
     FsReadFile(FsReadFileParams) => "fs.read_file", false, false;
+    FsStatFile(FsStatFileParams) => "fs.stat_file", false, false;
+    FsReadRange(FsReadRangeParams) => "fs.read_range", false, false;
     PaneSplit(PaneSplitParams) => "pane.split", true, true;
     PaneSwap(PaneSwapParams) => "pane.swap", true, true;
     PaneMove(PaneMoveParams) => "pane.move", true, false;
