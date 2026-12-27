@@ -229,6 +229,16 @@ pub struct ServerCapabilities {
     /// when this is true.
     #[serde(default)]
     pub transcript_agy: bool,
+    /// `agent.transcript` also serves Claude Code (`claude`) agents by reading
+    /// their session JSONL files. Clients offer Chat for `claude` only when
+    /// this is true.
+    #[serde(default)]
+    pub transcript_claude: bool,
+    /// `agent.transcript` also serves Codex (`codex`) agents by reading their
+    /// rollout JSONL files. Clients offer Chat for `codex` only when this is
+    /// true.
+    #[serde(default)]
+    pub transcript_codex: bool,
     /// Serves `prompt_log.list`, `prompt_log.mark_read`, and the
     /// `prompt_log.changed` subscription event.
     #[serde(default)]

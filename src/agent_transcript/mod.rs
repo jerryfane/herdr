@@ -10,6 +10,7 @@ pub(crate) mod agy;
 pub(crate) mod ask_form;
 pub(crate) mod background_work;
 mod ci_checks;
+pub(crate) mod external;
 mod file_identity;
 mod gitmoot_reviews;
 #[cfg(test)]
@@ -130,7 +131,7 @@ impl PageRequest {
     /// follows the owner's `mine` ones. A `mine` prompt can move which turn
     /// a same-text `other` prompt sent within seconds of it matches; a
     /// guest's page then catches up with the next user turn.
-    fn fingerprint(&self, prompts: &[BrokeredPrompt]) -> u64 {
+    pub(super) fn fingerprint(&self, prompts: &[BrokeredPrompt]) -> u64 {
         origin::fingerprint(
             prompts.iter().filter(|prompt| {
                 !self.guest || prompt.origin == crate::terminal::TurnOrigin::Other
@@ -141,7 +142,7 @@ impl PageRequest {
     /// `marks` as this page's client sees them: a guest only the `other`
     /// ones. Its entries, origin updates and the origins its cursor holds
     /// all come from these, so a guest's cursor never encodes `mine`.
-    fn visible(&self, mut marks: Vec<MarkedTurn>) -> Vec<MarkedTurn> {
+    pub(super) fn visible(&self, mut marks: Vec<MarkedTurn>) -> Vec<MarkedTurn> {
         if self.guest {
             marks.retain(|&(_, _, origin)| origin == crate::terminal::TurnOrigin::Other);
         }
@@ -509,13 +510,13 @@ fn read_page_uncounted(path: &Path, request: &PageRequest) -> Result<Page, Trans
 /// omp names a new session's file before its first turn creates it: the file
 /// is missing but the directory omp writes it to exists. A missing directory
 /// (or any other error) stays unreadable.
-fn not_written_yet(path: &Path, error: &std::io::Error) -> bool {
+pub(super) fn not_written_yet(path: &Path, error: &std::io::Error) -> bool {
     error.kind() == std::io::ErrorKind::NotFound && path.parent().is_some_and(Path::is_dir)
 }
 
 /// Marks the user entries brokered prompts produced (`marks`) with who sent
 /// them.
-fn mark_origins(entries: &mut [TranscriptEntry], marks: &[MarkedTurn]) {
+pub(super) fn mark_origins(entries: &mut [TranscriptEntry], marks: &[MarkedTurn]) {
     for entry in entries {
         if let TranscriptEntry::User { id, origin, .. } = entry {
             if let Some((_, _, marked)) = marks.iter().find(|(_, marked, _)| marked == id) {
@@ -526,7 +527,7 @@ fn mark_origins(entries: &mut [TranscriptEntry], marks: &[MarkedTurn]) {
 }
 
 /// A user entry for `text`, with its author.
-fn user_entry(id: String, ts_ms: u64, text: &str) -> TranscriptEntry {
+pub(super) fn user_entry(id: String, ts_ms: u64, text: &str) -> TranscriptEntry {
     let (author, author_name, text) = normalize::user_author(text);
     TranscriptEntry::User {
         id,
@@ -583,6 +584,13 @@ pub(crate) fn json_len(value: &impl serde::Serialize) -> usize {
 /// writes it, so the next poll returns the first turn.
 fn unwritten_page(path: &Path, request: &PageRequest) -> Result<Page, TranscriptError> {
     let session_id = file_session_id(path).unwrap_or_default().to_owned();
+    unwritten_page_with_id(session_id, request)
+}
+
+pub(super) fn unwritten_page_with_id(
+    session_id: String,
+    request: &PageRequest,
+) -> Result<Page, TranscriptError> {
     // There are no records yet: only an `after` cursor that has seen none
     // still names a position here.
     let valid = match (&request.before, &request.after) {

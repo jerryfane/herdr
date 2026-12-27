@@ -463,6 +463,8 @@ mod tests {
                 pair_add_key: false,
                 transcript_relay_entries: false,
                 transcript_agy: false,
+                transcript_claude: false,
+                transcript_codex: false,
                 prompt_log: false,
                 transcript_owner_origin: false,
                 transcript_origin_updates: false,
