@@ -364,6 +364,32 @@ fn update_guest(
     use crate::guest::Relabeled;
 
     let invalid = |message: &str| Err(("invalid_params", message.to_string()));
+    if let Some(share_sites) = params.share_sites {
+        if params.share_gram.is_some() || params.machine_label.is_some() {
+            return invalid("give only one of share_gram, share_sites, or machine_label");
+        }
+        if params.machine_label_rev.is_some() {
+            return invalid("machine_label_rev needs machine_label");
+        }
+        let (Some(guest_id), None) = (&params.guest_id, &params.invite_id) else {
+            return invalid("share_sites needs guest_id and no invite_id");
+        };
+        let updated = crate::guest::store::update_share_sites(
+            &crate::guest::store::guest_dir(),
+            guest_id,
+            share_sites,
+        )
+        .map_err(|err| ("guest_store_error", err.to_string()))?;
+        return match updated {
+            Some(record) => Ok(ResponseResult::GuestUpdated {
+                guest: record.info(),
+            }),
+            None => Err((
+                "guest_not_found",
+                "no active guest with that id".to_string(),
+            )),
+        };
+    }
     match (params.share_gram, &params.machine_label) {
         (Some(_), Some(_)) => invalid("give share_gram or machine_label, not both"),
         (None, None) => invalid("give share_gram or machine_label"),

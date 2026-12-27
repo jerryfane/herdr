@@ -363,6 +363,11 @@ operations::define_operations! {
     #[schemars(skip)]
     SiteWsOpen(SiteWsOpenParams) => "site.ws.open", false, false;
     SiteClose(SiteCloseParams) => "site.close", false, false;
+    /// Internal only: resolve pane shell PIDs and per-pane site tokens from
+    /// in-memory `AppState` without scanning processes/sockets on the main loop.
+    #[serde(skip)]
+    #[schemars(skip)]
+    SitePaneQuery(SitePaneQueryParams) => "site.pane_query", false, false;
 }
 
 impl Method {

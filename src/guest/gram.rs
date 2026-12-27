@@ -579,6 +579,7 @@ mod tests {
             revoked: false,
             revoked_ms: None,
             share_gram: true,
+            share_sites: false,
             former_names: vec![],
             former_terminals: vec![],
             terminal_sessions: vec![],

@@ -289,8 +289,13 @@ fn status_envelope(event: PaneAgentStatusChangedEvent) -> SubscriptionEventEnvel
 pub(super) struct ActiveEventSubscription {
     event_kind: EventKind,
     last_sequence: u64,
+    /// Optional pane filter (used by `site.list_changed`).
+    pane_id_filter: Option<String>,
     /// Held by an `agent.background_work_changed` subscription.
     _interest: Option<BackgroundWorkInterest>,
+    /// Held by a `site.list_changed` subscription so background listener
+    /// scanning runs only while at least one client is watching.
+    _site_interest: Option<crate::api::server::site_proxy::SiteWatchInterest>,
 }
 
 pub(super) enum ActiveSubscription {
@@ -315,8 +320,10 @@ impl ActiveSubscription {
             Self::Event(ActiveEventSubscription {
                 event_kind,
                 last_sequence: event_start_sequence,
+                pane_id_filter: None,
                 _interest: (event_kind == EventKind::AgentBackgroundWorkChanged)
                     .then(BackgroundWorkInterest::new),
+                _site_interest: None,
             })
         };
 
@@ -374,9 +381,13 @@ impl ActiveSubscription {
             Subscription::PaneToolRequested {} => {
                 Ok(event_subscription(EventKind::PaneToolRequested))
             }
-            Subscription::SiteListChanged { .. } => {
-                Ok(event_subscription(EventKind::SiteListChanged))
-            }
+            Subscription::SiteListChanged { pane_id } => Ok(Self::Event(ActiveEventSubscription {
+                event_kind: EventKind::SiteListChanged,
+                last_sequence: event_start_sequence,
+                pane_id_filter: pane_id,
+                _interest: None,
+                _site_interest: Some(crate::api::server::site_proxy::SiteWatchInterest::new()),
+            })),
             Subscription::PaneOutputMatched {
                 pane_id,
                 source,
@@ -567,7 +578,17 @@ impl ActiveEventSubscription {
     fn poll(&mut self, batch: &EventBatch) -> Vec<SubscriptionLine> {
         let lines = events_after(batch, self.last_sequence)
             .iter()
-            .filter(|(_, event)| event.event == self.event_kind)
+            .filter(|(_, event)| {
+                if event.event != self.event_kind {
+                    return false;
+                }
+                if let Some(filter_pane) = &self.pane_id_filter {
+                    if let EventData::SiteListChanged { pane_id, .. } = &event.data {
+                        return pane_id == filter_pane;
+                    }
+                }
+                true
+            })
             .map(|(sequence, event)| {
                 SubscriptionLine::hub(
                     *sequence,

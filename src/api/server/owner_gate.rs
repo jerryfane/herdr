@@ -77,6 +77,11 @@ const CHAT: &[&str] = &[
     "prompt_log.mark_read",
     // Allowed because the owner browser is the owner reading gitmoot notes in chat.
     "gitmoot.message.show",
+    "site.list",
+    "site.http",
+    "site.http.stream",
+    "site.ws.open",
+    "site.close",
     "events.subscribe",
 ];
 
@@ -132,6 +137,8 @@ const TERMINAL: &[&str] = &[
     "server.update_check",
     "server.update_apply",
     "server.update_status",
+    // Owner-only manual loopback port authorization (never CHAT scope; spec §9.10).
+    "site.open_port",
 ];
 
 /// Event kinds a chat-scope `events.subscribe` may name.
@@ -145,6 +152,7 @@ const CHAT_EVENTS: &[&str] = &[
     "prompt_log.changed",
     "agent.background_work_changed",
     "pane.tool_requested",
+    "site.list_changed",
 ];
 
 /// Capabilities an owner browser's `ping` reports: only what this gate
@@ -184,6 +192,7 @@ const CHAT_CAPABILITIES: &[&str] = &[
     "transcript_compacting",
     "pane_show_tool",
     "gitmoot_message_show",
+    "site_proxy",
 ];
 const TERMINAL_CAPABILITIES: &[&str] = &[
     "pane_input_stream",
@@ -360,6 +369,11 @@ fn chat_target(method: &Method) -> Result<Option<&str>, ()> {
         Method::PaneHistory(params) => &params.pane_id,
         Method::PaneSendKeys(params) => &params.pane_id,
         Method::PaneSetPtySize(params) => params.pane_id.as_deref().ok_or(())?,
+        Method::SiteList(params) => params.target.as_deref().ok_or(())?,
+        Method::SiteHttp(params) => &params.pane_id,
+        Method::SiteHttpStream(params) => &params.pane_id,
+        Method::SiteWsOpen(params) => &params.pane_id,
+        Method::SiteClose(params) => &params.pane_id,
         _ => return Ok(None),
     }))
 }
@@ -574,6 +588,17 @@ fn serve_request(
             {
                 return forbidden(stream);
             }
+            if params
+                .subscriptions
+                .iter()
+                .any(|s| matches!(s, crate::api::schema::Subscription::SiteListChanged { .. }))
+            {
+                super::site_proxy::ensure_site_watcher_started(
+                    api_tx.clone(),
+                    event_hub.clone(),
+                    running.clone(),
+                );
+            }
             super::stream_subscriptions_watched(
                 stream,
                 id,
@@ -691,6 +716,58 @@ fn serve_request(
             );
             write_text_line_allow_disconnect(stream, &response)?;
             Ok(end_session)
+        }
+        Method::SiteList(params) => {
+            let response = super::site_proxy::handle_site_list(id, params, api_tx);
+            write_text_line_allow_disconnect(stream, &response)?;
+            Ok(false)
+        }
+        Method::SiteOpenPort(params) => {
+            let response = super::site_proxy::handle_site_open_port(id, params, api_tx, event_hub);
+            write_text_line_allow_disconnect(stream, &response)?;
+            Ok(false)
+        }
+        Method::SiteHttp(params) => {
+            let response = super::site_proxy::handle_site_http(id, params, api_tx);
+            write_text_line_allow_disconnect(stream, &response)?;
+            Ok(false)
+        }
+        Method::SiteClose(params) => {
+            let response = super::site_proxy::handle_site_close(id, params, event_hub);
+            write_text_line_allow_disconnect(stream, &response)?;
+            Ok(false)
+        }
+        Method::SiteHttpStream(params) => {
+            let mut stream_guard = |now: bool| {
+                guard
+                    .check(now)
+                    .map(|_| ("owner_not_granted".to_string(), "owner browser access ended".to_string()))
+            };
+            super::site_proxy::serve_site_http_stream_ref(
+                stream,
+                id,
+                params,
+                api_tx,
+                running,
+                Some(&mut stream_guard),
+            )?;
+            Ok(true)
+        }
+        Method::SiteWsOpen(params) => {
+            let mut stream_guard = |now: bool| {
+                guard
+                    .check(now)
+                    .map(|_| ("owner_not_granted".to_string(), "owner browser access ended".to_string()))
+            };
+            super::site_proxy::serve_site_ws_ref(
+                stream,
+                id,
+                params,
+                api_tx,
+                running,
+                Some(&mut stream_guard),
+            )?;
+            Ok(true)
         }
         method => pass(stream, id, method, api_tx),
     }

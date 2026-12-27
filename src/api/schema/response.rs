@@ -917,6 +917,10 @@ pub enum ResponseResult {
     SiteClosed {
         closed_tunnels: u64,
     },
+    /// Internal only: in-memory pane PIDs and site tokens for off-loop discovery.
+    SitePaneTargets {
+        panes: Vec<super::site::SitePaneTarget>,
+    },
 }
 
 /// A staged (built, not-yet-running) daemon build, as returned to a client.

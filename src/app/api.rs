@@ -2341,6 +2341,9 @@ impl App {
                     "site proxy requests are served by the API server",
                 );
             }
+            Method::SitePaneQuery(params) => {
+                return self.handle_site_pane_query(request.id, params);
+            }
             Method::IntegrationList(_) => {
                 return self.handle_integration_list(request.id);
             }

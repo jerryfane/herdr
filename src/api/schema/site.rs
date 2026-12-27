@@ -205,3 +205,23 @@ pub struct SiteCloseParams {
     pub pane_id: String,
     pub site_id: String,
 }
+
+/// Internal only: resolve target pane(s) to their in-memory shell PID and
+/// random per-pane-start `site_token` without running any process/socket scan
+/// on the app main loop.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SitePaneQueryParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+}
+
+/// Internal only: in-memory identity of one local pane for off-loop site
+/// discovery and verification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SitePaneTarget {
+    pub pane_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site_token: Option<String>,
+}

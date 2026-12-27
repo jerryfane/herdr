@@ -147,6 +147,7 @@ mod tests {
         "gram.upload.stream.open",
         "site.http.stream",
         "site.ws.open",
+        "site.pane_query",
     ];
 
     #[test]
