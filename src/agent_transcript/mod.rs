@@ -124,6 +124,9 @@ pub(crate) struct PageRequest {
     /// Internal-only: skip CI check evaluation (e.g. background prompt-log
     /// lookups that only read user prompts and never show CI checks).
     pub(crate) skip_ci_checks: bool,
+    /// True when the server already knows this exact session path had content
+    /// (so a missing file is an error rather than an unwritten new session).
+    pub(crate) known_written: bool,
 }
 
 impl PageRequest {
@@ -380,14 +383,27 @@ fn topic_titles(session: &Path) -> Option<HashMap<String, String>> {
 /// `request.topic`'s, or of the subagent `request.subagent` or the gitmoot
 /// review `request.review` of either.
 pub(crate) fn read_page(path: &Path, request: &PageRequest) -> Result<Page, TranscriptError> {
+    let known = request.known_written || omp_path::is_session_known_to_have_content(path);
     let resolved = match omp_path::resolve_omp_session_path(path) {
         omp_path::OmpSessionPathResolution::Existing(p)
         | omp_path::OmpSessionPathResolution::Relocated(p) => p,
         omp_path::OmpSessionPathResolution::Missing => {
-            return Err(TranscriptError::SessionNotFound)
+            if known {
+                return Err(TranscriptError::SessionNotFound);
+            }
+            if path.parent().is_some_and(Path::is_dir) {
+                return unwritten_page(path, request);
+            }
+            return Err(TranscriptError::Unavailable(std::io::Error::from(
+                std::io::ErrorKind::NotFound,
+            )));
         }
     };
-    let page = read_page_uncounted(&resolved, request)?;
+    let page = read_page_uncounted(&resolved, request, known)?;
+    if !page.entries.is_empty() {
+        omp_path::remember_session_had_content(&resolved);
+        omp_path::remember_session_had_content(path);
+    }
     background_work::record_page(&resolved, request, &page);
     Ok(page)
 }
@@ -448,11 +464,20 @@ pub(crate) fn contains_reply_image(
     scope: &ImageScope,
     target_path: &Path,
 ) -> Result<bool, TranscriptError> {
+    let known = omp_path::is_session_known_to_have_content(path);
     let resolved = match omp_path::resolve_omp_session_path(path) {
         omp_path::OmpSessionPathResolution::Existing(p)
         | omp_path::OmpSessionPathResolution::Relocated(p) => p,
         omp_path::OmpSessionPathResolution::Missing => {
-            return Err(TranscriptError::SessionNotFound)
+            if known {
+                return Err(TranscriptError::SessionNotFound);
+            }
+            if path.parent().is_some_and(Path::is_dir) {
+                return Ok(false);
+            }
+            return Err(TranscriptError::Unavailable(std::io::Error::from(
+                std::io::ErrorKind::NotFound,
+            )));
         }
     };
     match resolve_scope(
@@ -470,9 +495,12 @@ pub(crate) fn contains_reply_image(
         ResolvedScope::Session { session, .. } => {
             match with_index(&session, |view| view.contains_reply_image(target_path)) {
                 Err(TranscriptError::Unavailable(error))
-                    if error.kind() == std::io::ErrorKind::NotFound =>
+                    if known && error.kind() == std::io::ErrorKind::NotFound =>
                 {
                     Err(TranscriptError::SessionNotFound)
+                }
+                Err(TranscriptError::Unavailable(error)) if not_written_yet(&session, &error) => {
+                    Ok(false)
                 }
                 res => res,
             }
@@ -481,7 +509,11 @@ pub(crate) fn contains_reply_image(
 }
 
 /// [`read_page`] without recording the page's background work.
-fn read_page_uncounted(path: &Path, request: &PageRequest) -> Result<Page, TranscriptError> {
+fn read_page_uncounted(
+    path: &Path,
+    request: &PageRequest,
+    known: bool,
+) -> Result<Page, TranscriptError> {
     if request.before.is_some() && request.after.is_some() {
         return Err(TranscriptError::InvalidRequest(
             "pass either before or after, not both",
@@ -519,9 +551,12 @@ fn read_page_uncounted(path: &Path, request: &PageRequest) -> Result<Page, Trans
                 view.page(request, limit, brokered_prompts)
             }) {
                 Err(TranscriptError::Unavailable(error))
-                    if error.kind() == std::io::ErrorKind::NotFound =>
+                    if known && error.kind() == std::io::ErrorKind::NotFound =>
                 {
                     Err(TranscriptError::SessionNotFound)
+                }
+                Err(TranscriptError::Unavailable(error)) if not_written_yet(&session, &error) => {
+                    unwritten_page(&session, request)
                 }
                 read => read,
             }
@@ -599,6 +634,14 @@ pub(crate) fn json_len(value: &impl serde::Serialize) -> usize {
     // Writing to a counter cannot fail; an entry always serializes.
     let _ = serde_json::to_writer(&mut count, value);
     count.0
+}
+
+/// The page of a session whose file omp has not written yet: an empty
+/// conversation whose `after` cursor is the one the file accepts once omp
+/// writes it, so the next poll returns the first turn.
+fn unwritten_page(path: &Path, request: &PageRequest) -> Result<Page, TranscriptError> {
+    let session_id = file_session_id(path).unwrap_or_default().to_owned();
+    unwritten_page_with_id(session_id, request)
 }
 
 fn unwritten_page_with_id(

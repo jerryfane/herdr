@@ -85,6 +85,7 @@ impl CacheEntry {
 #[derive(Debug, Default)]
 struct OmpPathCache {
     entries: HashMap<PathBuf, CacheEntry>,
+    known_written: HashMap<PathBuf, Instant>,
 }
 
 impl OmpPathCache {
@@ -101,9 +102,57 @@ impl OmpPathCache {
         }
         self.entries.insert(key, entry);
     }
+
+    fn mark_known_written(&mut self, key: PathBuf, now: Instant) {
+        if self.known_written.len() >= MAX_CACHE_ENTRIES && !self.known_written.contains_key(&key) {
+            if let Some(oldest) = self
+                .known_written
+                .iter()
+                .min_by_key(|(_, at)| **at)
+                .map(|(k, _)| k.clone())
+            {
+                self.known_written.remove(&oldest);
+            }
+        }
+        self.known_written.insert(key, now);
+    }
+
+    fn is_known_written(&self, key: &Path) -> bool {
+        if self.known_written.contains_key(key) {
+            return true;
+        }
+        if let Some(CacheEntry::Relocated { path, .. }) = self.entries.get(key) {
+            return self.known_written.contains_key(path);
+        }
+        false
+    }
 }
 
 static CACHE: LazyLock<Mutex<OmpPathCache>> = LazyLock::new(Default::default);
+
+/// Records that `path` was observed with real session content in this process.
+pub(crate) fn remember_session_had_content(path: &Path) {
+    let now = Instant::now();
+    let mut guard = CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.mark_known_written(path.to_path_buf(), now);
+    if let Some(CacheEntry::Relocated {
+        path: relocated, ..
+    }) = guard.entries.get(path).cloned()
+    {
+        guard.mark_known_written(relocated, now);
+    }
+}
+
+/// Returns whether `path` (or its relocated target) was already observed with
+/// session content in this process.
+pub(crate) fn is_session_known_to_have_content(path: &Path) -> bool {
+    let guard = CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.is_known_written(path)
+}
 
 /// Resolves a reported omp session path.
 ///
@@ -185,6 +234,8 @@ fn resolve_omp_session_path_with(
         let mut guard = cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let known =
+            guard.known_written.contains_key(reported) || guard.known_written.contains_key(&found);
         guard.insert(
             reported.to_path_buf(),
             CacheEntry::Relocated {
@@ -192,6 +243,10 @@ fn resolve_omp_session_path_with(
                 touched_at: now,
             },
         );
+        if known {
+            guard.mark_known_written(reported.to_path_buf(), now);
+            guard.mark_known_written(found.clone(), now);
+        }
         return OmpSessionPathResolution::Relocated(found);
     }
 

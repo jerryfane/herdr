@@ -189,7 +189,7 @@ impl TranscriptSource {
         target_path: &Path,
     ) -> Result<bool, TranscriptReadError> {
         match &self.kind {
-            TranscriptKind::Omp { path } => {
+            TranscriptKind::Omp { path, .. } => {
                 agent_transcript::contains_reply_image(path, scope, target_path)
                     .map_err(TranscriptReadError::Read)
             }
@@ -456,13 +456,26 @@ impl App {
                         return true;
                     }
                 };
+                let known_written = match (&source.kind, terminal_id.as_ref()) {
+                    (TranscriptKind::Omp { path }, Some(tid)) => {
+                        self.state.terminals.get(tid).is_some_and(|terminal| {
+                            terminal.omp_session_known_to_have_content(path)
+                        })
+                    }
+                    _ => false,
+                };
                 let reply = respond_to.clone();
                 let reply_id = id.clone();
                 let event_tx = self.event_tx.clone();
                 let spawned =
                     crate::thread_spawn::spawn_named("herdr-agent-transcript", move || {
                         notify_omp_relocation(&mut source, terminal_id.as_ref(), &event_tx);
-                        let _ = reply.send(transcript_response(reply_id, &source, params));
+                        let _ = reply.send(transcript_response_with_known(
+                            reply_id,
+                            &source,
+                            params,
+                            known_written,
+                        ));
                     });
                 if let Err(err) = spawned {
                     tracing::warn!(err = %err, "failed to spawn agent transcript reader");
@@ -536,7 +549,7 @@ fn notify_omp_relocation(
     terminal_id: Option<&crate::terminal::TerminalId>,
     event_tx: &crate::events::AppEventSender,
 ) {
-    let TranscriptKind::Omp { path } = &mut source.kind else {
+    let TranscriptKind::Omp { path, .. } = &mut source.kind else {
         return;
     };
     if let agent_transcript::omp_path::OmpSessionPathResolution::Relocated(new_path) =
@@ -631,10 +644,20 @@ fn transcript_image_response(
     }
 }
 
+#[cfg(test)]
 fn transcript_response(
     id: String,
     source: &TranscriptSource,
     params: AgentTranscriptParams,
+) -> String {
+    transcript_response_with_known(id, source, params, false)
+}
+
+fn transcript_response_with_known(
+    id: String,
+    source: &TranscriptSource,
+    params: AgentTranscriptParams,
+    known_written: bool,
 ) -> String {
     // An `after` page admits the origin updates its reply has room for: a
     // federated owner reads this reply through a proxy that takes at most
@@ -671,6 +694,7 @@ fn transcript_response(
         guest: params.guest,
         compacting: is_root_scope.then(|| source.compacting.clone()).flatten(),
         skip_ci_checks: false,
+        known_written,
     };
     match source.read_page(&request) {
         Ok(page) => encode_success(

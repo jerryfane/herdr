@@ -1765,27 +1765,19 @@ fn foreign_garbled_or_rewritten_cursors_expire() {
 
 #[test]
 fn a_fresh_session_is_an_empty_page_whose_cursor_returns_the_first_turn() {
-    // A missing omp session file is an explicit error (#1130), not an empty page.
-    // Once omp creates the file (even empty or header-only), polling its `after`
-    // cursor returns the first turn.
+    // omp reports the session file before its first turn creates it (#399).
     let mut session = Fixture::new("fresh");
     let header = std::fs::read_to_string(&session.path).unwrap();
     std::fs::remove_file(&session.path).unwrap();
 
-    assert_eq!(
-        read_err(&session.path, None, None),
-        "transcript_unavailable"
-    );
-    assert!(pending_ask(&session.path).is_err());
-
-    // omp creates the file, header first.
-    std::fs::write(&session.path, "").unwrap();
     let fresh = session.newest();
     assert!(fresh.entries.is_empty());
     assert_eq!(fresh.session_id, "sess-1", "the id in omp's file name");
     assert_eq!(fresh.before, None);
     assert_eq!(fresh.pending_ask, None);
     assert_eq!(fresh.working, None);
+    // Nothing can be pending without a file; askers already treat this as no ask.
+    assert!(pending_ask(&session.path).is_err());
     let idle = session.page(None, Some(&fresh.after), None);
     assert!(idle.entries.is_empty());
     assert_eq!(
@@ -1796,6 +1788,12 @@ fn a_fresh_session_is_an_empty_page_whose_cursor_returns_the_first_turn() {
         read_err(&session.path, Some(&fresh.after), None),
         "cursor_expired"
     );
+
+    // omp creates the file, header first.
+    std::fs::write(&session.path, "").unwrap();
+    let created = session.page(None, Some(&fresh.after), None);
+    assert!(created.entries.is_empty());
+    assert_eq!(created.after, fresh.after);
     session.raw(&header);
     let headed = session.page(None, Some(&fresh.after), None);
     assert!(headed.entries.is_empty());
@@ -6096,6 +6094,11 @@ fn omp_gone_session_file_returns_unavailable_error() {
     session.assistant(vec![text("reply")], "stop");
 
     let old_path = session.path.clone();
+    // Read once so the session is known to have had content in this process.
+    let first = read_page(&old_path, &PageRequest::default()).expect("initial read");
+    assert_eq!(user_texts(&first.entries), vec!["hello"]);
+
+    // Delete everywhere: must now return transcript_unavailable ("could not be found").
     std::fs::remove_file(&old_path).unwrap();
 
     let err = read_page(&old_path, &PageRequest::default()).expect_err("gone file must error");
@@ -6105,6 +6108,79 @@ fn omp_gone_session_file_returns_unavailable_error() {
         "unexpected error message: {}",
         err.message()
     );
+}
+
+#[test]
+fn omp_new_session_in_agent_with_prior_turns_returns_empty_page_and_relocation_keeps_mark() {
+    use crate::agent_resume::AgentSessionRef;
+    use crate::detect::AgentState;
+    use crate::terminal::TerminalState;
+
+    let session_dir = Fixture::in_agent_dir("omp-new-after-turns");
+    let old_path = session_dir.path.clone();
+    let parent = old_path.parent().unwrap();
+    let new_path = parent.join("2026-10-23T11-00-00-000Z_sess-new.jsonl");
+    let moved_path = parent
+        .parent()
+        .unwrap()
+        .join("--tmp-relocated--")
+        .join(old_path.file_name().unwrap());
+
+    let mut terminal = TerminalState::new(
+        "term-omp-new".into(),
+        parent.to_path_buf(),
+        crate::terminal::TerminalId::alloc(),
+    );
+    let old_ref = AgentSessionRef::path(old_path.display().to_string()).unwrap();
+
+    // Agent runs multiple turns on old_path: turn end marks old_path as having content.
+    terminal.set_hook_authority_with_session_ref(
+        "herdr:omp".into(),
+        "omp".into(),
+        AgentState::Working,
+        None,
+        Some(1),
+        Some(old_ref.clone()),
+    );
+    assert!(!terminal.omp_session_known_to_have_content(&old_path));
+    terminal.set_hook_authority_with_session_ref(
+        "herdr:omp".into(),
+        "omp".into(),
+        AgentState::Idle,
+        None,
+        Some(2),
+        Some(old_ref.clone()),
+    );
+    assert!(terminal.omp_session_known_to_have_content(&old_path));
+
+    // Relocating old_path -> moved_path keeps the known-content mark on moved_path.
+    assert!(terminal.update_relocated_omp_session_path(&old_path, &moved_path));
+    assert!(terminal.omp_session_known_to_have_content(&moved_path));
+    assert!(!terminal.omp_session_known_to_have_content(&old_path));
+
+    // `/new` switches the same agent to a brand-new session path whose file does not exist yet:
+    // the mark resets and reading the new path returns an empty page (no error).
+    let new_ref = AgentSessionRef::path(new_path.display().to_string()).unwrap();
+    terminal.set_agent_session_ref_for_session_start(
+        "herdr:omp".into(),
+        "omp".into(),
+        Some(new_ref),
+        Some(3),
+        Some("new".into()),
+    );
+    assert!(!terminal.omp_session_known_to_have_content(&new_path));
+    assert!(!terminal.omp_session_known_to_have_content(&moved_path));
+
+    let page = read_page(
+        &new_path,
+        &PageRequest {
+            known_written: terminal.omp_session_known_to_have_content(&new_path),
+            ..PageRequest::default()
+        },
+    )
+    .expect("/new session before first turn must be an empty page");
+    assert!(page.entries.is_empty());
+    assert_eq!(page.session_id, "sess-new");
 }
 
 #[test]
