@@ -537,6 +537,7 @@ impl App {
         // Try to restore previous session
         let mut restored_terminals = std::collections::HashMap::new();
         let mut restored_terminal_runtimes = crate::terminal::TerminalRuntimeRegistry::new();
+        crate::integration::set_agent_reply_hint_enabled(config.session.agent_reply_hint);
         // Archived agents own no pane, so they bypass workspace restore.
         let mut restored_archived_agents: Vec<crate::persist::ArchivedAgentSnapshot> = Vec::new();
         let snapshot = policy.restore_session.then(crate::persist::load).flatten();
@@ -1506,6 +1507,10 @@ impl App {
             {
                 self.next_agent_manifest_update_check = Some(now);
             }
+        }
+
+        if !invalid_section("session") {
+            crate::integration::set_agent_reply_hint_enabled(config.session.agent_reply_hint);
         }
 
         if !invalid_section("terminal") {

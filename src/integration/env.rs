@@ -1,5 +1,6 @@
 use std::io;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(test)]
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
@@ -8,6 +9,17 @@ use portable_pty::CommandBuilder;
 pub(crate) const HERDR_PANE_ID_ENV_VAR: &str = "HERDR_PANE_ID";
 pub(crate) const HERDR_TAB_ID_ENV_VAR: &str = "HERDR_TAB_ID";
 pub(crate) const HERDR_WORKSPACE_ID_ENV_VAR: &str = "HERDR_WORKSPACE_ID";
+pub(crate) const HERDR_REPLY_HINT_ENV_VAR: &str = "HERDR_REPLY_HINT";
+
+static AGENT_REPLY_HINT_ENABLED: AtomicBool = AtomicBool::new(true);
+
+pub(crate) fn set_agent_reply_hint_enabled(enabled: bool) {
+    AGENT_REPLY_HINT_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+pub(crate) fn agent_reply_hint_enabled() -> bool {
+    AGENT_REPLY_HINT_ENABLED.load(Ordering::Relaxed)
+}
 
 pub(crate) const PI_CODING_AGENT_DIR_ENV_VAR: &str = "PI_CODING_AGENT_DIR";
 #[cfg_attr(not(test), allow(dead_code))]
@@ -29,6 +41,10 @@ pub(crate) const OPENCODE_CONFIG_DIR_ENV_VAR: &str = "OPENCODE_CONFIG_DIR";
 
 pub(crate) fn apply_pane_base_env(cmd: &mut CommandBuilder) {
     cmd.env(crate::api::SOCKET_PATH_ENV_VAR, crate::api::socket_path());
+    cmd.env(
+        HERDR_REPLY_HINT_ENV_VAR,
+        if agent_reply_hint_enabled() { "1" } else { "0" },
+    );
     if let Ok(executable) = crate::platform::launch_executable() {
         cmd.env("HERDR_BIN_PATH", executable);
     }

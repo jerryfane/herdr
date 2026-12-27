@@ -2,7 +2,7 @@
 # managed by herdr; reinstalling or updating the integration overwrites this file.
 # add custom hooks beside this file instead of editing it.
 # HERDR_INTEGRATION_ID=claude
-# HERDR_INTEGRATION_VERSION=11
+# HERDR_INTEGRATION_VERSION=12
 
 param([string]$Action = "")
 
@@ -52,4 +52,39 @@ try {
     }
     & $herdr @args 2>$null | Out-Null
 } catch {
+}
+
+function Test-HeadlessClaude {
+    if (-not [string]::IsNullOrWhiteSpace($env:CLAUDE_CODE_ENTRYPOINT) -and $env:CLAUDE_CODE_ENTRYPOINT.ToLowerInvariant().StartsWith("sdk")) {
+        return $true
+    }
+    try {
+        $processId = $PID
+        for ($depth = 0; $depth -lt 6; $depth++) {
+            $proc = Get-CimInstance Win32_Process -Filter "ProcessId=$processId" -ErrorAction Stop
+            if ($null -eq $proc) { break }
+            $cmdLine = "$($proc.CommandLine)"
+            if ($cmdLine -match '(?i)(^|[\s"\\])claude(\.exe)?(\s|"|$)') {
+                return ($cmdLine -match '(?i)(^|\s)(-p|--print(=|\s|$)|--bare(\s|$))')
+            }
+            $processId = [int]$proc.ParentProcessId
+            if ($processId -le 0) { break }
+        }
+    } catch {
+    }
+    return $false
+}
+
+if ($env:HERDR_REPLY_HINT -ne "0" -and -not (Test-HeadlessClaude)) {
+    $herdrReplyHint = @'
+"__HERDR_REPLY_HINT_JSON__"
+'@ | ConvertFrom-Json
+    if (-not [string]::IsNullOrWhiteSpace($herdrReplyHint) -and $herdrReplyHint -cne ("__HERDR_REPLY_HINT_" + "JSON__")) {
+        [pscustomobject]@{
+            hookSpecificOutput = [pscustomobject]@{
+                hookEventName = "SessionStart"
+                additionalContext = $herdrReplyHint
+            }
+        } | ConvertTo-Json -Compress -Depth 4
+    }
 }

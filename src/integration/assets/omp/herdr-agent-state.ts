@@ -5,8 +5,10 @@
 // HERDR_INTEGRATION_VERSION=21
 // @ts-nocheck
 
+import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 const HERDR_ENV = process.env.HERDR_ENV;
 const socketPath = process.env.HERDR_SOCKET_PATH;
@@ -18,6 +20,46 @@ const source = "herdr:omp";
 // a parent session's shell inherits it, so that process is not the pane's root
 // agent and must not report its short-lived session over the parent's.
 const nestedOmpSession = process.env.OMPCODE === "1";
+
+function resolveReplyHint(): string {
+  const embedded: string = "__HERDR_REPLY_HINT_JSON__";
+  if (embedded !== "__HERDR_REPLY_HINT_" + "JSON__") {
+    return embedded;
+  }
+  try {
+    const dir = path.dirname(fileURLToPath(import.meta.url));
+    const parsed = JSON.parse(fs.readFileSync(path.join(dir, "..", "reply-hint.json"), "utf8"));
+    return typeof parsed?.common === "string" ? parsed.common : "";
+  } catch {
+    return "";
+  }
+}
+
+const replyHint = resolveReplyHint();
+
+function replyHintEnabled(): boolean {
+  return enabled() && process.env.HERDR_REPLY_HINT !== "0" && replyHint.length > 0;
+}
+
+function appendReplyHintToSystemPrompt(
+  systemPrompt: unknown,
+): { systemPrompt: string[] | string } | undefined {
+  if (Array.isArray(systemPrompt)) {
+    if (systemPrompt.includes(replyHint)) {
+      return undefined;
+    }
+    return { systemPrompt: [...systemPrompt, replyHint] };
+  }
+  if (typeof systemPrompt === "string") {
+    if (systemPrompt.includes(replyHint)) {
+      return undefined;
+    }
+    return {
+      systemPrompt: systemPrompt.length > 0 ? `${systemPrompt}\n\n${replyHint}` : replyHint,
+    };
+  }
+  return undefined;
+}
 
 function enabled() {
   return HERDR_ENV === "1" && !!socketPath && !!paneId && !nestedOmpSession;
@@ -728,6 +770,13 @@ export default function (pi) {
       void reportSession(eventName === "session_branch" ? "branch" : eventName === "session_tree" ? "select" : "compact");
     });
   }
+
+  pi.on("before_agent_start", (event, ctx) => {
+    if (!rootSession || ctx?.hasUI !== true || !replyHintEnabled()) {
+      return;
+    }
+    return appendReplyHintToSystemPrompt(event?.systemPrompt);
+  });
 
   pi.on("agent_start", (_event, ctx) => {
     if (!rootSession && !activateRootSession(ctx)) {

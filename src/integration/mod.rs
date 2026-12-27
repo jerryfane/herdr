@@ -7,6 +7,7 @@ mod env;
 mod file_ops;
 mod opencode_config;
 mod registry;
+mod reply_hint;
 mod targets;
 mod types;
 mod version;
@@ -19,8 +20,8 @@ pub(crate) use command::claude_install_command;
 #[cfg(test)]
 pub(crate) use env::integration_env_lock;
 pub(crate) use env::{
-    apply_pane_base_env, claude_dir, HERDR_PANE_ID_ENV_VAR, HERDR_TAB_ID_ENV_VAR,
-    HERDR_WORKSPACE_ID_ENV_VAR,
+    apply_pane_base_env, claude_dir, set_agent_reply_hint_enabled, HERDR_PANE_ID_ENV_VAR,
+    HERDR_TAB_ID_ENV_VAR, HERDR_WORKSPACE_ID_ENV_VAR,
 };
 pub(crate) use registry::{
     experimental_letta_integration_status, installed_integration_statuses,
@@ -39,7 +40,7 @@ pub(crate) const EXPERIMENTAL_INTEGRATION_TARGET_LABELS: &[&str] = &["letta"];
 
 const PI_EXTENSION_INSTALL_NAME: &str = "herdr-agent-state.ts";
 const PI_EXTENSION_ASSET: &str = include_str!("assets/pi/herdr-agent-state.ts");
-const PI_INTEGRATION_VERSION: u32 = 9;
+const PI_INTEGRATION_VERSION: u32 = 10;
 const OMP_EXTENSION_INSTALL_NAME: &str = "herdr-omp-agent-state.ts";
 const OMP_EXTENSION_ASSET: &str = include_str!("assets/omp/herdr-agent-state.ts");
 const OMP_INTEGRATION_VERSION: u32 = 21;
@@ -53,7 +54,7 @@ const CLAUDE_HOOK_ASSET: &str = if cfg!(windows) {
 } else {
     include_str!("assets/claude/herdr-agent-state.sh")
 };
-const CLAUDE_INTEGRATION_VERSION: u32 = 11;
+const CLAUDE_INTEGRATION_VERSION: u32 = 12;
 const CODEX_HOOK_INSTALL_NAME: &str = if cfg!(windows) {
     "herdr-agent-state.ps1"
 } else {
@@ -64,7 +65,7 @@ const CODEX_HOOK_ASSET: &str = if cfg!(windows) {
 } else {
     include_str!("assets/codex/herdr-agent-state.sh")
 };
-const CODEX_INTEGRATION_VERSION: u32 = 10;
+const CODEX_INTEGRATION_VERSION: u32 = 11;
 const KIMI_HOOK_INSTALL_NAME: &str = if cfg!(windows) {
     "herdr-agent-state.ps1"
 } else {
@@ -269,21 +270,43 @@ const ANTIGRAVITY_CLI_HOOK_ASSET: &str =
 #[cfg(not(windows))]
 const ANTIGRAVITY_CLI_HOOK_ASSET: &str =
     include_str!("assets/antigravity_cli/herdr-agent-state.sh");
-const ANTIGRAVITY_CLI_INTEGRATION_VERSION: u32 = 6;
+const ANTIGRAVITY_CLI_INTEGRATION_VERSION: u32 = 7;
 /// Antigravity CLI keys `hooks.json` by hook name, so every Herdr entry lives
 /// under one Herdr-owned block that install rewrites and uninstall removes.
 const ANTIGRAVITY_CLI_HOOK_BLOCK_NAME: &str = "herdr";
 const ANTIGRAVITY_CLI_HOOK_TIMEOUT_SEC: u64 = 10;
-/// `(event, reported action)`. Session-only: `PreInvocation` is the only event
-/// we need because it carries `conversationId`. The others cannot express
-/// lifecycle safely — Antigravity CLI has no blocked event, `PostInvocation` is
-/// skipped on interruption, and `Stop` is end-of-turn rather than process exit.
-/// Screen detection owns agent state instead.
+/// `(event, reported action)`. `PreInvocation` reports `conversationId` and
+/// `resume_argv`; `SessionStart` injects the short reply-formatting hint once
+/// at the start of a new hosted conversation. Lifecycle state comes from screen
+/// detection.
 ///
-/// `PreInvocation` takes a flat handler list; only the `PreToolUse`/`PostToolUse`
-/// events accept a `matcher`/`hooks` wrapper, and sending one here would
-/// invalidate the whole file.
-const ANTIGRAVITY_CLI_HOOK_EVENTS: [(&str, &str); 1] = [("PreInvocation", "session")];
+/// Both `PreInvocation` and `SessionStart` take a flat handler list; only the
+/// `PreToolUse`/`PostToolUse` events accept a `matcher`/`hooks` wrapper, and
+/// sending one here would invalidate the whole file.
+const ANTIGRAVITY_CLI_HOOK_EVENTS: [(&str, &str); 2] = [
+    ("PreInvocation", "session"),
+    ("SessionStart", "session_start"),
+];
+
+pub(crate) fn rendered_pi_extension_asset() -> String {
+    reply_hint::render_asset(PI_EXTENSION_ASSET, &reply_hint::full_hint())
+}
+
+pub(crate) fn rendered_omp_extension_asset() -> String {
+    reply_hint::render_asset(OMP_EXTENSION_ASSET, &reply_hint::omp_hint())
+}
+
+pub(crate) fn rendered_claude_hook_asset() -> String {
+    reply_hint::render_asset(CLAUDE_HOOK_ASSET, &reply_hint::full_hint())
+}
+
+pub(crate) fn rendered_codex_hook_asset() -> String {
+    reply_hint::render_asset(CODEX_HOOK_ASSET, &reply_hint::full_hint())
+}
+
+pub(crate) fn rendered_antigravity_cli_hook_asset() -> String {
+    reply_hint::render_asset(ANTIGRAVITY_CLI_HOOK_ASSET, &reply_hint::full_hint())
+}
 const INTEGRATION_VERSION_MARKER: &str = "HERDR_INTEGRATION_VERSION=";
 const MASTRACODE_HOOK_INSTALL_NAME: &str = if cfg!(windows) {
     "herdr-agent-state.ps1"

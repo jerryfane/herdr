@@ -3,11 +3,12 @@
 # managed by herdr; reinstalling or updating the integration overwrites this file.
 # add custom hooks beside this file instead of editing it.
 # HERDR_INTEGRATION_ID=codex
-# HERDR_INTEGRATION_VERSION=10
+# HERDR_INTEGRATION_VERSION=11
 
 set -eu
 
 action="${1:-}"
+script_dir="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 hook_input_file="$(mktemp "${TMPDIR:-/tmp}/herdr-codex-hook.XXXXXX")" || exit 0
 trap 'rm -f "$hook_input_file"' EXIT HUP INT TERM
 cat >"$hook_input_file" 2>/dev/null || true
@@ -22,7 +23,7 @@ esac
 [ -n "${HERDR_PANE_ID:-}" ] || exit 0
 command -v python3 >/dev/null 2>&1 || exit 0
 
-HERDR_ACTION="$action" HERDR_HOOK_INPUT_FILE="$hook_input_file" python3 - <<'PY'
+HERDR_ACTION="$action" HERDR_SCRIPT_DIR="$script_dir" HERDR_HOOK_INPUT_FILE="$hook_input_file" python3 - <<'PY'
 import json
 import os
 import random
@@ -96,4 +97,53 @@ try:
     client.close()
 except Exception:
     pass
+
+def resolve_reply_hint():
+    hint = "__HERDR_REPLY_HINT_JSON__"
+    if hint != "__HERDR_REPLY_HINT_" + "JSON__":
+        return hint
+    script_dir = os.environ.get("HERDR_SCRIPT_DIR") or ""
+    if not script_dir:
+        return ""
+    try:
+        with open(os.path.join(script_dir, "..", "reply-hint.json"), encoding="utf-8") as handle:
+            data = json.load(handle)
+        return f"{data['common']}\n{data['extra']}"
+    except Exception:
+        return ""
+
+def is_headless_helper():
+    headless_subcommands = {"exec", "e", "exec-server", "app-server", "mcp-server"}
+    pid = os.getppid()
+    for _ in range(6):
+        if pid <= 1:
+            break
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as handle:
+                argv = [arg.decode("utf-8", "replace") for arg in handle.read().rstrip(b"\0").split(b"\0")]
+            with open(f"/proc/{pid}/stat", "rb") as handle:
+                stat = handle.read()
+            parent = int(stat[stat.rindex(b")") + 1:].split()[1])
+        except Exception:
+            break
+        if argv and os.path.basename(argv[0]) in ("codex", "codex.exe"):
+            for arg in argv[1:]:
+                if arg == "--":
+                    break
+                if arg.startswith("-"):
+                    continue
+                return arg in headless_subcommands
+            return False
+        pid = parent
+    return False
+
+if os.environ.get("HERDR_REPLY_HINT") != "0" and not is_headless_helper():
+    reply_hint = resolve_reply_hint()
+    if reply_hint:
+        print(json.dumps({
+            "hookSpecificOutput": {
+                "hookEventName": "SessionStart",
+                "additionalContext": reply_hint,
+            }
+        }))
 PY

@@ -2,22 +2,23 @@
 # managed by herdr; reinstalling or updating the integration overwrites this file.
 # add custom hooks beside this file instead of editing it.
 # HERDR_INTEGRATION_ID=antigravity_cli
-# HERDR_INTEGRATION_VERSION=6
+# HERDR_INTEGRATION_VERSION=7
 
-# Session-only: this hook reports the Antigravity conversation, and the command
-# that resumes it, so Herdr can resume the pane. Lifecycle state comes from
-# Herdr's screen detection.
+# Session-only: `PreInvocation` reports the Antigravity conversation and the
+# command that resumes it so Herdr can resume the pane; `SessionStart` injects
+# the short reply-formatting hint once at the start of a new hosted session.
+# Lifecycle state comes from Herdr's screen detection.
 
 param([string]$Action = "")
 
-# Antigravity CLI expects a JSON object on stdout and this hook never injects
-# anything, so every exit path emits an empty object.
+# Antigravity CLI expects a JSON object on stdout, so every no-op exit path
+# emits an empty object.
 function Exit-Hook {
     Write-Output "{}"
     exit 0
 }
 
-if ($Action -ne "session") { Exit-Hook }
+if ($Action -ne "session" -and $Action -ne "session_start") { Exit-Hook }
 if ($env:HERDR_ENV -ne "1") { Exit-Hook }
 if ([string]::IsNullOrWhiteSpace($env:HERDR_PANE_ID)) { Exit-Hook }
 
@@ -142,9 +143,9 @@ function Get-SessionFlags([string[]]$Arguments) {
     $kept
 }
 
-# The running agy's session flags, or $null when its command line cannot be
+# The running agy's raw arguments, or $null when its command line cannot be
 # found. The unary comma keeps an empty list from turning into $null.
-function Get-LaunchFlags {
+function Get-AgyArgs {
     $processId = $PID
     for ($depth = 0; $depth -lt 8; $depth++) {
         $process = Get-CimInstance Win32_Process -Filter "ProcessId=$processId" -ErrorAction Stop
@@ -152,12 +153,55 @@ function Get-LaunchFlags {
         $argv = @(Split-CommandLine "$($process.CommandLine)")
         $skip = Get-AgyCommandLength $argv
         if ($skip -gt 0) {
-            return , [string[]]@(Get-SessionFlags @($argv | Select-Object -Skip $skip))
+            return , [string[]]@($argv | Select-Object -Skip $skip)
         }
         $processId = [int]$process.ParentProcessId
         if ($processId -le 0) { return $null }
     }
     return $null
+}
+
+# The running agy's session flags, or $null when its command line cannot be
+# found. The unary comma keeps an empty list from turning into $null.
+function Get-LaunchFlags {
+    $args = Get-AgyArgs
+    if ($null -eq $args) { return $null }
+    return , [string[]]@(Get-SessionFlags $args)
+}
+
+function Test-HeadlessAgy {
+    $args = $null
+    try { $args = Get-AgyArgs } catch { return $false }
+    if ($null -eq $args) { return $false }
+    foreach ($arg in $args) {
+        if ($arg -eq "-" -or $arg -eq "--" -or -not $arg.StartsWith("-")) { break }
+        $name = $arg.TrimStart("-").Split("=")[0]
+        if ($name -ceq "p" -or $name -ceq "print" -or $name -ceq "prompt") {
+            return $true
+        }
+    }
+    return $false
+}
+
+if ($Action -eq "session_start") {
+    if ($env:HERDR_REPLY_HINT -ne "0" -and -not (Test-HeadlessAgy)) {
+        $herdrReplyHint = @'
+"__HERDR_REPLY_HINT_JSON__"
+'@ | ConvertFrom-Json
+        if (-not [string]::IsNullOrWhiteSpace($herdrReplyHint) -and $herdrReplyHint -cne ("__HERDR_REPLY_HINT_" + "JSON__")) {
+            [pscustomobject]@{
+                injectSteps = @(
+                    [pscustomobject]@{
+                        systemMessage = [pscustomobject]@{
+                            systemMessage = $herdrReplyHint
+                        }
+                    }
+                )
+            } | ConvertTo-Json -Compress -Depth 5
+            exit 0
+        }
+    }
+    Exit-Hook
 }
 
 $seq = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()

@@ -425,6 +425,9 @@ const DEFAULT_CONFIG: &str = r##"# herdr configuration
 # Milliseconds a restored agent waits for a missing saved directory (for example
 # a mount that is not up yet) before failing; 0 fails at once.
 # restore_missing_dir_timeout_ms = 300000
+# Send a short reply-formatting hint to supported hosted agents at session start.
+# Set to false to disable the hint for new panes.
+# agent_reply_hint = true
 
 [remote]
 # Whether herdr manages the ssh config used for `herdr --remote`.
