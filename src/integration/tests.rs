@@ -1086,6 +1086,182 @@ fn codex_homes_that_share_hooks_get_one_session_hook() {
     let _ = fs::remove_dir_all(base);
 }
 
+/// Installs two homes that share `file` and a hook of the user, then uninstalls
+/// each of them while the other one stays.
+#[cfg(unix)]
+fn check_uninstall_leaves_the_hook_of_the_home_that_stays(
+    home_env: &str,
+    file: &str,
+    script: &str,
+    install: fn(),
+    uninstall: fn(),
+) {
+    let base = unique_base();
+    let homes = [base.join("it's home 1"), base.join("it's home 2")];
+    let shared = share_config_file(&base, &[&homes[0], &homes[1]], file);
+    let own = json!({"hooks": {"SessionStart": [
+        {"hooks": [{"type": "command", "command": "echo mine"}]}
+    ]}});
+    fs::write(&shared, own.to_string()).unwrap();
+    let run = |home: &Path, action: fn()| {
+        std::env::set_var(home_env, home);
+        action();
+    };
+    let expected = |home: &Path| {
+        [
+            "echo mine".to_string(),
+            hook_command(&home.join(script), Some("session")),
+        ]
+    };
+
+    for (stays, leaves) in [(&homes[0], &homes[1]), (&homes[1], &homes[0])] {
+        run(stays, install);
+        run(leaves, install);
+        assert_eq!(session_start_commands(&shared), expected(leaves));
+        run(leaves, uninstall);
+        assert_eq!(session_start_commands(&shared), expected(stays));
+        assert!(stays.join(script).is_file());
+        assert!(!leaves.join(script).exists());
+    }
+
+    // A home that gave its hook away leaves: the other one keeps it, and later
+    // does not hand it to a script that is gone.
+    run(&homes[0], install);
+    run(&homes[1], uninstall);
+    assert_eq!(session_start_commands(&shared), expected(&homes[0]));
+    run(&homes[0], uninstall);
+    assert_eq!(session_start_commands(&shared), ["echo mine"]);
+
+    clear_integration_path_env();
+    let _ = fs::remove_dir_all(base);
+}
+
+#[cfg(unix)]
+#[test]
+fn claude_uninstall_leaves_the_hook_of_the_home_that_stays() {
+    let _lock = integration_env_lock();
+    check_uninstall_leaves_the_hook_of_the_home_that_stays(
+        CLAUDE_CONFIG_DIR_ENV_VAR,
+        "settings.json",
+        "hooks/herdr-agent-state.sh",
+        || drop(install_claude().unwrap()),
+        || drop(uninstall_claude().unwrap()),
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn codex_uninstall_leaves_the_hook_of_the_home_that_stays() {
+    let _lock = integration_env_lock();
+    check_uninstall_leaves_the_hook_of_the_home_that_stays(
+        CODEX_HOME_ENV_VAR,
+        "hooks.json",
+        "herdr-agent-state.sh",
+        || drop(install_codex().unwrap()),
+        || drop(uninstall_codex().unwrap()),
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn claude_uninstall_hands_the_hook_only_to_a_home_that_still_uses_the_settings() {
+    let _lock = integration_env_lock();
+    let base = unique_base();
+    let homes = ["stays", "moved", "broken", "leaves"].map(|name| base.join(name));
+    let [stays, moved, broken, leaves] = &homes;
+    let settings = share_config_file(&base, &[stays, moved, broken, leaves], "settings.json");
+    let hook = |home: &Path| home.join("hooks").join(CLAUDE_HOOK_INSTALL_NAME);
+    for home in &homes {
+        install_claude_in(home).unwrap();
+    }
+    fs::remove_file(moved.join("settings.json")).unwrap();
+    fs::write(moved.join("settings.json"), "{}").unwrap();
+    fs::remove_file(hook(broken)).unwrap();
+
+    std::env::set_var(CLAUDE_CONFIG_DIR_ENV_VAR, leaves);
+    uninstall_claude().unwrap();
+    assert_eq!(
+        session_start_commands(&settings),
+        [hook_command(&hook(stays), Some("session"))]
+    );
+
+    clear_integration_path_env();
+    let _ = fs::remove_dir_all(base);
+}
+
+/// Homes can share the folder with the hook script as well as the settings.
+#[cfg(unix)]
+#[test]
+fn claude_uninstall_keeps_a_script_that_another_home_runs() {
+    let _lock = integration_env_lock();
+    let base = unique_base();
+    let [stays, leaves] = ["stays", "leaves"].map(|name| base.join(name));
+    let settings = share_config_file(&base, &[&stays, &leaves], "settings.json");
+    fs::create_dir(stays.join("hooks")).unwrap();
+    std::os::unix::fs::symlink(stays.join("hooks"), leaves.join("hooks")).unwrap();
+    install_claude_in(&stays).unwrap();
+    install_claude_in(&leaves).unwrap();
+    let script = stays.join("hooks").join(CLAUDE_HOOK_INSTALL_NAME);
+
+    // The second uninstall finds nothing of its own left to remove.
+    std::env::set_var(CLAUDE_CONFIG_DIR_ENV_VAR, &leaves);
+    for _ in 0..2 {
+        uninstall_claude().unwrap();
+        assert_eq!(
+            session_start_commands(&settings),
+            [hook_command(&script, Some("session"))]
+        );
+        assert!(script.is_file());
+    }
+
+    std::env::set_var(CLAUDE_CONFIG_DIR_ENV_VAR, &stays);
+    uninstall_claude().unwrap();
+    assert!(!claude_session_hook_installed(&stays));
+    assert!(!script.exists());
+
+    clear_integration_path_env();
+    let _ = fs::remove_dir_all(base);
+}
+
+// The Windows CI job runs only tests with `windows_` in the name.
+#[test]
+fn a_hook_command_names_its_script_on_windows_and_unix() {
+    for (shell, script, command) in [
+        (
+            HookShell::PowerShell,
+            r"C:\Users\O'Neil λ\.claude\hooks\herdr-agent-state.ps1",
+            r#"powershell -NoProfile -ExecutionPolicy Bypass -File "C:\Users\O'Neil λ\.claude\hooks\herdr-agent-state.ps1" session"#,
+        ),
+        (
+            HookShell::Bash,
+            "/home/o'neil λ/.claude/hooks/herdr-agent-state.sh",
+            r#"bash '/home/o'"'"'neil λ/.claude/hooks/herdr-agent-state.sh' session"#,
+        ),
+    ] {
+        assert_eq!(shell.command(Path::new(script), Some("session")), command);
+        assert_eq!(shell.script(command, "session"), Some(script.into()));
+        // Commands the user wrote around the script are not herdr's.
+        assert_eq!(shell.script(&format!("{command} session"), "session"), None);
+        assert_eq!(shell.script(&format!("echo; {command}"), "session"), None);
+    }
+}
+
+#[test]
+fn a_home_counts_the_hook_of_another_home_on_windows_and_unix() {
+    let base = unique_base_without_clearing_env();
+    let [first, second] = ["first", "second"].map(|name| base.join("it's home").join(name));
+    fs::create_dir_all(&first).unwrap();
+    fs::create_dir_all(&second).unwrap();
+    let script = install_claude_in(&first).unwrap().hook_path;
+    fs::copy(first.join("settings.json"), second.join("settings.json")).unwrap();
+
+    assert!(claude_session_hook_installed(&second));
+    fs::remove_file(script).unwrap();
+    assert!(!claude_session_hook_installed(&second));
+
+    let _ = fs::remove_dir_all(base);
+}
+
 #[test]
 fn install_claude_is_idempotent_for_hook_entries() {
     let _lock = integration_env_lock();

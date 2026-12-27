@@ -28,14 +28,29 @@ pub(crate) fn claude_install_command(dir: &Path) -> String {
     }
 }
 
-pub(crate) fn hook_command(hook_path: &Path, action: Option<&str>) -> String {
-    let path = hook_path.display().to_string();
-    #[cfg(windows)]
-    {
-        let mut command = format!(
-            "powershell -NoProfile -ExecutionPolicy Bypass -File {}",
-            windows_command_quote(&path)
-        );
+/// The shell a hook command starts its script with.
+#[derive(Clone, Copy)]
+pub(crate) enum HookShell {
+    PowerShell,
+    Bash,
+}
+
+impl HookShell {
+    const NATIVE: Self = if cfg!(windows) {
+        Self::PowerShell
+    } else {
+        Self::Bash
+    };
+
+    pub(crate) fn command(self, hook_path: &Path, action: Option<&str>) -> String {
+        let path = hook_path.display().to_string();
+        let mut command = match self {
+            Self::PowerShell => format!(
+                "powershell -NoProfile -ExecutionPolicy Bypass -File {}",
+                windows_command_quote(&path)
+            ),
+            Self::Bash => format!("bash {}", shell_single_quote(&path)),
+        };
         if let Some(action) = action {
             command.push(' ');
             command.push_str(action);
@@ -43,32 +58,31 @@ pub(crate) fn hook_command(hook_path: &Path, action: Option<&str>) -> String {
         command
     }
 
-    #[cfg(not(windows))]
-    {
-        let mut command = format!("bash {}", shell_single_quote(&path));
-        if let Some(action) = action {
-            command.push(' ');
-            command.push_str(action);
-        }
-        command
+    /// The script `command` runs, when it is one `Self::command` wrote for `action`.
+    pub(crate) fn script(self, command: &str, action: &str) -> Option<PathBuf> {
+        let invocation = command.strip_suffix(action)?.strip_suffix(' ')?;
+        let script = match self {
+            Self::PowerShell => invocation
+                .strip_prefix("powershell -NoProfile -ExecutionPolicy Bypass -File \"")?
+                .strip_suffix('"')?
+                .replace("\\\"", "\""),
+            Self::Bash => invocation
+                .strip_prefix("bash '")?
+                .strip_suffix('\'')?
+                .replace("'\"'\"'", "'"),
+        };
+        let script = PathBuf::from(script);
+        (self.command(&script, Some(action)) == command).then_some(script)
     }
+}
+
+pub(crate) fn hook_command(hook_path: &Path, action: Option<&str>) -> String {
+    HookShell::NATIVE.command(hook_path, action)
 }
 
 /// The script `command` runs, when it is one `hook_command` wrote for `action`.
 pub(crate) fn hook_command_script(command: &str, action: &str) -> Option<PathBuf> {
-    let invocation = command.strip_suffix(action)?.strip_suffix(' ')?;
-    #[cfg(windows)]
-    let script = invocation
-        .strip_prefix("powershell -NoProfile -ExecutionPolicy Bypass -File \"")?
-        .strip_suffix('"')?
-        .replace("\\\"", "\"");
-    #[cfg(not(windows))]
-    let script = invocation
-        .strip_prefix("bash '")?
-        .strip_suffix('\'')?
-        .replace("'\"'\"'", "'");
-    let script = PathBuf::from(script);
-    (hook_command(&script, Some(action)) == command).then_some(script)
+    HookShell::NATIVE.script(command, action)
 }
 
 #[cfg(any(windows, test))]
@@ -84,18 +98,9 @@ pub(crate) fn powershell_encoded_hook_command(hook_path: &Path, action: &str) ->
 }
 
 pub(crate) fn legacy_bash_hook_command(hook_path: &Path, action: Option<&str>) -> String {
-    let mut command = format!(
-        "bash {}",
-        shell_single_quote(&hook_path.display().to_string())
-    );
-    if let Some(action) = action {
-        command.push(' ');
-        command.push_str(action);
-    }
-    command
+    HookShell::Bash.command(hook_path, action)
 }
 
-#[cfg(windows)]
 fn windows_command_quote(value: &str) -> String {
     format!("\"{}\"", value.replace('"', "\\\""))
 }

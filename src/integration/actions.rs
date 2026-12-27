@@ -377,6 +377,11 @@ pub(crate) fn uninstall_target(
                     "removed claude hook at {}",
                     result.hook_path.display()
                 ));
+            } else if result.hook_path.is_file() {
+                messages.push(format!(
+                    "kept claude hook at {}: another config home uses it",
+                    result.hook_path.display()
+                ));
             } else {
                 messages.push(format!(
                     "no claude hook found at {}",
@@ -402,6 +407,11 @@ pub(crate) fn uninstall_target(
             if result.removed_hook_file {
                 messages.push(format!(
                     "removed codex hook at {}",
+                    result.hook_path.display()
+                ));
+            } else if result.hook_path.is_file() {
+                messages.push(format!(
+                    "kept codex hook at {}: another config home uses it",
                     result.hook_path.display()
                 ));
             } else {
