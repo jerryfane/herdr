@@ -1005,6 +1005,87 @@ fn install_claude_uses_claude_config_dir_env() {
     let _ = fs::remove_dir_all(base);
 }
 
+/// The commands a session start runs, from a Claude settings or Codex hooks file.
+#[cfg(unix)]
+fn session_start_commands(path: &Path) -> Vec<String> {
+    let config: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+    config["hooks"]["SessionStart"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|entry| entry["hooks"].as_array().unwrap())
+        .map(|hook| hook["command"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// Config homes below `base` whose `file` is one shared file. Returns that file.
+#[cfg(unix)]
+fn share_config_file(base: &Path, homes: &[&Path], file: &str) -> PathBuf {
+    let shared = base.join(file);
+    fs::create_dir_all(base).unwrap();
+    fs::write(&shared, "{}").unwrap();
+    for home in homes {
+        fs::create_dir_all(home).unwrap();
+        std::os::unix::fs::symlink(&shared, home.join(file)).unwrap();
+    }
+    shared
+}
+
+#[cfg(unix)]
+#[test]
+fn claude_homes_that_share_settings_get_one_session_hook() {
+    let _lock = integration_env_lock();
+    let base = unique_base();
+    let [default, fourth, fifth] =
+        [".claude", ".c4", ".c5"].map(|name| base.join("it's home").join(name));
+    let settings = share_config_file(&base, &[&default, &fourth, &fifth], "settings.json");
+    std::env::set_var("HOME", base.join("it's home"));
+    let hook = |home: &Path| home.join("hooks").join(CLAUDE_HOOK_INSTALL_NAME);
+    let command = |home: &Path| hook_command(&hook(home), Some("session"));
+
+    for home in [&fourth, &fifth, &default] {
+        ensure_claude_session_hook(home).unwrap();
+    }
+    assert_eq!(session_start_commands(&settings), [command(&fourth)]);
+
+    // An explicit install refreshes the script of its own home, so its hook
+    // takes over instead of joining the other one.
+    install_claude().unwrap();
+    assert_eq!(session_start_commands(&settings), [command(&default)]);
+
+    // A hook whose script is gone reports nothing, so it does not count.
+    fs::remove_file(hook(&default)).unwrap();
+    ensure_claude_session_hook(&fifth).unwrap();
+    assert!(session_start_commands(&settings).contains(&command(&fifth)));
+
+    std::env::remove_var("HOME");
+    let _ = fs::remove_dir_all(base);
+}
+
+#[cfg(unix)]
+#[test]
+fn codex_homes_that_share_hooks_get_one_session_hook() {
+    let _lock = integration_env_lock();
+    let base = unique_base();
+    let homes = [base.join("codex-1"), base.join("codex-2")];
+    let hooks = share_config_file(&base, &[&homes[0], &homes[1]], "hooks.json");
+
+    for home in &homes {
+        std::env::set_var(CODEX_HOME_ENV_VAR, home);
+        install_codex().unwrap();
+    }
+    assert_eq!(
+        session_start_commands(&hooks),
+        [hook_command(
+            &homes[1].join(CODEX_HOOK_INSTALL_NAME),
+            Some("session")
+        )]
+    );
+
+    clear_integration_path_env();
+    let _ = fs::remove_dir_all(base);
+}
+
 #[test]
 fn install_claude_is_idempotent_for_hook_entries() {
     let _lock = integration_env_lock();
