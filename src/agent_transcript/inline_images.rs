@@ -122,6 +122,8 @@ pub(crate) fn extract_local_image_paths(markdown: &str) -> Vec<PathBuf> {
     // Whether the previous line left a paragraph open. An indented line then
     // goes on with it; otherwise it is indented code (CommonMark §4.4).
     let mut in_paragraph = false;
+    // Whether that paragraph is in a quote. Only `>` lines are in the quote.
+    let mut in_quote = false;
     // Content columns of the open list items, outermost first. Indented code
     // is measured from the innermost item a line belongs to (CommonMark §5.2).
     let mut items: Vec<usize> = Vec::new();
@@ -151,7 +153,10 @@ pub(crate) fn extract_local_image_paths(markdown: &str) -> Vec<PathBuf> {
             let code_indent = indent >= items[..depth].last().copied().unwrap_or(0) + 4;
             // Text left of an item ends it, and a fenced block inside it,
             // unless it goes on with the item's paragraph (CommonMark §5.2).
-            let lazy = in_paragraph && depth < items.len() && (code_indent || !starts_block(text));
+            // The same holds for text outside of a quote (§5.1).
+            let outside = depth < items.len() || in_quote;
+            let lazy = in_paragraph && outside && (code_indent || !starts_block(text));
+            in_paragraph &= lazy || !outside;
             if depth < items.len() && !lazy {
                 items.truncate(depth);
                 fence = None;
@@ -170,9 +175,17 @@ pub(crate) fn extract_local_image_paths(markdown: &str) -> Vec<PathBuf> {
                 continue;
             }
             if !code_indent && !lazy {
+                if in_paragraph && is_setext_underline(text) {
+                    in_paragraph = false;
+                    i = advance_past_newline(bytes, line_end);
+                    continue;
+                }
                 let mut col = indent;
                 let mut is_break = is_thematic_break(text);
-                while let Some(marker_len) = list_marker_len(text).filter(|_| !is_break) {
+                while let Some(marker_len) = list_marker_len(text).filter(|&len| {
+                    !is_break && (!in_paragraph || item_interrupts_paragraph(text, len))
+                }) {
+                    in_paragraph = false;
                     let marker = text[0];
                     let after = &text[marker_len..];
                     let marker_end = col + marker_len;
@@ -195,6 +208,7 @@ pub(crate) fn extract_local_image_paths(markdown: &str) -> Vec<PathBuf> {
                     continue;
                 }
                 in_paragraph = opens_paragraph(text);
+                in_quote = text[0] == b'>';
             }
         }
 
@@ -716,6 +730,23 @@ fn list_marker_len(text: &[u8]) -> Option<usize> {
     matches!(text.get(len), None | Some(b' ' | b'\t')).then_some(len)
 }
 
+/// Whether the list item in `text` can start right after paragraph text: it
+/// must not be empty, and its number, if it has one, must be 1 (CommonMark §5.2).
+fn item_interrupts_paragraph(text: &[u8], marker_len: usize) -> bool {
+    let number = &text[..marker_len - 1];
+    let from_one = number
+        .strip_suffix(b"1")
+        .is_some_and(|zeros| zeros.iter().all(|&b| b == b'0'));
+    (number.is_empty() || from_one) && !text[marker_len..].trim_ascii_start().is_empty()
+}
+
+/// Whether `text`, right after paragraph text, makes a heading of it (`===`).
+fn is_setext_underline(text: &[u8]) -> bool {
+    let ch = text[0];
+    let underline = text.trim_ascii_end();
+    matches!(ch, b'=' | b'-') && underline.iter().all(|&b| b == ch)
+}
+
 /// Whether `text` is a thematic break (`---`, `* * *`).
 fn is_thematic_break(text: &[u8]) -> bool {
     let Some(&ch @ (b'*' | b'-' | b'_')) = text.first() else {
@@ -741,6 +772,7 @@ fn is_heading(text: &[u8]) -> bool {
 /// Whether `text` starts a new block even right after paragraph text.
 fn starts_block(text: &[u8]) -> bool {
     text.first() == Some(&b'>')
+        || text.starts_with(b"<!--")
         || is_heading(text)
         || is_thematic_break(text)
         || list_marker_len(text).is_some()
@@ -751,7 +783,10 @@ fn starts_block(text: &[u8]) -> bool {
 /// is neither blank nor a fence.
 fn opens_paragraph(text: &[u8]) -> bool {
     let quoted = strip_quote_and_indent(text);
-    !quoted.is_empty() && !is_heading(quoted) && !is_thematic_break(quoted)
+    !quoted.is_empty()
+        && !quoted.starts_with(b"<!--")
+        && !is_heading(quoted)
+        && !is_thematic_break(quoted)
 }
 
 /// Whether `bytes[newline_pos]` (`b'\n'`) is followed by a blank line
@@ -1375,6 +1410,8 @@ Must ignore everything below:
             "- outer\n  - inner\n\n      ![shot](/tmp/a.png)",
             "1. Run:\n\n    ```\n    ![code](/tmp/b.png)\n    ```\n\n    ![shot](/tmp/a.png)",
             "- item\nmore text\n\n    ![shot](/tmp/a.png)",
+            "text\n10. ten\n    -     ![shot](/tmp/a.png)",
+            "> quote\n10. ten\n\n    text\n    20. more\n        -     ![shot](/tmp/a.png)",
         ];
         for markdown in found {
             assert_eq!(
@@ -1391,6 +1428,8 @@ Must ignore everything below:
             "* * *\n\n    ![code](/tmp/b.png)",
             "10.  ```\n     ls\n    ![code](/tmp/b.png)",
             "-     ![code](/tmp/b.png)",
+            "Title\n===\n    ![code](/tmp/b.png)",
+            "- item\n<!-- note -->\n    ![code](/tmp/b.png)",
         ];
         for markdown in code {
             assert!(

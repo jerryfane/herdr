@@ -8,7 +8,6 @@
 set -eu
 
 action="${1:-}"
-script_dir="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 hook_input_file="$(mktemp "${TMPDIR:-/tmp}/herdr-codex-hook.XXXXXX")" || exit 0
 trap 'rm -f "$hook_input_file"' EXIT HUP INT TERM
 cat >"$hook_input_file" 2>/dev/null || true
@@ -23,11 +22,16 @@ esac
 [ -n "${HERDR_PANE_ID:-}" ] || exit 0
 command -v python3 >/dev/null 2>&1 || exit 0
 
-HERDR_ACTION="$action" HERDR_SCRIPT_DIR="$script_dir" HERDR_HOOK_INPUT_FILE="$hook_input_file" python3 - <<'PY'
+HERDR_ACTION="$action" HERDR_HOOK_INPUT_FILE="$hook_input_file" python3 - <<'PY'
+import ctypes
 import json
 import os
 import random
+import re
 import socket
+import struct
+import subprocess
+import sys
 import time
 
 source = "herdr:codex"
@@ -98,48 +102,113 @@ try:
 except Exception:
     pass
 
-def resolve_reply_hint():
-    hint = "__HERDR_REPLY_HINT_JSON__"
-    if hint != "__HERDR_REPLY_HINT_" + "JSON__":
-        return hint
-    script_dir = os.environ.get("HERDR_SCRIPT_DIR") or ""
-    if not script_dir:
-        return ""
+CODEX_NAMES = {"codex", "codex.exe"}
+INTERPRETERS = re.compile(r"(node|bun|deno|python3?|sh|bash|zsh)(\.exe)?\Z")
+HEADLESS_SUBCOMMANDS = {"exec", "e", "review", "exec-server", "app-server", "mcp-server"}
+SHORT_VALUE_FLAGS = {"-c", "-i", "-m", "-p", "-s", "-C", "-a"}
+LONG_VALUE_FLAGS = {
+    "--config",
+    "--enable",
+    "--disable",
+    "--remote",
+    "--remote-auth-token-env",
+    "--image",
+    "--model",
+    "--local-provider",
+    "--profile",
+    "--sandbox",
+    "--cd",
+    "--add-dir",
+    "--ask-for-approval",
+}
+
+def darwin_argv(pid):
+    # sysctl KERN_PROCARGS2: argc, the executable path, padding, then argv.
+    libc = ctypes.CDLL(None, use_errno=True)
+    mib = (ctypes.c_int * 3)(1, 49, pid)
+    size = ctypes.c_size_t(0)
+    if libc.sysctl(mib, 3, None, ctypes.byref(size), None, 0) != 0:
+        return None
+    buf = ctypes.create_string_buffer(size.value)
+    if libc.sysctl(mib, 3, buf, ctypes.byref(size), None, 0) != 0:
+        return None
+    raw = buf.raw[:size.value]
+    argc = struct.unpack_from("i", raw)[0]
+    rest = raw[4:]
+    start = rest.index(b"\0")
+    while start < len(rest) and rest[start] == 0:
+        start += 1
+    parts = rest[start:].split(b"\0", argc)
+    if argc < 1 or len(parts) <= argc:
+        return None
+    return [arg.decode("utf-8", "replace") for arg in parts[:argc]]
+
+def process_argv(pid):
     try:
-        with open(os.path.join(script_dir, "..", "reply-hint.json"), encoding="utf-8") as handle:
-            data = json.load(handle)
-        return f"{data['common']}\n{data['extra']}"
+        with open(f"/proc/{pid}/cmdline", "rb") as handle:
+            raw = handle.read()
+        with open(f"/proc/{pid}/stat", "rb") as handle:
+            stat = handle.read()
+        argv = [arg.decode("utf-8", "replace") for arg in raw.rstrip(b"\0").split(b"\0")]
+        return argv, int(stat[stat.rindex(b")") + 1:].split()[1])
+    except (OSError, ValueError, IndexError):
+        pass
+    if sys.platform != "darwin":
+        return None, None
+    try:
+        argv = darwin_argv(pid)
+        parent = int(subprocess.run(
+            ["ps", "-o", "ppid=", "-p", str(pid)],
+            capture_output=True, text=True, timeout=2,
+        ).stdout)
+        return argv, parent
     except Exception:
-        return ""
+        return None, None
+
+def codex_args(argv):
+    if not argv:
+        return None
+    if os.path.basename(argv[0]) in CODEX_NAMES:
+        return argv[1:]
+    if len(argv) > 1 and INTERPRETERS.match(os.path.basename(argv[0])) \
+            and os.path.basename(argv[1]) in CODEX_NAMES:
+        return argv[2:]
+    return None
 
 def is_headless_helper():
-    headless_subcommands = {"exec", "e", "exec-server", "app-server", "mcp-server"}
     pid = os.getppid()
-    for _ in range(6):
+    for _ in range(8):
         if pid <= 1:
             break
-        try:
-            with open(f"/proc/{pid}/cmdline", "rb") as handle:
-                argv = [arg.decode("utf-8", "replace") for arg in handle.read().rstrip(b"\0").split(b"\0")]
-            with open(f"/proc/{pid}/stat", "rb") as handle:
-                stat = handle.read()
-            parent = int(stat[stat.rindex(b")") + 1:].split()[1])
-        except Exception:
-            break
-        if argv and os.path.basename(argv[0]) in ("codex", "codex.exe"):
-            for arg in argv[1:]:
+        argv, parent = process_argv(pid)
+        if argv is None:
+            return True
+        args = codex_args(argv)
+        if args is not None:
+            index = 0
+            while index < len(args):
+                arg = args[index]
+                index += 1
                 if arg == "--":
-                    break
-                if arg.startswith("-"):
+                    return False
+                if arg.startswith("--"):
+                    if "=" not in arg and arg in LONG_VALUE_FLAGS:
+                        index += 1
                     continue
-                return arg in headless_subcommands
+                if arg.startswith("-") and len(arg) > 1:
+                    if arg in SHORT_VALUE_FLAGS:
+                        index += 1
+                    continue
+                return arg in HEADLESS_SUBCOMMANDS
             return False
+        if parent is None:
+            return True
         pid = parent
     return False
 
+reply_hint = "__HERDR_REPLY_HINT_JSON__"
 if os.environ.get("HERDR_REPLY_HINT") != "0" and not is_headless_helper():
-    reply_hint = resolve_reply_hint()
-    if reply_hint:
+    if reply_hint and reply_hint != "__HERDR_REPLY_HINT_" + "JSON__":
         print(json.dumps({
             "hookSpecificOutput": {
                 "hookEventName": "SessionStart",

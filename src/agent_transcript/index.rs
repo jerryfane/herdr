@@ -254,9 +254,11 @@ pub(super) struct CachedHistoryRecap {
     pub(super) recap: Option<Option<super::history::HistoryRecap>>,
 }
 
-#[derive(Debug)]
-pub(super) struct SessionIndex {
-    path: PathBuf,
+/// Shared append-only JSONL file scanner that owns file identity, rewrite
+/// detection, and scanned byte offset. Used by both omp's `SessionIndex` and
+/// `external::ExternalIndex`.
+#[derive(Debug, Default)]
+pub(super) struct AppendScanner {
     has_refreshed: bool,
     identity: Option<super::file_identity::FileIdentity>,
     last_meta_len: u64,
@@ -268,6 +270,132 @@ pub(super) struct SessionIndex {
     needs_reset: bool,
     /// Bytes consumed; always just past a newline.
     scanned: u64,
+}
+
+pub(super) trait AppendScanTarget {
+    fn last_record_intact(&self, file: &mut File) -> std::io::Result<bool>;
+    fn reset(&mut self);
+    fn index_line(&mut self, offset: u64, body: &[u8]);
+    fn finish_scan(&mut self, before_records: usize);
+    fn record_count(&self) -> usize;
+}
+
+impl AppendScanner {
+    pub(super) fn refresh<T: AppendScanTarget>(
+        &mut self,
+        path: &Path,
+        target: &mut T,
+        after_scan: impl FnOnce(),
+    ) -> std::io::Result<File> {
+        let mut file = File::open(path)?;
+        let pre_meta = file.metadata()?;
+        let pre_len = pre_meta.len();
+        let pre_modified = pre_meta.modified().ok();
+        let pre_ctime = super::file_identity::ctime_of_metadata(&pre_meta);
+        let identity = super::file_identity::FileIdentity::from_metadata_or_file(&pre_meta, &file);
+        let rewritten = if self.has_refreshed {
+            let identity_changed = match (self.identity, identity) {
+                (Some(known), Some(curr)) => known != curr,
+                (None, None) => false,
+                _ => true,
+            };
+            let shrunk = pre_len < self.scanned || pre_len < self.last_meta_len;
+            // Same-length in-place rewrite (mtime/ctime changed without the file
+            // growing, or prior scan saw a concurrent modification so timestamps
+            // were intentionally left unpinned) must reset all cached records
+            // even if the last record's id still matches.
+            let ctime_changed = pre_ctime.is_some() && self.last_ctime != pre_ctime;
+            let same_len_modified = pre_len == self.last_meta_len
+                && (pre_modified.is_none() || self.last_modified != pre_modified || ctime_changed);
+            self.needs_reset
+                || identity_changed
+                || shrunk
+                || same_len_modified
+                || !target.last_record_intact(&mut file)?
+        } else {
+            false
+        };
+        if rewritten {
+            *self = Self::default();
+            target.reset();
+        }
+        self.has_refreshed = true;
+        self.identity = identity;
+        if pre_len > self.scanned {
+            // Fail closed until post-scan metadata confirms the scanned prefix
+            // did not race a concurrent rewrite or I/O failure.
+            self.needs_reset = true;
+            let before = target.record_count();
+            self.scan(&mut file, target)?;
+            target.finish_scan(before);
+            after_scan();
+            let post_meta = file.metadata()?;
+            let post_len = post_meta.len();
+            let post_modified = post_meta.modified().ok();
+            let post_ctime = super::file_identity::ctime_of_metadata(&post_meta);
+            // Only pin pre-scan timestamps and clear `needs_reset` when the
+            // post-scan stat matches the exact pre-scan stat and did not
+            // overrun `pre_len`. If a concurrent rewrite or growth raced the
+            // scan, keep `needs_reset = true` so the next refresh performs a
+            // full rebuild even if another append arrives before then.
+            if post_len == pre_len
+                && self.scanned <= pre_len
+                && post_modified.is_some()
+                && post_modified == pre_modified
+                && post_ctime == pre_ctime
+            {
+                self.last_meta_len = pre_len;
+                self.last_modified = pre_modified;
+                self.last_ctime = pre_ctime;
+                self.needs_reset = false;
+            } else {
+                self.last_meta_len = post_len;
+                self.last_modified = None;
+                self.last_ctime = None;
+            }
+        } else {
+            self.last_meta_len = pre_len;
+            self.last_modified = pre_modified;
+            self.last_ctime = pre_ctime;
+            self.needs_reset = pre_modified.is_none();
+        }
+        Ok(file)
+    }
+
+    fn scan<T: AppendScanTarget>(
+        &mut self,
+        file: &mut File,
+        target: &mut T,
+    ) -> std::io::Result<()> {
+        file.seek(SeekFrom::Start(self.scanned))?;
+        let mut reader = BufReader::with_capacity(1 << 20, file);
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let read = reader.read_until(b'\n', &mut line)?;
+            if read == 0 || line.last() != Some(&b'\n') {
+                // A line still being written is picked up by the next refresh.
+                break;
+            }
+            let offset = self.scanned;
+            self.scanned += read as u64;
+            let mut body = &line[..line.len() - 1];
+            if body.last() == Some(&b'\r') {
+                body = &body[..body.len() - 1];
+            }
+            if body.iter().all(u8::is_ascii_whitespace) {
+                continue;
+            }
+            target.index_line(offset, body);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct SessionIndex {
+    path: PathBuf,
+    scanner: AppendScanner,
     pub(super) session_id: Option<String>,
     pub(super) records: Vec<Record>,
     by_id: HashMap<Box<str>, u32>,
@@ -354,17 +482,33 @@ fn wait_settles_task(body: &[u8]) -> bool {
     super::subagents::has_terminal_wait_job(body)
 }
 
+impl AppendScanTarget for SessionIndex {
+    fn last_record_intact(&self, file: &mut File) -> std::io::Result<bool> {
+        Self::last_record_intact(self, file)
+    }
+
+    fn reset(&mut self) {
+        *self = Self::new(&self.path);
+    }
+
+    fn index_line(&mut self, offset: u64, body: &[u8]) {
+        Self::index_line(self, offset, body);
+    }
+
+    fn finish_scan(&mut self, before_records: usize) {
+        self.extend_branch(before_records);
+    }
+
+    fn record_count(&self) -> usize {
+        self.records.len()
+    }
+}
+
 impl SessionIndex {
     pub(super) fn new(path: &Path) -> Self {
         Self {
             path: path.to_path_buf(),
-            has_refreshed: false,
-            identity: None,
-            last_meta_len: 0,
-            last_modified: None,
-            last_ctime: None,
-            needs_reset: false,
-            scanned: 0,
+            scanner: AppendScanner::default(),
             session_id: None,
             records: Vec::new(),
             by_id: HashMap::new(),
@@ -450,78 +594,11 @@ impl SessionIndex {
     }
 
     fn refresh_inner(&mut self, after_scan: impl FnOnce()) -> std::io::Result<File> {
-        let mut file = File::open(&self.path)?;
-        let pre_meta = file.metadata()?;
-        let pre_len = pre_meta.len();
-        let pre_modified = pre_meta.modified().ok();
-        let pre_ctime = super::file_identity::ctime_of_metadata(&pre_meta);
-        let identity = super::file_identity::FileIdentity::from_metadata_or_file(&pre_meta, &file);
-        let rewritten = if self.has_refreshed {
-            let identity_changed = match (self.identity, identity) {
-                (Some(known), Some(curr)) => known != curr,
-                (None, None) => false,
-                _ => true,
-            };
-            let shrunk = pre_len < self.scanned || pre_len < self.last_meta_len;
-            // Same-length in-place rewrite (mtime/ctime changed without the file
-            // growing, or prior scan saw a concurrent modification so timestamps
-            // were intentionally left unpinned) must reset all cached records
-            // even if the last record's id still matches.
-            let ctime_changed = pre_ctime.is_some() && self.last_ctime != pre_ctime;
-            let same_len_modified = pre_len == self.last_meta_len
-                && (pre_modified.is_none() || self.last_modified != pre_modified || ctime_changed);
-            self.needs_reset
-                || identity_changed
-                || shrunk
-                || same_len_modified
-                || !self.last_record_intact(&mut file)?
-        } else {
-            false
-        };
-        if rewritten {
-            *self = Self::new(&self.path);
-        }
-        self.has_refreshed = true;
-        self.identity = identity;
-        if pre_len > self.scanned {
-            // Fail closed until post-scan metadata confirms the scanned prefix
-            // did not race a concurrent rewrite or I/O failure.
-            self.needs_reset = true;
-            let before = self.records.len();
-            self.scan(&mut file)?;
-            self.extend_branch(before);
-            after_scan();
-            let post_meta = file.metadata()?;
-            let post_len = post_meta.len();
-            let post_modified = post_meta.modified().ok();
-            let post_ctime = super::file_identity::ctime_of_metadata(&post_meta);
-            // Only pin pre-scan timestamps and clear `needs_reset` when the
-            // post-scan stat matches the exact pre-scan stat and did not
-            // overrun `pre_len`. If a concurrent rewrite or growth raced the
-            // scan, keep `needs_reset = true` so the next refresh performs a
-            // full rebuild even if another append arrives before then.
-            if post_len == pre_len
-                && self.scanned <= pre_len
-                && post_modified.is_some()
-                && post_modified == pre_modified
-                && post_ctime == pre_ctime
-            {
-                self.last_meta_len = pre_len;
-                self.last_modified = pre_modified;
-                self.last_ctime = pre_ctime;
-                self.needs_reset = false;
-            } else {
-                self.last_meta_len = post_len;
-                self.last_modified = None;
-                self.last_ctime = None;
-            }
-        } else {
-            self.last_meta_len = pre_len;
-            self.last_modified = pre_modified;
-            self.last_ctime = pre_ctime;
-            self.needs_reset = pre_modified.is_none();
-        }
-        Ok(file)
+        let path = self.path.clone();
+        let mut scanner = std::mem::take(&mut self.scanner);
+        let result = scanner.refresh(&path, self, after_scan);
+        self.scanner = scanner;
+        result
     }
 
     /// Whether the newest indexed line still holds the entry indexed there.
@@ -546,31 +623,6 @@ impl SessionIndex {
             .ok()
             .and_then(|head| head.id.map(|id| *id == *last.id))
             .unwrap_or(false))
-    }
-
-    fn scan(&mut self, file: &mut File) -> std::io::Result<()> {
-        file.seek(SeekFrom::Start(self.scanned))?;
-        let mut reader = BufReader::with_capacity(1 << 20, file);
-        let mut line = Vec::new();
-        loop {
-            line.clear();
-            let read = reader.read_until(b'\n', &mut line)?;
-            if read == 0 || line.last() != Some(&b'\n') {
-                // A line still being written is picked up by the next refresh.
-                break;
-            }
-            let offset = self.scanned;
-            self.scanned += read as u64;
-            let mut body = &line[..line.len() - 1];
-            if body.last() == Some(&b'\r') {
-                body = &body[..body.len() - 1];
-            }
-            if body.iter().all(u8::is_ascii_whitespace) {
-                continue;
-            }
-            self.index_line(offset, body);
-        }
-        Ok(())
     }
 
     fn index_line(&mut self, offset: u64, body: &[u8]) {

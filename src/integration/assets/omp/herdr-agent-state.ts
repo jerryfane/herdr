@@ -5,10 +5,8 @@
 // HERDR_INTEGRATION_VERSION=21
 // @ts-nocheck
 
-import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 
 const HERDR_ENV = process.env.HERDR_ENV;
 const socketPath = process.env.HERDR_SOCKET_PATH;
@@ -21,44 +19,15 @@ const source = "herdr:omp";
 // agent and must not report its short-lived session over the parent's.
 const nestedOmpSession = process.env.OMPCODE === "1";
 
-function resolveReplyHint(): string {
-  const embedded: string = "__HERDR_REPLY_HINT_JSON__";
-  if (embedded !== "__HERDR_REPLY_HINT_" + "JSON__") {
-    return embedded;
-  }
-  try {
-    const dir = path.dirname(fileURLToPath(import.meta.url));
-    const parsed = JSON.parse(fs.readFileSync(path.join(dir, "..", "reply-hint.json"), "utf8"));
-    return typeof parsed?.common === "string" ? parsed.common : "";
-  } catch {
-    return "";
-  }
-}
-
-const replyHint = resolveReplyHint();
+const replyHint: string = "__HERDR_REPLY_HINT_JSON__";
 
 function replyHintEnabled(): boolean {
-  return enabled() && process.env.HERDR_REPLY_HINT !== "0" && replyHint.length > 0;
-}
-
-function appendReplyHintToSystemPrompt(
-  systemPrompt: unknown,
-): { systemPrompt: string[] | string } | undefined {
-  if (Array.isArray(systemPrompt)) {
-    if (systemPrompt.includes(replyHint)) {
-      return undefined;
-    }
-    return { systemPrompt: [...systemPrompt, replyHint] };
-  }
-  if (typeof systemPrompt === "string") {
-    if (systemPrompt.includes(replyHint)) {
-      return undefined;
-    }
-    return {
-      systemPrompt: systemPrompt.length > 0 ? `${systemPrompt}\n\n${replyHint}` : replyHint,
-    };
-  }
-  return undefined;
+  return (
+    enabled() &&
+    process.env.HERDR_REPLY_HINT !== "0" &&
+    replyHint.length > 0 &&
+    replyHint !== "__HERDR_REPLY_HINT_" + "JSON__"
+  );
 }
 
 function enabled() {
@@ -404,6 +373,9 @@ function stateRequest(
 // reaches omp behind the guest's label, hence the headroom.
 const PROMPT_REPORT_MAX_CHARS = 8192;
 const REPLY_REPORT_MAX_CHARS = 512;
+// Herdr hides the secrets in a run's error, then keeps up to 8 KiB of it. It
+// must see each key whole, so this only keeps the request under its size limit.
+const ERROR_REPORT_MAX_CHARS = 65_536;
 
 function messageText(message: unknown): string {
   const content =
@@ -485,21 +457,6 @@ function runError(event: unknown): string | undefined {
   const messages = Array.isArray(event?.messages) ? event.messages : [];
   const assistant = lastAssistantMessage(messages);
   return assistant?.stopReason === "error" ? assistant.errorMessage : undefined;
-}
-
-// A provider error can quote the key or the URL it refused, and Herdr keeps
-// this text as the reply to the prompt. Hiding too much is the safe mistake.
-// The key prefixes follow `CREDENTIAL_PREFIXES` in gram_redact.rs.
-function reportableError(error: string): string {
-  const redacted = error
-    .replace(
-      /((?:\b(?:bearer|basic)\s|(?:key|token|secret|password)["']?\s*[:=])["'\s]*)[^\s"'&,]{8,}/gi,
-      "$1[redacted]",
-    )
-    .replace(/:\/\/[^\s/@]+@/g, "://[redacted]@")
-    .replace(/\b(?:sk-|gh[pousr]_|github_pat_|glpat-|AKIA|xox[a-z]-|AIza|eyJ)[\w.*-]{8,}/g, "[redacted]")
-    .replace(/(?<![A-Za-z0-9])(?=[A-Za-z]*\d)(?=\d*[A-Za-z])[A-Za-z0-9]{24,}/g, "[redacted]");
-  return capChars(redacted.trim(), REPLY_REPORT_MAX_CHARS);
 }
 
 // omp's own verdict on a failed request (`Flag.UsageLimit` in the assistant
@@ -703,8 +660,9 @@ export default function (pi) {
     compacting = undefined;
   }
 
+  // A pending idle or retry timer keeps running: it changes nothing while
+  // blocked, and nothing else ends a retry hold whose retry never comes.
   function activateBlocked(message: string | undefined) {
-    clearPendingTimers();
     blockedCount += 1;
     blockedMessage = message;
     publishState();
@@ -796,7 +754,11 @@ export default function (pi) {
     if (!rootSession || ctx?.hasUI !== true || !replyHintEnabled()) {
       return;
     }
-    return appendReplyHintToSystemPrompt(event?.systemPrompt);
+    const prompt = event?.systemPrompt;
+    if (!Array.isArray(prompt) || prompt.includes(replyHint)) {
+      return;
+    }
+    return { systemPrompt: [...prompt, replyHint] };
   });
 
   pi.on("agent_start", (_event, ctx) => {
@@ -903,7 +865,7 @@ export default function (pi) {
     agentActive = false;
 
     const error = runError(event);
-    failureMessage = error ? reportableError(error) : undefined;
+    failureMessage = error ? capChars(error.trim(), ERROR_REPORT_MAX_CHARS) : undefined;
     stopReason = runStopReason(event);
     if (error && retryableErrorPattern.test(error)) {
       holdForRetry(retryGraceMs);

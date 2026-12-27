@@ -5317,6 +5317,8 @@ fn antigravity_cli_hook_resume_command_keeps_agy_session_flags() {
     use std::os::unix::net::UnixListener;
     use std::process::Command;
 
+    // Other tests change PATH, which finds the shell started here.
+    let _lock = integration_env_lock();
     let base = unique_base_without_clearing_env();
     fs::create_dir_all(&base).unwrap();
     let hook = base.join(ANTIGRAVITY_CLI_HOOK_INSTALL_NAME);
@@ -5459,6 +5461,8 @@ fn antigravity_cli_hook_reports_only_the_root_conversation() {
     use std::os::unix::net::UnixListener;
     use std::process::Command;
 
+    // Other tests change PATH, which finds the shell started here.
+    let _lock = integration_env_lock();
     let base = unique_base_without_clearing_env();
     fs::create_dir_all(&base).unwrap();
     let hook = base.join(ANTIGRAVITY_CLI_HOOK_INSTALL_NAME);
@@ -5642,6 +5646,8 @@ fn antigravity_cli_windows_hook_resume_command_follows_the_validator() {
     use std::io::Write;
     use std::process::{Command, Stdio};
 
+    // Other tests change PATH, which finds the shell started here.
+    let _lock = integration_env_lock();
     let base = unique_base_without_clearing_env();
     fs::create_dir_all(&base).unwrap();
     let hook = base.join(ANTIGRAVITY_CLI_HOOK_INSTALL_NAME);
@@ -6015,8 +6021,8 @@ fn grok_dir_honors_grok_home_after_config_dir_seam() {
 
 #[test]
 fn rendered_reply_hint_assets_embed_single_source_without_placeholder() {
-    let full = serde_json::to_string(&reply_hint::full_hint()).unwrap();
-    let omp = serde_json::to_string(&reply_hint::omp_hint()).unwrap();
+    let full = reply_hint::encode_json_ascii(&reply_hint::full_hint());
+    let omp = reply_hint::encode_json_ascii(&reply_hint::omp_hint());
 
     for (name, rendered, expected) in [
         ("pi", rendered_pi_extension_asset(), full.as_str()),
@@ -6140,12 +6146,7 @@ fn claude_codex_and_antigravity_hooks_emit_reply_hint_only_when_hosted_and_enabl
                 cmd.env(k, v);
             }
             let mut child = cmd.spawn().unwrap();
-            child
-                .stdin
-                .take()
-                .unwrap()
-                .write_all(payload.as_bytes())
-                .unwrap();
+            let _ = child.stdin.take().unwrap().write_all(payload.as_bytes());
             let output = child.wait_with_output().unwrap();
             assert!(
                 output.status.success(),
@@ -6283,6 +6284,433 @@ fn claude_codex_and_antigravity_hooks_emit_reply_hint_only_when_hosted_and_enabl
         let _ = client.write_all(b"{\"method\":\"shutdown\"}\n");
     }
     let _ = server.join();
+    let _ = fs::remove_file(&sock_path);
+    let _ = fs::remove_dir_all(base);
+}
+
+#[test]
+fn rendered_ps1_reply_hint_assets_are_pure_ascii() {
+    let full = reply_hint::full_hint();
+    for (name, template) in [
+        (
+            "claude.ps1",
+            include_str!("assets/claude/herdr-agent-state.ps1"),
+        ),
+        (
+            "codex.ps1",
+            include_str!("assets/codex/herdr-agent-state.ps1"),
+        ),
+        (
+            "antigravity_cli.ps1",
+            include_str!("assets/antigravity_cli/herdr-agent-state.ps1"),
+        ),
+    ] {
+        let rendered = reply_hint::render_asset(template, &full);
+        assert!(
+            !rendered.contains(reply_hint::REPLY_HINT_PLACEHOLDER),
+            "{name} still has an unrendered placeholder"
+        );
+        assert!(
+            rendered.is_ascii(),
+            "{name} contains non-ASCII bytes that Windows PowerShell 5.1 would misread"
+        );
+        assert!(
+            rendered.contains("ConvertTo-AsciiJson"),
+            "{name} must ASCII-escape stdout JSON for Windows PowerShell 5.1"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn reply_hint_argv_cases_and_macos_standin() {
+    use std::io::Write;
+    use std::os::unix::net::UnixListener;
+    use std::process::{Command, Stdio};
+
+    let _lock = integration_env_lock();
+    let base = unique_base();
+    fs::create_dir_all(&base).unwrap();
+    let sock_path = PathBuf::from(format!("/tmp/herdr-argv-{}.sock", std::process::id()));
+    let _ = fs::remove_file(&sock_path);
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    listener.set_nonblocking(true).unwrap();
+
+    let py_dir = base.join("py");
+    let bin_dir = base.join("bin");
+    fs::create_dir_all(&py_dir).unwrap();
+    fs::create_dir_all(&bin_dir).unwrap();
+
+    // Fake `ps` for the macOS stand-in path.
+    let fake_ps = bin_dir.join("ps");
+    fs::write(&fake_ps, "#!/bin/sh\necho 1\n").unwrap();
+    make_executable(&fake_ps).unwrap();
+
+    // Stand-in sitecustomize.py that supplies deterministic process argv via
+    // /proc (linux), KERN_PROCARGS2 sysctl (darwin), or fails all process reads.
+    fs::write(
+        py_dir.join("sitecustomize.py"),
+        r#"
+import builtins
+import ctypes
+import io
+import json
+import os
+import struct
+import sys
+
+mode = os.environ.get("HERDR_TEST_PROC_MODE", "")
+argv = json.loads(os.environ.get("HERDR_TEST_ARGV_JSON", "[]"))
+target_pid = os.getppid()
+
+if mode:
+    real_open = builtins.open
+
+    def fake_open(path, *args, **kwargs):
+        s = os.fspath(path) if isinstance(path, (str, bytes, os.PathLike)) else ""
+        if isinstance(s, bytes):
+            s = s.decode("utf-8", "replace")
+        if s.startswith("/proc/"):
+            if mode == "linux":
+                if s == f"/proc/{target_pid}/cmdline":
+                    data = b"\0".join(a.encode("utf-8") for a in argv) + b"\0"
+                    return io.BytesIO(data)
+                if s == f"/proc/{target_pid}/stat":
+                    comm = os.path.basename(argv[0]) if argv else "proc"
+                    return io.BytesIO(f"{target_pid} ({comm}) S 1 1 1 0 0 0\n".encode("utf-8"))
+            raise FileNotFoundError(s)
+        return real_open(path, *args, **kwargs)
+
+    builtins.open = fake_open
+
+if mode == "unreadable":
+    # A real macOS runner would otherwise read its own processes with sysctl.
+    sys.platform = "linux"
+
+if mode == "darwin":
+    sys.platform = "darwin"
+    payload = (
+        struct.pack("i", len(argv))
+        + (argv[0].encode("utf-8") if argv else b"")
+        + b"\0\0"
+        + b"\0".join(a.encode("utf-8") for a in argv)
+        + b"\0"
+    )
+
+    class FakeLibC:
+        def sysctl(self, mib, miblen, buf, sizep, newp, newlen):
+            size_ptr = ctypes.cast(sizep, ctypes.POINTER(ctypes.c_size_t))
+            if buf is None:
+                size_ptr[0] = len(payload)
+                return 0
+            ctypes.memmove(buf, payload, len(payload))
+            size_ptr[0] = len(payload)
+            return 0
+
+    real_cdll = ctypes.CDLL
+
+    def fake_cdll(name, *args, **kwargs):
+        if name is None:
+            return FakeLibC()
+        return real_cdll(name, *args, **kwargs)
+
+    ctypes.CDLL = fake_cdll
+"#,
+    )
+    .unwrap();
+
+    let write_hook = |name: &str, body: String| -> PathBuf {
+        let path = base.join(name);
+        fs::write(&path, body).unwrap();
+        make_executable(&path).unwrap();
+        path
+    };
+
+    let codex_hook = write_hook("codex.sh", rendered_codex_hook_asset());
+    let agy_hook = write_hook("agy.sh", rendered_antigravity_cli_hook_asset());
+    let claude_hook = write_hook("claude.sh", rendered_claude_hook_asset());
+
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let darwin_path = format!("{}:{orig_path}", bin_dir.display());
+    let expected_full = reply_hint::full_hint();
+
+    let run_case =
+        |hook: &Path, action: &str, payload: &str, mode: &str, argv: &[&str]| -> String {
+            let mut cmd = Command::new(hook);
+            cmd.arg(action)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .env_remove("HERDR_REPLY_HINT")
+                .env_remove("CURSOR_VERSION")
+                .env_remove("CODEX_THREAD_ID")
+                .env_remove("CLAUDE_CODE_ENTRYPOINT")
+                .env("HERDR_ENV", "1")
+                .env("HERDR_SOCKET_PATH", &sock_path)
+                .env("HERDR_PANE_ID", "w1:p1")
+                .env("PYTHONPATH", &py_dir)
+                .env("HERDR_TEST_PROC_MODE", mode)
+                .env("HERDR_TEST_ARGV_JSON", serde_json::to_string(argv).unwrap());
+            if mode == "darwin" {
+                cmd.env("PATH", &darwin_path);
+            }
+            let mut child = cmd.spawn().unwrap();
+            let _ = child.stdin.take().unwrap().write_all(payload.as_bytes());
+            let output = child.wait_with_output().unwrap();
+            assert!(
+                output.status.success(),
+                "hook {} failed for {:?} ({mode}): {}",
+                hook.display(),
+                argv,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap()
+        };
+
+    let codex_payload = r#"{"hook_event_name":"SessionStart","session_id":"sess-x1","transcript_path":"/tmp/x1.jsonl","source":"startup"}"#;
+    let codex_cases: &[(&str, &[&str], bool)] = &[
+        ("linux", &["codex", "exec", "hi"], false),
+        ("linux", &["codex", "e", "hi"], false),
+        ("linux", &["codex", "-a", "never", "exec", "hi"], false),
+        (
+            "linux",
+            &["codex", "--ask-for-approval", "never", "exec", "hi"],
+            false,
+        ),
+        ("linux", &["codex", "-m", "gpt-5", "exec", "hi"], false),
+        ("linux", &["codex", "--model", "gpt-5", "exec", "hi"], false),
+        (
+            "linux",
+            &["codex", "-c", "model=gpt-5", "exec", "hi"],
+            false,
+        ),
+        (
+            "linux",
+            &["codex", "--config", "model=gpt-5", "exec", "hi"],
+            false,
+        ),
+        (
+            "linux",
+            &[
+                "codex",
+                "-C",
+                "/tmp",
+                "-p",
+                "work",
+                "-s",
+                "read-only",
+                "exec",
+                "hi",
+            ],
+            false,
+        ),
+        (
+            "linux",
+            &[
+                "codex",
+                "--add-dir",
+                "/tmp",
+                "--enable",
+                "f",
+                "--disable",
+                "g",
+                "review",
+            ],
+            false,
+        ),
+        (
+            "linux",
+            &[
+                "codex",
+                "--remote",
+                "ws://127.0.0.1:8080",
+                "--remote-auth-token-env",
+                "T",
+                "exec-server",
+            ],
+            false,
+        ),
+        ("linux", &["codex", "-i", "shot.png", "exec", "hi"], false),
+        (
+            "linux",
+            &["codex", "--local-provider", "ollama", "app-server"],
+            false,
+        ),
+        ("linux", &["codex", "-m=gpt-5", "exec", "hi"], false),
+        (
+            "linux",
+            &[
+                "codex",
+                "--dangerously-bypass-hook-trust",
+                "-a",
+                "never",
+                "exec",
+                "hi",
+            ],
+            false,
+        ),
+        (
+            "linux",
+            &["node", "/usr/local/bin/codex", "-m", "gpt-5", "exec", "hi"],
+            false,
+        ),
+        ("linux", &["codex"], true),
+        ("linux", &["codex", "-m", "gpt-5"], true),
+        ("linux", &["codex", "-a", "never", "fix the bug"], true),
+        (
+            "linux",
+            &["codex", "-c", "model=gpt-5", "resume", "--last"],
+            true,
+        ),
+        ("linux", &["codex", "--", "exec"], true),
+        ("linux", &["codex", "-m", "exec"], true),
+        ("darwin", &["codex", "exec", "hi"], false),
+        ("darwin", &["codex", "-a", "never", "exec", "hi"], false),
+        ("darwin", &["codex", "-m", "gpt-5"], true),
+        ("unreadable", &["codex"], false),
+    ];
+
+    for (mode, argv, expect_hint) in codex_cases {
+        let out = run_case(&codex_hook, "session", codex_payload, mode, argv);
+        if *expect_hint {
+            let parsed: Value = serde_json::from_str(out.trim()).unwrap_or_else(|e| {
+                panic!("codex {mode} {argv:?} expected JSON hint, got {out:?}: {e}")
+            });
+            assert_eq!(
+                parsed["hookSpecificOutput"]["additionalContext"], expected_full,
+                "codex {mode} {argv:?}"
+            );
+        } else {
+            assert!(
+                out.trim().is_empty(),
+                "codex {mode} {argv:?} must not emit hint, got {out:?}"
+            );
+        }
+    }
+
+    let agy_payload = r#"{"conversationId":"conv-a1","transcriptPath":"/tmp/a1.jsonl"}"#;
+    let agy_cases: &[(&str, &[&str], bool)] = &[
+        ("linux", &["agy", "-p", "hi"], false),
+        ("linux", &["agy", "--print", "hi"], false),
+        ("linux", &["agy", "--prompt", "hi"], false),
+        ("linux", &["agy", "--model=gemini-3-pro", "-p", "hi"], false),
+        (
+            "linux",
+            &["agy", "--model", "gemini-3-pro", "-p", "hi"],
+            false,
+        ),
+        ("linux", &["agy", "--add-dir", "/x", "--print", "hi"], false),
+        (
+            "linux",
+            &[
+                "agy",
+                "--dangerously-skip-permissions",
+                "--effort",
+                "high",
+                "--prompt",
+                "hi",
+            ],
+            false,
+        ),
+        (
+            "linux",
+            &[
+                "node",
+                "/usr/local/bin/agy",
+                "--model",
+                "gemini-3-pro",
+                "-p",
+                "hi",
+            ],
+            false,
+        ),
+        ("linux", &["agy"], true),
+        ("linux", &["agy", "--model", "gemini-3-pro"], true),
+        (
+            "linux",
+            &["agy", "--add-dir", "/x", "--conversation", "conv-1"],
+            true,
+        ),
+        ("linux", &["agy", "--model", "-p"], true),
+        ("linux", &["agy", "--", "-p"], true),
+        (
+            "darwin",
+            &["agy", "--model", "gemini-3-pro", "-p", "hi"],
+            false,
+        ),
+        ("darwin", &["agy", "--model", "gemini-3-pro"], true),
+        ("unreadable", &["agy"], false),
+    ];
+
+    for (mode, argv, expect_hint) in agy_cases {
+        let out = run_case(&agy_hook, "session_start", agy_payload, mode, argv);
+        let parsed: Value = serde_json::from_str(out.trim())
+            .unwrap_or_else(|e| panic!("agy {mode} {argv:?} invalid JSON {out:?}: {e}"));
+        if *expect_hint {
+            assert_eq!(
+                parsed["injectSteps"][0]["systemMessage"]["systemMessage"], expected_full,
+                "agy {mode} {argv:?}"
+            );
+        } else {
+            assert_eq!(parsed, json!({}), "agy {mode} {argv:?} must not emit hint");
+        }
+    }
+
+    let claude_payload = r#"{"hook_event_name":"SessionStart","session_id":"sess-c1","transcript_path":"/tmp/c1.jsonl","source":"startup"}"#;
+    let claude_cases: &[(&str, &[&str], bool)] = &[
+        ("linux", &["claude", "-p", "hi"], false),
+        ("linux", &["claude", "--print", "hi"], false),
+        ("linux", &["claude", "--print=text", "hi"], false),
+        ("linux", &["claude", "--bare", "hi"], false),
+        ("linux", &["claude", "--model", "opus", "-p", "hi"], false),
+        (
+            "linux",
+            &["claude", "--add-dir", "/x", "--print", "hi"],
+            false,
+        ),
+        ("linux", &["claude", "hi", "-p"], false),
+        (
+            "linux",
+            &[
+                "node",
+                "/usr/local/bin/claude",
+                "--model",
+                "opus",
+                "-p",
+                "hi",
+            ],
+            false,
+        ),
+        ("linux", &["claude"], true),
+        ("linux", &["claude", "--model", "opus"], true),
+        ("linux", &["claude", "--resume", "sess-1"], true),
+        ("linux", &["claude", "--model", "-p"], true),
+        ("linux", &["claude", "--append-system-prompt", "-p"], true),
+        ("linux", &["claude", "--", "-p"], true),
+        ("darwin", &["claude", "-p", "hi"], false),
+        ("darwin", &["claude", "--model", "opus", "-p", "hi"], false),
+        ("darwin", &["claude", "--model", "opus"], true),
+        ("unreadable", &["claude"], false),
+    ];
+
+    for (mode, argv, expect_hint) in claude_cases {
+        let out = run_case(&claude_hook, "session", claude_payload, mode, argv);
+        if *expect_hint {
+            let parsed: Value = serde_json::from_str(out.trim()).unwrap_or_else(|e| {
+                panic!("claude {mode} {argv:?} expected JSON hint, got {out:?}: {e}")
+            });
+            assert_eq!(
+                parsed["hookSpecificOutput"]["additionalContext"], expected_full,
+                "claude {mode} {argv:?}"
+            );
+        } else {
+            assert!(
+                out.trim().is_empty(),
+                "claude {mode} {argv:?} must not emit hint, got {out:?}"
+            );
+        }
+    }
+
     let _ = fs::remove_file(&sock_path);
     let _ = fs::remove_dir_all(base);
 }
