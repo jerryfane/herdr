@@ -376,7 +376,8 @@ impl SiteRegistry {
         let site_ids: Vec<String> = guard
             .by_id
             .iter()
-            .filter_map(|(id, rec)| (rec.pane_id == pane_id).then(|| id.clone()))
+            .filter(|(_, rec)| rec.pane_id == pane_id)
+            .map(|(id, _)| id.clone())
             .collect();
         let mut closed = 0u64;
         let mut removed_any = false;
@@ -419,7 +420,7 @@ impl SiteRegistry {
         closed
     }
 
-    pub(crate) fn lookup_site(&self, pane_id: &str, site_id: &str) -> Option<SiteRecord> {
+    fn lookup_site(&self, pane_id: &str, site_id: &str) -> Option<SiteRecord> {
         let guard = self.lock();
         guard
             .by_id

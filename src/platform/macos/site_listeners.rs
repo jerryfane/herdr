@@ -1,6 +1,6 @@
 //! macOS loopback TCP listener discovery for `site.*` (`herdr#1056`).
 //!
-//! Uses `proc_listpids`, `proc_pidinfo(PROC_PIDTBSDINFO / PROC_PIDLISTFDS)`,
+//! Uses `proc_listallpids`, `proc_pidinfo(PROC_PIDTBSDINFO / PROC_PIDLISTFDS)`,
 //! `proc_pidfdinfo(PROC_PIDFDSOCKETINFO)`, and `sysctl(KERN_PROCARGS2)` (only
 //! for same-user processes already listening on loopback).
 
@@ -16,6 +16,42 @@ const PROX_FDTYPE_SOCKET: u32 = 2;
 const INI_IPV4: u8 = 0x1;
 const INI_IPV6: u8 = 0x2;
 const TSI_S_LISTEN: i32 = 1;
+const PROC_PIDFDSOCKETINFO: libc::c_int = 3;
+const SOCKINFO_TCP: i32 = 2;
+
+/// `struct in_sockinfo` of `<sys/proc_info.h>`, which `libc` does not have.
+/// Ports and addresses are in network order; an IPv4 address fills the last
+/// four bytes of its field.
+#[repr(C)]
+struct InSockInfo {
+    fport: i32,
+    lport: i32,
+    gencnt: u64,
+    flags: u32,
+    flow: u32,
+    vflag: u8,
+    ip_ttl: u8,
+    rfu: u32,
+    faddr: [u8; 16],
+    laddr: [u8; 16],
+    v4_v6: [u32; 4],
+}
+
+/// `struct socket_fdinfo` of `<sys/proc_info.h>`, read as a TCP socket: its
+/// protocol part is a union, and `kind` says which member it holds.
+#[repr(C)]
+struct SocketFdInfo {
+    file: [u64; 3],
+    socket: [u64; 29],
+    kind: i32,
+    rfu: u32,
+    tcp: InSockInfo,
+    tcp_state: i32,
+    rest: [u32; 111],
+}
+
+const _: () = assert!(std::mem::size_of::<InSockInfo>() == 80);
+const _: () = assert!(std::mem::size_of::<SocketFdInfo>() == 792);
 
 /// Discovers loopback TCP listeners for all `queries` using a single PID and
 /// socket snapshot (avoiding O(panes × procs × fds) scanning).
@@ -27,7 +63,7 @@ pub(crate) fn discover_panes_loopback_listeners(
     }
     let my_pid = std::process::id();
     let my_uid = unsafe { libc::geteuid() };
-    let pids = list_all_pids();
+    let pids = super::all_pids();
     let mut results: Vec<Vec<LoopbackListener>> = vec![Vec::new(); queries.len()];
     let mut seen: Vec<HashSet<(u32, IpAddr, u16)>> = vec![HashSet::new(); queries.len()];
     let mut parent_cache: HashMap<u32, Option<u32>> = HashMap::new();
@@ -137,31 +173,6 @@ pub(crate) fn own_listening_ports() -> HashSet<u16> {
         .collect()
 }
 
-fn list_all_pids() -> Vec<u32> {
-    let bytes = unsafe { libc::proc_listpids(libc::PROC_ALL_PIDS, 0, std::ptr::null_mut(), 0) };
-    if bytes <= 0 {
-        return Vec::new();
-    }
-    let count = (bytes as usize / std::mem::size_of::<libc::pid_t>()).saturating_add(64);
-    let mut buf = vec![0 as libc::pid_t; count];
-    let filled = unsafe {
-        libc::proc_listpids(
-            libc::PROC_ALL_PIDS,
-            0,
-            buf.as_mut_ptr().cast(),
-            (buf.len() * std::mem::size_of::<libc::pid_t>()) as libc::c_int,
-        )
-    };
-    if filled <= 0 {
-        return Vec::new();
-    }
-    let actual = filled as usize / std::mem::size_of::<libc::pid_t>();
-    buf.into_iter()
-        .take(actual)
-        .filter_map(|p| u32::try_from(p).ok().filter(|p| *p > 0))
-        .collect()
-}
-
 fn read_bsd_info(pid: u32) -> Option<libc::proc_bsdinfo> {
     let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
     let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
@@ -229,38 +240,30 @@ fn process_loopback_listen_sockets(pid: u32, loopback_only: bool) -> Vec<(IpAddr
         if fd.proc_fdtype != PROX_FDTYPE_SOCKET {
             continue;
         }
-        let mut sock: libc::socket_fdinfo = unsafe { std::mem::zeroed() };
-        let sock_size = std::mem::size_of::<libc::socket_fdinfo>() as libc::c_int;
+        // SAFETY: every field is a plain number, for which zero is valid.
+        let mut sock: SocketFdInfo = unsafe { std::mem::zeroed() };
+        let sock_size = std::mem::size_of::<SocketFdInfo>() as libc::c_int;
         let got = unsafe {
             libc::proc_pidfdinfo(
                 pid as libc::c_int,
                 fd.proc_fd,
-                libc::PROC_PIDFDSOCKETINFO,
-                (&mut sock as *mut libc::socket_fdinfo).cast(),
+                PROC_PIDFDSOCKETINFO,
+                (&mut sock as *mut SocketFdInfo).cast(),
                 sock_size,
             )
         };
-        if got != sock_size {
+        if got != sock_size || sock.kind != SOCKINFO_TCP || sock.tcp_state != TSI_S_LISTEN {
             continue;
         }
-        if sock.psi.soi_kind != libc::SOCKINFO_TCP {
-            continue;
-        }
-        let tcp = unsafe { sock.psi.soi_proto.pri_tcp };
-        if tcp.tcpsi_state != TSI_S_LISTEN {
-            continue;
-        }
-        let port = u16::from_be(tcp.tcpsi_ini.insi_lport as u16);
+        let port = u16::from_be(sock.tcp.lport as u16);
         if port == 0 {
             continue;
         }
-        let vflag = tcp.tcpsi_ini.insi_vflag;
-        let addr = if (vflag & INI_IPV4) != 0 {
-            let raw = unsafe { tcp.tcpsi_ini.insi_laddr.ina_46.i46a_addr4.s_addr };
-            IpAddr::V4(Ipv4Addr::from(u32::from_be(raw)))
-        } else if (vflag & INI_IPV6) != 0 {
-            let raw = unsafe { tcp.tcpsi_ini.insi_laddr.ina_6.s6_addr };
-            IpAddr::V6(Ipv6Addr::from(raw))
+        let laddr = sock.tcp.laddr;
+        let addr = if sock.tcp.vflag & INI_IPV4 != 0 {
+            IpAddr::V4(Ipv4Addr::new(laddr[12], laddr[13], laddr[14], laddr[15]))
+        } else if sock.tcp.vflag & INI_IPV6 != 0 {
+            IpAddr::V6(Ipv6Addr::from(laddr))
         } else {
             continue;
         };
@@ -394,4 +397,23 @@ fn procargs2_env_matches(buf: &[u8], token: &str, socket_path: &str) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_listening_socket_shows_its_address_and_port() {
+        let v4 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let v6 = std::net::TcpListener::bind("[::1]:0").unwrap();
+        let sockets = process_loopback_listen_sockets(std::process::id(), true);
+        for listener in [v4, v6] {
+            let address = listener.local_addr().unwrap();
+            assert!(
+                sockets.contains(&(address.ip(), address.port())),
+                "{address} not in {sockets:?}"
+            );
+        }
+    }
 }

@@ -239,9 +239,9 @@ struct OpenedRegularFile {
 }
 
 /// Open `resolved` as a verified regular file, re-checking regular-file type,
-/// path identity, and any guest `root_bound` on the opened file handle (`fstat`
-/// + `O_NOFOLLOW` + kernel fd path / `(dev, ino)` verification on Unix) rather
-/// than trusting the path string alone.
+/// path identity, and any guest `root_bound` on the opened file handle (on Unix
+/// `fstat`, `O_NOFOLLOW` and the kernel's fd path or `(dev, ino)`) rather than
+/// trusting the path string alone.
 fn open_verified_regular_file(
     resolved: &Path,
     root_bound: Option<&Path>,

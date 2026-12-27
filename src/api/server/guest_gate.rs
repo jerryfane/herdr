@@ -3542,7 +3542,7 @@ fn serve_request(
         }
         // `site.open_port` is strictly owner-only (direct owner & TERMINAL scope),
         // never callable by guests even when `share_sites` is true (spec §8.4, §9.10).
-        Method::SiteOpenPort(_) => return forbidden(stream),
+        Method::SiteOpenPort(_) => forbidden(stream),
         Method::SiteList(params) if guest.shares_sites() => {
             let target_str = match params.target.as_deref() {
                 Some(target) => target.to_string(),
@@ -3612,7 +3612,7 @@ fn serve_request(
         }
         // Guests may never close a site (cancelling owner tunnels or removing
         // owner-opened ports is owner-only), even when `share_sites` is true.
-        Method::SiteClose(_) => return forbidden(stream),
+        Method::SiteClose(_) => forbidden(stream),
         Method::SiteHttpStream(mut params) if guest.shares_sites() => {
             let agent = match resolve_target(guest, &params.pane_id, api_tx) {
                 TargetState::Forbidden => return forbidden(stream),
