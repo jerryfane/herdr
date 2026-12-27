@@ -1097,10 +1097,16 @@ fn record_ambiguous_doubt(
     }
 }
 
+/// Poll until `questions[q_idx]` is on screen and `predicate` holds.
+///
+/// `after_advance`: the last key left the previous question. Keys are only
+/// queued, so that question may still be drawn; it then counts as not ready.
+/// Any other wrong question fails at once.
 fn settle_question_raw(
     pane: &mut impl FormPane,
     questions: &[AskQuestion],
     q_idx: usize,
+    after_advance: bool,
     verified_checkboxes: &[Option<bool>],
     predicate: impl Fn(&AgyQuestionView) -> bool,
 ) -> Result<SettleOutcome, ErrorBody> {
@@ -1125,10 +1131,15 @@ fn settle_question_raw(
                 last_err = None;
             }
             PollLocate::WrongQuestion { found, expected } => {
-                return Ok(SettleOutcome::Failed {
-                    err: Some(AgyScreenError::WrongQuestion { found, expected }),
-                    last_screen: Some(screen),
-                });
+                last_err = Some(AgyScreenError::WrongQuestion { found, expected });
+                last_screen = Some(screen);
+                // `found` is 1-based, so it equals `q_idx` for the question before.
+                if !(after_advance && found == q_idx) {
+                    return Ok(SettleOutcome::Failed {
+                        err: last_err,
+                        last_screen,
+                    });
+                }
             }
             PollLocate::NotReady {
                 err,
@@ -1168,13 +1179,22 @@ fn settle_question(
     verified_checkboxes: &[Option<bool>],
     predicate: impl Fn(&AgyQuestionView) -> bool,
 ) -> Result<Result<AgyQuestionView, Option<AgyScreenError>>, ErrorBody> {
-    match settle_question_raw(pane, questions, q_idx, verified_checkboxes, predicate)? {
+    match settle_question_raw(
+        pane,
+        questions,
+        q_idx,
+        false,
+        verified_checkboxes,
+        predicate,
+    )? {
         SettleOutcome::Found(view) => Ok(Ok(view)),
         SettleOutcome::Failed { err, .. } => Ok(Err(err)),
     }
 }
 
-/// Settle on `questions[q_idx]`, auto-dismissing `agy`'s `ProactiveFeedbackModel`
+/// Settle on `questions[q_idx]` before its first key (for every question but the
+/// first, right after the key that left the previous one), auto-dismissing
+/// `agy`'s `ProactiveFeedbackModel`
 /// survey banner with a single `'0'` keypress at most once when it covers the
 /// ask dialog. Never sends `'0'` when write-in is focused, when a wrong
 /// question is visible, or after a previous attempt already sent `'0'`.
@@ -1186,12 +1206,13 @@ fn settle_question_or_dismiss_survey(
     cancel_action: bool,
 ) -> Result<AgyQuestionView, ErrorBody> {
     let total = questions.len();
+    let after_advance = q_idx > 0;
     let action_hint = if cancel_action {
         "cancel it in the terminal"
     } else {
         "answer in the terminal"
     };
-    match settle_question_raw(pane, questions, q_idx, &[], |_| true)? {
+    match settle_question_raw(pane, questions, q_idx, after_advance, &[], |_| true)? {
         SettleOutcome::Found(view) => Ok(view),
         SettleOutcome::Failed {
             err: Some(AgyScreenError::NotFound),
@@ -1202,7 +1223,7 @@ fn settle_question_or_dismiss_survey(
         {
             *survey_dismissed = true;
             pane.send(&Action::Keys(vec!["0"]))?;
-            match settle_question_raw(pane, questions, q_idx, &[], |_| true)? {
+            match settle_question_raw(pane, questions, q_idx, after_advance, &[], |_| true)? {
                 SettleOutcome::Found(view) => Ok(view),
                 SettleOutcome::Failed {
                     err: Some(AgyScreenError::NotFound),
