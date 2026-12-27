@@ -281,6 +281,9 @@ pub struct SessionConfig {
     /// re-checking a missing saved directory (a mount not up yet) before failing. Zero
     /// fails at once.
     pub restore_missing_dir_timeout_ms: u32,
+    /// Send a short reply-formatting hint (plain words, `:::chart` blocks,
+    /// absolute paths) to supported hosted agents at session start. Default: true.
+    pub agent_reply_hint: bool,
 }
 
 impl Default for SessionConfig {
@@ -289,6 +292,7 @@ impl Default for SessionConfig {
             resume_agents_on_restore: true,
             startup_per_agent_delay_ms: 100,
             restore_missing_dir_timeout_ms: 300_000,
+            agent_reply_hint: true,
         }
     }
 }
@@ -2684,15 +2688,18 @@ new_cwd = "~/Projects"
     fn resume_agents_on_restore_defaults_on_and_parses() {
         let default_config = Config::default();
         assert!(default_config.session.resume_agents_on_restore);
+        assert!(default_config.session.agent_reply_hint);
         assert_eq!(default_config.session.startup_per_agent_delay_ms, 100);
 
         let toml = r#"
 [session]
 resume_agents_on_restore = false
+agent_reply_hint = false
 startup_per_agent_delay_ms = 0
 "#;
         let config: Config = toml::from_str(toml).unwrap();
         assert!(!config.session.resume_agents_on_restore);
+        assert!(!config.session.agent_reply_hint);
         assert_eq!(config.session.startup_per_agent_delay_ms, 0);
     }
 

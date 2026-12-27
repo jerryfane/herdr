@@ -549,7 +549,7 @@ fn install_pi_writes_embedded_asset_to_pi_extensions_dir() {
     let content = fs::read_to_string(&path).unwrap();
 
     assert_eq!(path, ext_dir.join(PI_EXTENSION_INSTALL_NAME));
-    assert_eq!(content, PI_EXTENSION_ASSET);
+    assert_eq!(content, rendered_pi_extension_asset());
 
     std::env::remove_var("HOME");
     let _ = fs::remove_dir_all(base);
@@ -629,7 +629,7 @@ fn install_omp_writes_embedded_asset_to_omp_extensions_dir() {
         ext_dir.join(OMP_EXTENSION_INSTALL_NAME)
     );
     assert!(!installed.removed_legacy_pi_extension);
-    assert_eq!(content, OMP_EXTENSION_ASSET);
+    assert_eq!(content, rendered_omp_extension_asset());
 
     std::env::remove_var("HOME");
     let _ = fs::remove_dir_all(base);
@@ -962,7 +962,7 @@ fn install_claude_writes_hook_and_updates_settings() {
         installed.hook_path,
         claude_dir.join("hooks").join(CLAUDE_HOOK_INSTALL_NAME)
     );
-    assert_eq!(hook_content, CLAUDE_HOOK_ASSET);
+    assert_eq!(hook_content, rendered_claude_hook_asset());
     assert!(settings["permissions"]["allow"].is_array());
     assert_eq!(
         settings["hooks"]["SessionStart"][0]["matcher"],
@@ -1137,7 +1137,7 @@ fn claude_v9_integration_status_is_outdated_until_reinstalled() {
 
     assert_eq!(claude.path, hook_path);
     assert_eq!(claude.installed_version, Some(9));
-    assert_eq!(claude.expected_version, 11);
+    assert_eq!(claude.expected_version, CLAUDE_INTEGRATION_VERSION);
     assert_eq!(claude.state, IntegrationStatusKind::Outdated);
 
     install_claude().unwrap();
@@ -1176,7 +1176,7 @@ fn claude_v2_integration_status_is_outdated() {
 
     assert_eq!(claude.path, hook_path);
     assert_eq!(claude.installed_version, Some(2));
-    assert_eq!(claude.expected_version, 11);
+    assert_eq!(claude.expected_version, CLAUDE_INTEGRATION_VERSION);
     assert_eq!(claude.state, IntegrationStatusKind::Outdated);
 
     std::env::remove_var("HOME");
@@ -1461,7 +1461,7 @@ fn install_codex_writes_hook_and_updates_hooks_and_config() {
     assert_eq!(installed.hook_path, codex_dir.join(CODEX_HOOK_INSTALL_NAME));
     assert_eq!(installed.hooks_path, codex_dir.join("hooks.json"));
     assert_eq!(installed.config_path, codex_dir.join("config.toml"));
-    assert_eq!(hook_content, CODEX_HOOK_ASSET);
+    assert_eq!(hook_content, rendered_codex_hook_asset());
     assert!(hooks["hooks"]["SessionStart"][0]["hooks"][0]["command"]
         .as_str()
         .unwrap()
@@ -5160,7 +5160,7 @@ fn install_antigravity_cli_writes_hook_and_updates_hooks_json() {
     assert_eq!(installed.hooks_path, agy_dir.join("hooks.json"));
     assert_eq!(
         fs::read_to_string(&installed.hook_path).unwrap(),
-        ANTIGRAVITY_CLI_HOOK_ASSET
+        rendered_antigravity_cli_hook_asset()
     );
 
     let hooks_file: Value =
@@ -5634,8 +5634,8 @@ fn antigravity_cli_v5_install_is_outdated_until_reinstalled() {
     fs::create_dir_all(&hook_dir).unwrap();
     fs::write(
         hook_dir.join(ANTIGRAVITY_CLI_HOOK_INSTALL_NAME),
-        ANTIGRAVITY_CLI_HOOK_ASSET
-            .replace("HERDR_INTEGRATION_VERSION=6", "HERDR_INTEGRATION_VERSION=5"),
+        rendered_antigravity_cli_hook_asset()
+            .replace("HERDR_INTEGRATION_VERSION=7", "HERDR_INTEGRATION_VERSION=5"),
     )
     .unwrap();
     std::env::set_var(ANTIGRAVITY_CLI_CONFIG_DIR_ENV_VAR, &agy_dir);
@@ -5649,7 +5649,10 @@ fn antigravity_cli_v5_install_is_outdated_until_reinstalled() {
     let outdated = status();
     assert_eq!(outdated.state, IntegrationStatusKind::Outdated);
     assert_eq!(outdated.installed_version, Some(5));
-    assert_eq!(outdated.expected_version, 6);
+    assert_eq!(
+        outdated.expected_version,
+        ANTIGRAVITY_CLI_INTEGRATION_VERSION
+    );
 
     install_antigravity_cli().unwrap();
     assert_eq!(status().state, IntegrationStatusKind::Current);
@@ -5926,5 +5929,276 @@ fn grok_dir_honors_grok_home_after_config_dir_seam() {
 
     std::env::remove_var(GROK_HOME_ENV_VAR);
     clear_integration_path_env();
+    let _ = fs::remove_dir_all(base);
+}
+
+#[test]
+fn rendered_reply_hint_assets_embed_single_source_without_placeholder() {
+    let full = serde_json::to_string(&reply_hint::full_hint()).unwrap();
+    let omp = serde_json::to_string(&reply_hint::omp_hint()).unwrap();
+
+    for (name, rendered, expected) in [
+        ("pi", rendered_pi_extension_asset(), full.as_str()),
+        ("omp", rendered_omp_extension_asset(), omp.as_str()),
+        ("claude", rendered_claude_hook_asset(), full.as_str()),
+        ("codex", rendered_codex_hook_asset(), full.as_str()),
+        (
+            "antigravity_cli",
+            rendered_antigravity_cli_hook_asset(),
+            full.as_str(),
+        ),
+    ] {
+        assert!(
+            !rendered.contains(reply_hint::REPLY_HINT_PLACEHOLDER),
+            "{name} asset still has an unrendered reply hint placeholder"
+        );
+        assert!(
+            rendered.contains(expected),
+            "{name} asset did not embed the expected single-source reply hint"
+        );
+    }
+}
+
+#[test]
+fn apply_pane_base_env_reflects_agent_reply_hint_toggle() {
+    let _lock = integration_env_lock();
+    let prev = env::agent_reply_hint_enabled();
+
+    set_agent_reply_hint_enabled(true);
+    let mut cmd_on = portable_pty::CommandBuilder::new("sh");
+    apply_pane_base_env(&mut cmd_on);
+    assert_eq!(
+        cmd_on.get_env(env::HERDR_REPLY_HINT_ENV_VAR),
+        Some(std::ffi::OsStr::new("1"))
+    );
+
+    set_agent_reply_hint_enabled(false);
+    let mut cmd_off = portable_pty::CommandBuilder::new("sh");
+    apply_pane_base_env(&mut cmd_off);
+    assert_eq!(
+        cmd_off.get_env(env::HERDR_REPLY_HINT_ENV_VAR),
+        Some(std::ffi::OsStr::new("0"))
+    );
+
+    set_agent_reply_hint_enabled(prev);
+}
+
+#[cfg(unix)]
+#[test]
+fn claude_codex_and_antigravity_hooks_emit_reply_hint_only_when_hosted_and_enabled() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc;
+
+    let _lock = integration_env_lock();
+    let base = unique_base();
+    fs::create_dir_all(&base).unwrap();
+    let sock_path = base.join("herdr.sock");
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    listener.set_nonblocking(false).unwrap();
+
+    let (tx, rx) = mpsc::channel::<Value>();
+    let server_sock = sock_path.clone();
+    let server = std::thread::spawn(move || {
+        let mut accepted = 0usize;
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let mut line = String::new();
+            let mut reader = BufReader::new(&stream);
+            if reader.read_line(&mut line).is_ok() && !line.trim().is_empty() {
+                if let Ok(req) = serde_json::from_str::<Value>(&line) {
+                    if req.get("method").and_then(Value::as_str) == Some("shutdown") {
+                        let _ = stream.write_all(b"{}\n");
+                        break;
+                    }
+                    let _ = tx.send(req);
+                }
+            }
+            let _ = stream.write_all(b"{}\n");
+            accepted += 1;
+            if accepted > 20 {
+                break;
+            }
+        }
+    });
+
+    let write_hook = |name: &str, body: String| -> PathBuf {
+        let path = base.join(name);
+        fs::write(&path, body).unwrap();
+        make_executable(&path).unwrap();
+        path
+    };
+
+    let claude_hook = write_hook("claude.sh", rendered_claude_hook_asset());
+    let codex_hook = write_hook("codex.sh", rendered_codex_hook_asset());
+    let agy_hook = write_hook("agy.sh", rendered_antigravity_cli_hook_asset());
+
+    let run_hook =
+        |hook: &Path, action: &str, payload: &str, extra_env: &[(&str, &str)], hosted: bool| {
+            let mut cmd = Command::new(hook);
+            cmd.arg(action)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .env_remove("HERDR_ENV")
+                .env_remove("HERDR_SOCKET_PATH")
+                .env_remove("HERDR_PANE_ID")
+                .env_remove("HERDR_REPLY_HINT")
+                .env_remove("CURSOR_VERSION")
+                .env_remove("CODEX_THREAD_ID")
+                .env_remove("CLAUDE_CODE_ENTRYPOINT");
+            if hosted {
+                cmd.env("HERDR_ENV", "1")
+                    .env("HERDR_SOCKET_PATH", &sock_path)
+                    .env("HERDR_PANE_ID", "w1:p1");
+            }
+            for (k, v) in extra_env {
+                cmd.env(k, v);
+            }
+            let mut child = cmd.spawn().unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(payload.as_bytes())
+                .unwrap();
+            let output = child.wait_with_output().unwrap();
+            assert!(
+                output.status.success(),
+                "hook {} failed: {}",
+                hook.display(),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap()
+        };
+
+    let expected_full = reply_hint::full_hint();
+
+    // 1. Claude Code: hosted + enabled -> emits additionalContext AND reports session.
+    let claude_payload = r#"{"hook_event_name":"SessionStart","session_id":"sess-c1","transcript_path":"/tmp/c1.jsonl","source":"startup"}"#;
+    let out = run_hook(&claude_hook, "session", claude_payload, &[], true);
+    let parsed: Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(
+        parsed["hookSpecificOutput"]["hookEventName"],
+        "SessionStart"
+    );
+    assert_eq!(
+        parsed["hookSpecificOutput"]["additionalContext"],
+        expected_full
+    );
+    let report = rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+    assert_eq!(report["method"], "pane.report_agent_session");
+    assert_eq!(report["params"]["agent"], "claude");
+
+    // Claude Code: disabled -> no hint, session still reported.
+    let out_off = run_hook(
+        &claude_hook,
+        "session",
+        claude_payload,
+        &[("HERDR_REPLY_HINT", "0")],
+        true,
+    );
+    assert!(out_off.trim().is_empty());
+    let report_off = rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+    assert_eq!(report_off["params"]["agent_session_id"], "sess-c1");
+
+    // Claude Code: outside Herdr -> no hint, no report.
+    let out_ext = run_hook(&claude_hook, "session", claude_payload, &[], false);
+    assert!(out_ext.trim().is_empty());
+
+    // Claude Code: headless SDK helper -> no hint, session still reported.
+    let out_sdk = run_hook(
+        &claude_hook,
+        "session",
+        claude_payload,
+        &[("CLAUDE_CODE_ENTRYPOINT", "sdk-cli")],
+        true,
+    );
+    assert!(out_sdk.trim().is_empty());
+    let _ = rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+
+    // 2. Codex: hosted + enabled -> emits additionalContext AND reports session.
+    let codex_payload = r#"{"hook_event_name":"SessionStart","session_id":"sess-x1","transcript_path":"/tmp/x1.jsonl","source":"startup"}"#;
+    let out = run_hook(&codex_hook, "session", codex_payload, &[], true);
+    let parsed: Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(
+        parsed["hookSpecificOutput"]["hookEventName"],
+        "SessionStart"
+    );
+    assert_eq!(
+        parsed["hookSpecificOutput"]["additionalContext"],
+        expected_full
+    );
+    let report = rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+    assert_eq!(report["method"], "pane.report_agent_session");
+    assert_eq!(report["params"]["agent"], "codex");
+
+    // Codex: disabled -> no hint, session still reported.
+    let out_off = run_hook(
+        &codex_hook,
+        "session",
+        codex_payload,
+        &[("HERDR_REPLY_HINT", "0")],
+        true,
+    );
+    assert!(out_off.trim().is_empty());
+    let _ = rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+
+    // Codex: outside Herdr -> no hint.
+    let out_ext = run_hook(&codex_hook, "session", codex_payload, &[], false);
+    assert!(out_ext.trim().is_empty());
+
+    // 3. Antigravity CLI: SessionStart -> emits injectSteps; PreInvocation -> `{}`.
+    let agy_payload = r#"{"conversationId":"conv-a1","transcriptPath":"/tmp/a1.jsonl"}"#;
+    let out = run_hook(&agy_hook, "session_start", agy_payload, &[], true);
+    let parsed: Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(
+        parsed["injectSteps"][0]["systemMessage"]["systemMessage"],
+        expected_full
+    );
+
+    // Antigravity CLI: disabled -> `{}`.
+    let out_off = run_hook(
+        &agy_hook,
+        "session_start",
+        agy_payload,
+        &[("HERDR_REPLY_HINT", "0")],
+        true,
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(out_off.trim()).unwrap(),
+        json!({})
+    );
+
+    // Antigravity CLI: outside Herdr -> `{}`.
+    let out_ext = run_hook(&agy_hook, "session_start", agy_payload, &[], false);
+    assert_eq!(
+        serde_json::from_str::<Value>(out_ext.trim()).unwrap(),
+        json!({})
+    );
+
+    // Antigravity CLI: subagent -> `{}`.
+    let agy_subagent = r#"{"conversationId":"conv-child","rootConversationId":"conv-root"}"#;
+    let out_sub = run_hook(&agy_hook, "session_start", agy_subagent, &[], true);
+    assert_eq!(
+        serde_json::from_str::<Value>(out_sub.trim()).unwrap(),
+        json!({})
+    );
+
+    // Antigravity CLI: PreInvocation (`session`) -> `{}` + reports session.
+    let out_pre = run_hook(&agy_hook, "session", agy_payload, &[], true);
+    assert_eq!(
+        serde_json::from_str::<Value>(out_pre.trim()).unwrap(),
+        json!({})
+    );
+    let report = rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+    assert_eq!(report["params"]["agent"], "agy");
+
+    // Shut down mock server cleanly.
+    if let Ok(mut client) = std::os::unix::net::UnixStream::connect(&server_sock) {
+        let _ = client.write_all(b"{\"method\":\"shutdown\"}\n");
+    }
+    let _ = server.join();
     let _ = fs::remove_dir_all(base);
 }

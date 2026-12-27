@@ -13,6 +13,7 @@ const originalEnvironment = {
   HERDR_OMP_IDLE_DEBOUNCE_MS: process.env.HERDR_OMP_IDLE_DEBOUNCE_MS,
   HERDR_OMP_JOB_REFRESH_MS: process.env.HERDR_OMP_JOB_REFRESH_MS,
   HERDR_PANE_ID: process.env.HERDR_PANE_ID,
+  HERDR_REPLY_HINT: process.env.HERDR_REPLY_HINT,
   HERDR_SOCKET_PATH: process.env.HERDR_SOCKET_PATH,
   OMPCODE: process.env.OMPCODE,
 };
@@ -92,6 +93,7 @@ function createExtensionHarness() {
 function configureIntegrationEnvironment(recordingSocketPath: string) {
   // Tests may run inside an OMP shell; nested-session cases opt in explicitly.
   delete process.env.OMPCODE;
+  delete process.env.HERDR_REPLY_HINT;
   process.env.HERDR_ENV = "1";
   process.env.HERDR_SOCKET_PATH = recordingSocketPath;
   process.env.HERDR_PANE_ID = "test:p1";
@@ -1230,6 +1232,103 @@ test("Pi retries working state after an unanswered socket attempt", async () => 
   expect(attemptedRequests.length).toBeGreaterThanOrEqual(2);
   expect(attemptedRequests[1]).toEqual(attemptedRequests[0]);
   expect(reportedWorking()).toBe(true);
+});
+
+test("OMP appends only the delta reply hint stably in before_agent_start without mutating base prompt", async () => {
+  const requests = await startRecordingServer("omp-reply-hint");
+  const { handlers, pi } = createExtensionHarness();
+  const { default: register } = await importFresh("./omp/herdr-agent-state.ts");
+  register(pi);
+
+  const ctx = piContext(() => true);
+  await handlers.get("session_start")?.({}, ctx);
+
+  const basePrompt = ["base-system-prompt", "project-context"];
+  const first = handlers.get("before_agent_start")?.({ systemPrompt: basePrompt }, ctx) as
+    | { systemPrompt?: string[] }
+    | undefined;
+  const second = handlers.get("before_agent_start")?.({ systemPrompt: basePrompt }, ctx) as
+    | { systemPrompt?: string[] }
+    | undefined;
+
+  expect(basePrompt).toEqual(["base-system-prompt", "project-context"]);
+  expect(first?.systemPrompt).toBeDefined();
+  expect(first?.systemPrompt?.slice(0, 2)).toEqual(basePrompt);
+  expect(first?.systemPrompt).toEqual(second?.systemPrompt);
+
+  const hint = first?.systemPrompt?.[2] ?? "";
+  expect(hint).toContain(":::chart ");
+  expect(hint).toContain("absolute paths");
+  expect(hint).not.toContain(":::stats");
+  expect(hint).not.toContain(":::steps");
+  expect(hint).not.toContain(":::tree");
+
+  // Deduplicates when already appended.
+  const duplicate = handlers.get("before_agent_start")?.(
+    { systemPrompt: first?.systemPrompt },
+    ctx,
+  );
+  expect(duplicate).toBeUndefined();
+
+  // State reporting still works unchanged.
+  await waitFor(() => requestStates(requests).includes("idle"));
+});
+
+test("Pi appends the full reply hint in before_agent_start and stays silent when disabled or headless", async () => {
+  const requests = await startRecordingServer("pi-reply-hint");
+  const { handlers, pi } = createExtensionHarness();
+  const { default: register } = await importFresh("./pi/herdr-agent-state.ts");
+  register(pi);
+
+  const ctx = piContext(() => true);
+  await handlers.get("session_start")?.({}, ctx);
+
+  const result = handlers.get("before_agent_start")?.({ systemPrompt: "base-pi-prompt" }, ctx) as
+    | { systemPrompt?: string }
+    | undefined;
+  expect(result?.systemPrompt).toStartWith("base-pi-prompt\n\n");
+  expect(result?.systemPrompt).toContain(":::chart ");
+  expect(result?.systemPrompt).toContain(":::stats");
+  expect(result?.systemPrompt).toContain(":::steps");
+  expect(result?.systemPrompt).toContain(":::tree");
+
+  // Disabled via config env var: hint suppressed, state reporting still works.
+  process.env.HERDR_REPLY_HINT = "0";
+  expect(handlers.get("before_agent_start")?.({ systemPrompt: "base-pi-prompt" }, ctx)).toBeUndefined();
+
+  // Headless RPC mode: hint suppressed.
+  delete process.env.HERDR_REPLY_HINT;
+  const rpcCtx = { ...ctx, mode: "rpc" };
+  expect(handlers.get("before_agent_start")?.({ systemPrompt: "base-pi-prompt" }, rpcCtx)).toBeUndefined();
+
+  await waitFor(() => requestStates(requests).includes("idle"));
+});
+
+test("OMP suppresses reply hint when disabled via HERDR_REPLY_HINT=0 or headless or outside Herdr", async () => {
+  const requests = await startRecordingServer("omp-reply-hint-off");
+  process.env.HERDR_REPLY_HINT = "0";
+  const { handlers, pi } = createExtensionHarness();
+  const { default: register } = await importFresh("./omp/herdr-agent-state.ts");
+  register(pi);
+
+  const ctx = piContext(() => true);
+  await handlers.get("session_start")?.({}, ctx);
+  expect(handlers.get("before_agent_start")?.({ systemPrompt: ["base"] }, ctx)).toBeUndefined();
+  await waitFor(() => requestStates(requests).includes("idle"));
+
+  // Headless (hasUI: false)
+  delete process.env.HERDR_REPLY_HINT;
+  const headlessCtx = { ...ctx, hasUI: false };
+  expect(
+    handlers.get("before_agent_start")?.({ systemPrompt: ["base"] }, headlessCtx),
+  ).toBeUndefined();
+
+  // Outside Herdr
+  delete process.env.HERDR_ENV;
+  const outside = createExtensionHarness();
+  const { default: registerOutside } = await importFresh("./omp/herdr-agent-state.ts");
+  registerOutside(outside.pi);
+  expect(outside.handlers.has("before_agent_start")).toBe(false);
 });
 
 function completionHandlers(handlers: Map<string, Handler>): string[] {

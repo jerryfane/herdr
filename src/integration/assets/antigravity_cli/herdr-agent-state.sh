@@ -3,28 +3,34 @@
 # managed by herdr; reinstalling or updating the integration overwrites this file.
 # add custom hooks beside this file instead of editing it.
 # HERDR_INTEGRATION_ID=antigravity_cli
-# HERDR_INTEGRATION_VERSION=6
+# HERDR_INTEGRATION_VERSION=7
 
-# Session-only: this hook reports the Antigravity conversation, and the command
-# that resumes it, so Herdr can resume the pane. Lifecycle state comes from
-# Herdr's screen detection.
+# Session-only: `PreInvocation` reports the Antigravity conversation and the
+# command that resumes it so Herdr can resume the pane; `SessionStart` injects
+# the short reply-formatting hint once at the start of a new hosted session.
+# Lifecycle state comes from Herdr's screen detection.
 
 set -eu
 
-# Antigravity CLI expects a JSON object on stdout and this hook never injects
-# anything, so every exit path emits an empty object.
+# Antigravity CLI expects a JSON object on stdout, so every no-op exit path
+# emits an empty object.
 emit_and_exit() {
   printf '{}\n'
   exit 0
 }
 
-[ "${1:-}" = "session" ] || emit_and_exit
+action="${1:-}"
+script_dir="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+case "$action" in
+  session|session_start) ;;
+  *) emit_and_exit ;;
+esac
 [ "${HERDR_ENV:-}" = "1" ] || emit_and_exit
 [ -n "${HERDR_SOCKET_PATH:-}" ] || emit_and_exit
 [ -n "${HERDR_PANE_ID:-}" ] || emit_and_exit
 command -v python3 >/dev/null 2>&1 || emit_and_exit
 
-python3 -c '
+HERDR_ACTION="$action" HERDR_SCRIPT_DIR="$script_dir" python3 -c '
 import ctypes
 import json
 import os
@@ -50,13 +56,17 @@ SAFE_VALUE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@+=-]*\Z")
 AGY_NAMES = {"agy", "agy.exe"}
 INTERPRETERS = re.compile(r"(node|bun|deno|python3?|sh|bash|zsh)(\.exe)?\Z")
 
+def noop():
+    print("{}")
+    raise SystemExit(0)
+
 try:
     payload = json.load(sys.stdin)
 except Exception:
-    raise SystemExit(0)
+    noop()
 
 if not isinstance(payload, dict):
-    raise SystemExit(0)
+    noop()
 
 def text(name):
     value = payload.get(name)
@@ -118,8 +128,8 @@ def agy_args(argv):
         return argv[2:]
     return None
 
-# The session flags of the running agy, or None when its argv cannot be found.
-def launch_flags():
+# The raw args of the running agy, or None when its argv cannot be found.
+def launch_agy_args():
     pid = os.getppid()
     for _ in range(8):
         if pid <= 1:
@@ -129,11 +139,42 @@ def launch_flags():
             return None
         args = agy_args(argv)
         if args is not None:
-            return session_flags(args)
+            return args
         if parent is None:
             return None
         pid = parent
     return None
+
+# The session flags of the running agy, or None when its argv cannot be found.
+def launch_flags():
+    args = launch_agy_args()
+    return None if args is None else session_flags(args)
+
+def is_headless_agy():
+    args = launch_agy_args()
+    if not args:
+        return False
+    for arg in args:
+        if arg in ("-", "--") or not arg.startswith("-"):
+            break
+        name = arg.lstrip("-").partition("=")[0]
+        if name in ("p", "print", "prompt"):
+            return True
+    return False
+
+def resolve_reply_hint():
+    hint = "__HERDR_REPLY_HINT_JSON__"
+    if hint != "__HERDR_REPLY_HINT_" + "JSON__":
+        return hint
+    script_dir = os.environ.get("HERDR_SCRIPT_DIR") or ""
+    if not script_dir:
+        return ""
+    try:
+        with open(os.path.join(script_dir, "..", "reply-hint.json"), encoding="utf-8") as handle:
+            data = json.load(handle)
+        return data["common"] + "\n" + data["extra"]
+    except Exception:
+        return ""
 
 def session_flags(args):
     # Go flag syntax: one or two dashes, `--name=value` or `--name value`,
@@ -163,7 +204,7 @@ def session_flags(args):
 
 session_id = text("conversationId")
 if session_id is None:
-    raise SystemExit(0)
+    noop()
 
 # A subagent runs inside the same agy process, so its invocations run this hook
 # too, with its own conversationId and the pane'"'"'s conversation as
@@ -171,7 +212,19 @@ if session_id is None:
 # the one to resume.
 root_id = text("rootConversationId")
 if root_id is not None and root_id != session_id:
-    raise SystemExit(0)
+    noop()
+
+if os.environ.get("HERDR_ACTION") == "session_start":
+    if os.environ.get("HERDR_REPLY_HINT") != "0" and not is_headless_agy():
+        reply_hint = resolve_reply_hint()
+        if reply_hint:
+            print(json.dumps({
+                "injectSteps": [
+                    {"systemMessage": {"systemMessage": reply_hint}},
+                ],
+            }))
+            raise SystemExit(0)
+    noop()
 
 seq = time.time_ns()
 params = {
@@ -215,6 +268,5 @@ try:
         client.recv(4096)
 except Exception:
     pass
-' 2>/dev/null || true
-
-emit_and_exit
+print("{}")
+' 2>/dev/null || emit_and_exit
