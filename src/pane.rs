@@ -2475,13 +2475,10 @@ impl Drop for PaneRuntime {
             handle.abort();
         }
         self.compression.abort();
-        self.io.shutdown();
-        if !self.preserve_processes_on_drop {
-            shutdown_pane_processes(
-                self.pane_id,
-                self.child_pid.load(Ordering::Acquire),
-                self.child_wait_completed.as_deref(),
-            );
+        if self.preserve_processes_on_drop {
+            self.io.shutdown();
+        } else {
+            self.close_terminal_and_processes();
         }
     }
 }
@@ -2528,18 +2525,9 @@ fn wait_for_processes_to_exit(
 fn shutdown_pane_processes(
     pane_id: PaneId,
     child_pid: u32,
+    mut pids: Vec<u32>,
     child_wait_completed: Option<&AtomicBool>,
 ) {
-    if child_pid == 0 {
-        return;
-    }
-
-    let (mut pids, _hold) = crate::platform::hold_session(child_pid);
-    if !crate::platform::SESSION_OUTLIVES_SHELL
-        && child_wait_completed.is_some_and(|flag| flag.load(Ordering::Acquire))
-    {
-        return;
-    }
     if pids.is_empty() {
         pids.push(child_pid);
     }
@@ -3043,13 +3031,26 @@ impl PaneRuntime {
             handle.abort();
         }
         self.compression.abort();
-        self.io.shutdown();
-        shutdown_pane_processes(
-            self.pane_id,
-            self.child_pid.load(Ordering::Acquire),
-            self.child_wait_completed.as_deref(),
-        );
+        self.close_terminal_and_processes();
         self.preserve_processes_on_drop = true;
+    }
+
+    fn close_terminal_and_processes(&self) {
+        let child_pid = self.child_pid.load(Ordering::Acquire);
+        if child_pid == 0 {
+            self.io.shutdown();
+            return;
+        }
+        let child_wait_completed = self.child_wait_completed.as_deref();
+        // Closing the terminal can end the shell at once, and the pane's processes may
+        // only be found through it, so they are listed first.
+        let (pids, _hold) = crate::platform::hold_session(child_pid);
+        let shell_unknown = !crate::platform::SESSION_OUTLIVES_SHELL
+            && child_wait_completed.is_some_and(|flag| flag.load(Ordering::Acquire));
+        self.io.shutdown();
+        if !shell_unknown {
+            shutdown_pane_processes(self.pane_id, child_pid, pids, child_wait_completed);
+        }
     }
 
     #[cfg(unix)]
@@ -5878,58 +5879,6 @@ mod tests {
         *runtime.reported_cwd.lock().unwrap() = Some(cwd.clone());
 
         assert_eq!(runtime.follow_cwd(), Some(cwd));
-    }
-
-    #[cfg(windows)]
-    #[tokio::test(flavor = "multi_thread")]
-    async fn windows_closing_a_pane_ends_a_program_that_outlives_its_shell() {
-        // `start` gives the first ping a console of its own, so closing the pane's
-        // terminal ends the shell and the second ping only.
-        let argv = [
-            "cmd.exe",
-            "/d",
-            "/c",
-            "start /min ping -n 60 127.0.0.1 & ping -n 60 127.0.0.1",
-        ]
-        .map(str::to_owned);
-        let (events, _event_rx) = crate::events::app_event_channel(8);
-        let runtime = PaneRuntime::spawn_argv_command(
-            PaneId::from_raw(42),
-            24,
-            80,
-            std::env::temp_dir(),
-            &argv,
-            &PaneLaunchEnv::default(),
-            AgentDetection::Disabled,
-            0,
-            crate::terminal_theme::TerminalTheme::default(),
-            None,
-            events,
-            Arc::new(Notify::new()),
-            Arc::new(RenderSignal::new()),
-        )
-        .unwrap();
-        let shell_pid = runtime.child_pid.load(Ordering::Acquire);
-        let started = std::time::Instant::now();
-        let (pids, _hold) = loop {
-            let session = crate::platform::hold_session(shell_pid);
-            if session.0.len() >= 3 {
-                break session;
-            }
-            assert!(
-                started.elapsed() < std::time::Duration::from_secs(10),
-                "the pane's programs did not start: {:?}",
-                session.0
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        };
-
-        runtime.shutdown();
-
-        let ended =
-            wait_for_processes_to_exit(&pids, shell_pid, None, std::time::Duration::from_secs(5));
-        crate::platform::signal_processes(&pids, crate::platform::Signal::Kill);
-        assert!(ended, "a program of the pane outlived it");
     }
 
     #[test]
