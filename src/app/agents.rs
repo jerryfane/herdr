@@ -638,7 +638,7 @@ impl App {
             None
         } else {
             let record = &self.state.archived_agents[index];
-            let Some(persisted) = crate::agent_resume::session_ref_from_snapshot(
+            let Some(mut persisted) = crate::agent_resume::session_ref_from_snapshot(
                 &record.agent_session.source,
                 &record.agent_session.agent,
                 record.agent_session.kind,
@@ -646,6 +646,23 @@ impl App {
             ) else {
                 return Err(AgentUnarchiveError::NoResumablePlan);
             };
+            if persisted.session_ref.kind == crate::agent_resume::AgentSessionRefKind::Path
+                && crate::detect::parse_agent_label(&record.agent_session.agent)
+                    == Some(crate::detect::Agent::Omp)
+            {
+                if let crate::agent_transcript::omp_path::OmpSessionPathResolution::Relocated(
+                    new_path,
+                ) = crate::agent_transcript::omp_path::resolve_omp_session_path(
+                    std::path::Path::new(&persisted.session_ref.value),
+                ) {
+                    if let Some(new_ref) = new_path
+                        .to_str()
+                        .and_then(crate::agent_resume::AgentSessionRef::path)
+                    {
+                        persisted.session_ref = new_ref;
+                    }
+                }
+            }
             let Some(plan) = crate::agent_resume::plan(
                 &record.agent_session.source,
                 &record.agent_session.agent,

@@ -1816,7 +1816,8 @@ impl AppState {
             // before delegating ordinary state events to this pure state layer.
             AppEvent::AgentSessionTransferPrepared { .. }
             | AppEvent::AgentSessionTransferCutoverVerified { .. }
-            | AppEvent::AgentSessionTransferRuntimeVerified { .. } => Vec::new(),
+            | AppEvent::AgentSessionTransferRuntimeVerified { .. }
+            | AppEvent::OmpSessionPathRelocated { .. } => Vec::new(),
         }
     }
 
