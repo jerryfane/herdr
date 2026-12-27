@@ -4,9 +4,11 @@
 //!
 //! The file is a tree (`id`/`parentId`); only the active branch, the parent
 //! chain of the newest entry, is shown. A per-file index (see `index`) keeps
-//! one small record per entry so a page reads only the lines it renders.
+//! one small record per entry so a page reads only the lines it renders. What
+//! omp moved out of the file continues it at its top (see `archive`).
 
 pub(crate) mod agy;
+mod archive;
 pub(crate) mod ask_form;
 pub(crate) mod background_work;
 mod ci_checks;
@@ -30,6 +32,7 @@ mod subagents;
 pub(crate) mod tests;
 pub(crate) mod topics;
 
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -44,7 +47,8 @@ use crate::api::schema::{
     TranscriptRelayDirection, TranscriptReview, TranscriptStepStatus, TranscriptSubagent,
     TranscriptTurnStatus, TranscriptWorking,
 };
-use index::{read_line, Kind, SessionIndex};
+use archive::{Archive, ARCHIVED};
+use index::{read_line, Kind, Record, SessionIndex};
 use normalize::{
     AssistantLine, CompactionLine, NoteLine, RefusalLine, ResultLine, StampLine, SuggestionLine,
     SuggestionStateLine, UserLine, SUMMARY_TEXT,
@@ -294,13 +298,47 @@ fn with_index<T>(
     path: &Path,
     read: impl FnOnce(&View<'_>) -> Result<T, TranscriptError>,
 ) -> Result<T, TranscriptError> {
-    with_index_relaying(path, Relays::None, read)
+    with_index_relaying(path, &Relays::None, read)
+}
+
+/// Entries of a `before` page, and the cursor of the page above it.
+type BeforeWindow = (Vec<TranscriptEntry>, Option<String>);
+
+/// What a read of a conversation came to.
+enum Reach<T> {
+    Done(T),
+    /// It goes on in this archive part, which is not indexed yet.
+    Part(u32),
+}
+
+/// [`with_index_relaying`] for a read that may reach what omp archived out of
+/// `path`: `read` runs again with each part it asks for. Parts are indexed
+/// without holding `path`'s own index, so its live readers never wait.
+fn with_history<T>(
+    path: &Path,
+    relays: &Relays,
+    read: impl Fn(&View<'_>, Option<&Archive>) -> Result<Reach<T>, TranscriptError>,
+) -> Result<T, TranscriptError> {
+    let first = match with_index_relaying(path, relays, |view| read(view, None))? {
+        Reach::Done(done) => return Ok(done),
+        Reach::Part(part) => part,
+    };
+    archive::with_archive(path, |archive| {
+        let mut part = first;
+        loop {
+            archive.load(part);
+            match with_index_relaying(path, relays, |view| read(view, Some(archive)))? {
+                Reach::Done(done) => return Ok(done),
+                Reach::Part(next) => part = next,
+            }
+        }
+    })
 }
 
 /// [`with_index`] for a page that shows the handovers `relays` recognises.
 fn with_index_relaying<T>(
     path: &Path,
-    relays: Relays,
+    relays: &Relays,
     read: impl FnOnce(&View<'_>) -> Result<T, TranscriptError>,
 ) -> Result<T, TranscriptError> {
     let index = cached_index(path);
@@ -320,6 +358,8 @@ fn with_index_relaying<T>(
         branch: index.branch(),
         file: Mutex::new(file),
         relays,
+        older: None,
+        archived_from: OnceCell::new(),
     };
     read(&view)
 }
@@ -335,7 +375,9 @@ fn with_fresh_index<T>(
         index: &index,
         branch: index.branch(),
         file: Mutex::new(file),
-        relays: Relays::None,
+        relays: &Relays::None,
+        older: None,
+        archived_from: OnceCell::new(),
     };
     read(&view)
 }
@@ -446,11 +488,15 @@ pub(crate) fn contains_reply_image(
         ResolvedScope::Review { session, run_id } => {
             gitmoot_reviews::review_contains_reply_image(&session, run_id, target_path)
         }
-        ResolvedScope::Subagent { child_session } => with_index(&child_session, |view| {
-            view.contains_reply_image(target_path)
-        }),
+        ResolvedScope::Subagent { child_session } => {
+            with_history(&child_session, &Relays::None, |view, archive| {
+                view.history_contains_reply_image(target_path, archive)
+            })
+        }
         ResolvedScope::Session { session, .. } => {
-            match with_index(&session, |view| view.contains_reply_image(target_path)) {
+            match with_history(&session, &Relays::None, |view, archive| {
+                view.history_contains_reply_image(target_path, archive)
+            }) {
                 Err(TranscriptError::Unavailable(error)) if not_written_yet(&session, &error) => {
                     Ok(false)
                 }
@@ -479,7 +525,9 @@ fn read_page_uncounted(path: &Path, request: &PageRequest) -> Result<Page, Trans
             gitmoot_reviews::review_page(&session, run_id, request, limit)
         }
         ResolvedScope::Subagent { child_session } => {
-            with_index(&child_session, |view| view.page(request, limit, &[]))
+            with_history(&child_session, &Relays::None, |view, archive| {
+                view.history_page(request, limit, &[], archive)
+            })
         }
         ResolvedScope::Session { session, is_topic } => {
             let brokered_prompts = if is_topic {
@@ -495,8 +543,8 @@ fn read_page_uncounted(path: &Path, request: &PageRequest) -> Result<Page, Trans
                 (Some(titles), true) => Relays::IntoTopic(titles),
                 (Some(titles), false) => Relays::IntoInbox(titles),
             };
-            match with_index_relaying(&session, relays, |view| {
-                view.page(request, limit, brokered_prompts)
+            match with_history(&session, &relays, |view, archive| {
+                view.history_page(request, limit, brokered_prompts, archive)
             }) {
                 Err(TranscriptError::Unavailable(error)) if not_written_yet(&session, &error) => {
                     unwritten_page(&session, request)
@@ -907,7 +955,19 @@ struct View<'a> {
     /// Visible active branch: record indices, root first.
     branch: &'a [u32],
     file: Mutex<File>,
-    relays: Relays,
+    relays: &'a Relays,
+    /// Set on a view that starts in the session's archive; its branch then
+    /// also holds [`ARCHIVED`] numbers, and is not in number order.
+    older: Option<Older<'a>>,
+    /// See [`View::archived_from`].
+    archived_from: OnceCell<Option<(usize, u32)>>,
+}
+
+/// The archived start of a [`View`]'s branch.
+struct Older<'a> {
+    reader: archive::Reader<'a>,
+    /// Where the branch reaches what the session file itself shows.
+    kept: usize,
 }
 
 impl HeldUsers for View<'_> {
@@ -936,10 +996,10 @@ impl HeldUsers for View<'_> {
         if text.trim().is_empty() {
             return Ok(None);
         }
-        let id = &*self.index.record(record).id;
+        let id = &*self.record(record).id;
         // A topic's turn the Inbox or other topics handed messages to splits
         // (see `relays_into_topic`); its first text piece is the user entry.
-        let Relays::IntoTopic(titles) = &self.relays else {
+        let Relays::IntoTopic(titles) = self.relays else {
             return Ok(Some(id.to_owned()));
         };
         let Some(pieces) =
@@ -966,12 +1026,83 @@ impl View<'_> {
     }
 
     fn kind(&self, position: usize) -> Kind {
-        self.index.record(self.branch[position]).kind
+        self.record(self.branch[position]).kind
+    }
+
+    fn record(&self, number: u32) -> &Record {
+        match &self.older {
+            Some(older) if number & ARCHIVED != 0 => older.reader.archive.record(number),
+            _ => self.index.record(number),
+        }
+    }
+
+    fn result_for(&self, tool_call_id: &str) -> Option<u32> {
+        self.index.result_for(tool_call_id).or_else(|| {
+            let older = self.older.as_ref()?;
+            older.reader.archive.result_for(tool_call_id)
+        })
     }
 
     /// Branch position of `record`, if it is on the visible branch.
     fn position_of(&self, record: u32) -> Option<usize> {
-        self.branch.binary_search(&record).ok()
+        match self.older {
+            Some(_) => self.branch.iter().position(|&number| number == record),
+            None => self.branch.binary_search(&record).ok(),
+        }
+    }
+
+    /// Where the visible branch continues what omp archived: the position of
+    /// the oldest entry the file kept in its place, and the part its parent
+    /// went to. What stands before it only repeats archived entries or
+    /// precedes them. `None` when nothing was archived, or the part is gone:
+    /// the file is then all there is.
+    fn archived_from(&self) -> Option<(usize, u32)> {
+        *self.archived_from.get_or_init(|| {
+            let (position, part) = self
+                .index
+                .segments
+                .iter()
+                .flat_map(|segment| segment.links.iter().map(|(id, _)| (id, segment.part)))
+                .filter_map(|(id, part)| Some((self.position_of(self.index.find(id)?)?, part)))
+                .max_by_key(|&(position, part)| (position, std::cmp::Reverse(part)))?;
+            archive::has_part(self.index.path(), part).then_some((position, part))
+        })
+    }
+
+    /// Where this view's own part of the branch starts.
+    fn first(&self) -> usize {
+        self.archived_from().map_or(0, |(position, _)| position)
+    }
+
+    /// Runs `read` with the branch from as far back in `archive` as it is
+    /// indexed, and the part that continues it. `from` is where this view's
+    /// own part starts.
+    fn with_older<T>(
+        &self,
+        archive: &Archive,
+        from: usize,
+        read: impl FnOnce(&View<'_>, Option<u32>) -> Result<T, TranscriptError>,
+    ) -> Result<T, TranscriptError> {
+        let archive::History { mut branch, next } = archive.history(self.index, self.branch[from]);
+        let kept = branch.len();
+        branch.extend_from_slice(&self.branch[from..]);
+        let file = self
+            .file
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .try_clone()?;
+        let view = View {
+            index: self.index,
+            branch: &branch,
+            file: Mutex::new(file),
+            relays: self.relays,
+            older: Some(Older {
+                reader: archive::Reader::new(archive),
+                kept,
+            }),
+            archived_from: OnceCell::from(None),
+        };
+        read(&view, next)
     }
 
     /// Parse one record's line; `None` when it no longer parses as `T`.
@@ -987,11 +1118,14 @@ impl View<'_> {
     fn read_record_bytes(&self, record: u32) -> Result<Vec<u8>, TranscriptError> {
         #[cfg(test)]
         RECORD_READS.with(|reads| reads.set(reads.get() + 1));
+        if let Some(older) = self.older.as_ref().filter(|_| record & ARCHIVED != 0) {
+            return Ok(older.reader.read(record)?);
+        }
         let mut file = self
             .file
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        Ok(read_line(&mut file, self.index.record(record))?)
+        Ok(read_line(&mut file, self.record(record))?)
     }
 
     /// Branch positions, ids and origins of the user turns the remembered
@@ -1012,7 +1146,11 @@ impl View<'_> {
                 continue;
             }
             let record = self.branch[position];
-            let cached = self.index.user_turn_cache.borrow().get(&record).cloned();
+            let (index, number) = match &self.older {
+                Some(older) if record & ARCHIVED != 0 => older.reader.archive.index_of(record),
+                _ => (self.index, record),
+            };
+            let cached = index.user_turn_cache.borrow().get(&number).cloned();
             let entry = match cached {
                 Some(entry) => entry,
                 None => {
@@ -1027,10 +1165,10 @@ impl View<'_> {
                             index::CachedUserTurn::Parsed { ts_ms, sha256 }
                         }
                     };
-                    self.index
+                    index
                         .user_turn_cache
                         .borrow_mut()
-                        .insert(record, computed.clone());
+                        .insert(number, computed.clone());
                     computed
                 }
             };
@@ -1045,7 +1183,7 @@ impl View<'_> {
                     };
                     positions.push(position);
                     turns.push(origin::UserTurn {
-                        id: self.index.record(record).id.to_string(),
+                        id: self.record(record).id.to_string(),
                         ts_ms,
                         sha256,
                     });
@@ -1065,12 +1203,83 @@ impl View<'_> {
             .collect())
     }
 
+    /// [`View::history_page`] of a file nothing was archived out of.
     fn page(
         &self,
         request: &PageRequest,
         limit: usize,
         brokered_prompts: &[BrokeredPrompt],
     ) -> Result<Page, TranscriptError> {
+        match self.history_page(request, limit, brokered_prompts, None)? {
+            Reach::Done(page) => Ok(page),
+            Reach::Part(_) => Err(TranscriptError::CursorExpired),
+        }
+    }
+
+    /// The entries of the page before entry `id`, which is archived or where
+    /// `from` this file's own part starts, and the page's `before` cursor.
+    fn archived_entries(
+        &self,
+        id: &str,
+        from: usize,
+        archive: &Archive,
+        request: &PageRequest,
+        limit: usize,
+        brokered_prompts: &[BrokeredPrompt],
+    ) -> Result<Reach<BeforeWindow>, TranscriptError> {
+        self.with_older(archive, from, |view, next| {
+            // A copy the file kept is not on this branch, its original is.
+            let record = archive.find(id).or_else(|| self.index.find(id));
+            let Some(end) = record.and_then(|record| view.position_of(record)) else {
+                return next.map(Reach::Part).ok_or(TranscriptError::CursorExpired);
+            };
+            let start = view.page_start(end, limit);
+            // The page's first turn may have begun in the next part.
+            if let Some(part) = next {
+                if !(0..end.min(start + 1)).any(|position| view.kind(position) == Kind::User) {
+                    return Ok(Reach::Part(part));
+                }
+            }
+            let marks = if (start..end).any(|position| view.kind(position) == Kind::User) {
+                request.visible(view.marked_user_turns(brokered_prompts)?)
+            } else {
+                Vec::new()
+            };
+            let mut entries = Vec::new();
+            let start = match request.max_bytes {
+                Some(max_bytes) => {
+                    view.render_within(start, end, max_bytes as usize, &marks, &mut entries)?
+                }
+                None => {
+                    let owners = view.plan_owners(start, end);
+                    view.render_records(start, end, &mut entries, Some(&owners))?;
+                    mark_origins(&mut entries, &marks);
+                    start
+                }
+            };
+            let before = (start > 0 || next.is_some()).then(|| {
+                // Found by its id: archived records have no lasting number.
+                Cursor::Before {
+                    record: u32::MAX,
+                    id: view.record(view.branch[start]).id.to_string(),
+                }
+                .encode(self.session_id())
+            });
+            Ok(Reach::Done((entries, before)))
+        })
+    }
+
+    /// One page of the conversation. A `before` page that ends where the file
+    /// itself starts, or further back, comes from `archive`; `Reach::Part`
+    /// asks for a part it lacks.
+    fn history_page(
+        &self,
+        request: &PageRequest,
+        limit: usize,
+        brokered_prompts: &[BrokeredPrompt],
+        archive: Option<&Archive>,
+    ) -> Result<Reach<Page>, TranscriptError> {
+        let mut archived = None;
         let session_id = self.session_id().to_owned();
         let origins = request.fingerprint(brokered_prompts);
         let marked = || -> Result<Vec<MarkedTurn>, TranscriptError> {
@@ -1082,10 +1291,36 @@ impl View<'_> {
                     let Cursor::Before { record, id } = Cursor::decode(token, &session_id)? else {
                         return Err(TranscriptError::CursorExpired);
                     };
-                    let end = self
-                        .valid_record(record, &id)
-                        .and_then(|record| self.position_of(record))
-                        .ok_or(TranscriptError::CursorExpired)?;
+                    let end = match self.current_record(record, &id) {
+                        Some(record) => Some(
+                            self.position_of(record)
+                                .ok_or(TranscriptError::CursorExpired)?,
+                        ),
+                        None => None,
+                    };
+                    let end = match (end, self.archived_from()) {
+                        (Some(end), None) => end,
+                        (Some(end), Some((from, _))) if end > from => end,
+                        (None, None) => return Err(TranscriptError::CursorExpired),
+                        (_, Some((from, part))) => {
+                            let Some(archive) = archive else {
+                                return Ok(Reach::Part(part));
+                            };
+                            match self.archived_entries(
+                                &id,
+                                from,
+                                archive,
+                                request,
+                                limit,
+                                brokered_prompts,
+                            )? {
+                                Reach::Done(page) => archived = Some(page),
+                                Reach::Part(part) => return Ok(Reach::Part(part)),
+                            }
+                            // The rest of the page is the session's live state.
+                            from
+                        }
+                    };
                     (self.page_start(end, limit), end, None, None, None, None)
                 }
                 (None, Some(token)) => {
@@ -1191,10 +1426,11 @@ impl View<'_> {
             let record = self.branch[start];
             Cursor::Before {
                 record,
-                id: self.index.record(record).id.to_string(),
+                id: self.record(record).id.to_string(),
             }
             .encode(&session_id)
         });
+        let (entries, before) = archived.unwrap_or((entries, before));
         // An `after` page that hit the budget continues from where it stopped.
         let seen = match changed_since {
             Some(_) if end < self.branch.len() => self.branch[end],
@@ -1202,7 +1438,7 @@ impl View<'_> {
         };
         let tip = self.branch[..self.branch.partition_point(|&record| record < seen)]
             .last()
-            .map(|&tip| (tip, self.index.record(tip).id.to_string()));
+            .map(|&tip| (tip, self.record(tip).id.to_string()));
         // A newest or older page starts the client's window; an `after` page
         // keeps the window it extends.
         let floor = match changed_since {
@@ -1285,7 +1521,7 @@ impl View<'_> {
             }
             .encode(&session_id)
         });
-        Ok(page)
+        Ok(Reach::Done(page))
     }
 
     /// The selected model with the effort the harness runs it at.
@@ -1330,7 +1566,7 @@ impl View<'_> {
     fn selected_model(&self) -> Result<Option<(String, String)>, TranscriptError> {
         let mut read_assistant = false;
         for record in self.index.model_records() {
-            if self.index.record(record).kind == Kind::ModelChange {
+            if self.record(record).kind == Kind::ModelChange {
                 #[derive(serde::Deserialize)]
                 struct ModelChange {
                     model: String,
@@ -1361,7 +1597,7 @@ impl View<'_> {
             .iter()
             .rev()
             .copied()
-            .find(|&record| self.index.record(record).kind == Kind::TodoResult);
+            .find(|&record| self.record(record).kind == Kind::TodoResult);
         match record {
             Some(record) => Ok(self
                 .parse::<ResultLine>(record)?
@@ -1377,7 +1613,7 @@ impl View<'_> {
         if self
             .branch
             .iter()
-            .any(|&record| self.index.record(record).kind == Kind::Recap)
+            .any(|&record| self.record(record).kind == Kind::Recap)
         {
             self.turn_bound_recap()
         } else {
@@ -1391,7 +1627,7 @@ impl View<'_> {
     fn history_recap(&self) -> Result<Option<TranscriptRecap>, TranscriptError> {
         let Some(&latest) = self.branch.iter().rev().find(|&&record| {
             matches!(
-                self.index.record(record).kind,
+                self.record(record).kind,
                 Kind::User
                     | Kind::Assistant
                     | Kind::ToolResult
@@ -1406,7 +1642,7 @@ impl View<'_> {
         }) else {
             return Ok(None);
         };
-        let entry = self.index.record(latest);
+        let entry = self.record(latest);
         if entry.kind != Kind::Assistant {
             return Ok(None);
         }
@@ -1486,7 +1722,7 @@ impl View<'_> {
             text: Option<String>,
         }
         for &record in self.branch.iter().rev() {
-            match self.index.record(record).kind {
+            match self.record(record).kind {
                 Kind::Recap => {
                     let Some(line) = self.parse::<RecapLine>(record)? else {
                         return Ok(None);
@@ -1502,7 +1738,7 @@ impl View<'_> {
                         .branch
                         .iter()
                         .rev()
-                        .map(|&id| self.index.record(id))
+                        .map(|&id| self.record(id))
                         .find(|entry| {
                             matches!(
                                 entry.kind,
@@ -1561,9 +1797,13 @@ impl View<'_> {
             None => return floor,
             Some("") => 0,
             Some(token) => match Cursor::decode(token, session_id) {
-                Ok(Cursor::Before { record, id }) if self.valid_record(record, &id).is_some() => {
-                    record
-                }
+                Ok(Cursor::Before { record, id }) => match self.current_record(record, &id) {
+                    Some(record) => record,
+                    // The client scrolled into the archive: it holds all of
+                    // this file.
+                    None if self.archived_from().is_some() => 0,
+                    None => return floor,
+                },
                 _ => return floor,
             },
         };
@@ -1575,6 +1815,15 @@ impl View<'_> {
         (*found.id == *id).then_some(record)
     }
 
+    /// The record a `before` cursor names. Archiving rewrites the file and
+    /// renumbers what it keeps, so the entry's id then finds it.
+    fn current_record(&self, record: u32, id: &str) -> Option<u32> {
+        self.valid_record(record, id).or_else(|| {
+            let archived = !self.index.segments.is_empty();
+            archived.then(|| self.index.find(id)).flatten()
+        })
+    }
+
     /// Where a page ending before `end` starts: `limit` turns back, each turn
     /// starting at a user entry, but never more than the record budget. A
     /// single turn over budget is split mid-turn.
@@ -1583,7 +1832,8 @@ impl View<'_> {
         let mut cost = 0;
         let mut last_turn_start = None;
         let mut position = end;
-        while position > 0 {
+        let first = self.first();
+        while position > first {
             position -= 1;
             let kind = self.kind(position);
             if kind.is_rendered() {
@@ -1600,7 +1850,7 @@ impl View<'_> {
                 return last_turn_start.unwrap_or(position);
             }
         }
-        0
+        position
     }
 
     /// The end of an `after` page starting at `start`, within the budget.
@@ -1619,10 +1869,11 @@ impl View<'_> {
 
     /// The turn (its user entry, or the branch start) `position` belongs to.
     fn turn_start(&self, position: usize) -> usize {
-        (0..=position)
+        let first = self.first().min(position);
+        (first..=position)
             .rev()
             .find(|&candidate| self.kind(candidate) == Kind::User)
-            .unwrap_or(0)
+            .unwrap_or(first)
     }
 
     fn turn_end(&self, position: usize) -> usize {
@@ -1668,6 +1919,33 @@ impl View<'_> {
         self.render_records(start, end, entries, None)
     }
 
+    /// The first todo result of every turn in `start..end`: the one its plan
+    /// goes with, wherever a page starts. The plan of a turn that goes on in
+    /// the session file is left to it when it has todo results there too.
+    fn plan_owners(&self, start: usize, end: usize) -> HashSet<usize> {
+        let mut owners = HashSet::new();
+        let mut turn_has_plan = false;
+        for position in self.turn_start(start)..end {
+            match self.kind(position) {
+                Kind::User => turn_has_plan = false,
+                Kind::TodoResult if !turn_has_plan => {
+                    turn_has_plan = true;
+                    owners.insert(position);
+                }
+                _ => {}
+            }
+        }
+        if let Some(Older { kept, .. }) = self.older {
+            let turn = self.turn_start(kept);
+            if turn < kept
+                && (kept..self.turn_end(kept)).any(|at| self.kind(at) == Kind::TodoResult)
+            {
+                owners.retain(|&owner| owner < turn);
+            }
+        }
+        owners
+    }
+
     /// Renders the newest records of `start..end` whose entries, as the final
     /// JSON array (origins marked, brackets and commas counted), fit in
     /// `max_bytes`, and returns where the kept records start. The newest record
@@ -1687,18 +1965,7 @@ impl View<'_> {
             // An empty branch has no turn to resolve.
             return Ok(start);
         }
-        let mut owners = HashSet::new();
-        let mut turn_has_plan = false;
-        for position in self.turn_start(start)..end {
-            match self.kind(position) {
-                Kind::User => turn_has_plan = false,
-                Kind::TodoResult if !turn_has_plan => {
-                    turn_has_plan = true;
-                    owners.insert(position);
-                }
-                _ => {}
-            }
-        }
+        let owners = self.plan_owners(start, end);
         // The array's "[" and "]" and a comma before every entry but the
         // first: one byte, plus each entry's length and one.
         let mut total = 1;
@@ -1728,7 +1995,7 @@ impl View<'_> {
     /// `n`th later one is `<id>:<n>`. `None` when no message in it came from
     /// either; it stays one `user` entry.
     fn relays_into_topic(&self, id: &str, ts_ms: u64, text: &str) -> Option<Vec<TranscriptEntry>> {
-        let Relays::IntoTopic(titles) = &self.relays else {
+        let Relays::IntoTopic(titles) = self.relays else {
             return None;
         };
         let pieces = normalize::relays_into_topic(text, |sender, text| {
@@ -1760,7 +2027,7 @@ impl View<'_> {
     /// its topics sent it. Other agents' messages stay notes.
     fn relay_note(&self, id: &str, ts_ms: u64, line: &NoteLine) -> Option<TranscriptEntry> {
         let (sender, text) = normalize::irc_incoming(line)?;
-        let (from, topic_id, direction) = match (&self.relays, sender) {
+        let (from, topic_id, direction) = match (self.relays, sender) {
             (Relays::None, _) => return None,
             (Relays::IntoTopic(titles), sender) => {
                 let (from, topic_id) = relay_sender(titles, sender)?;
@@ -1797,7 +2064,7 @@ impl View<'_> {
             #[cfg(test)]
             RECORD_RENDERS.with(|renders| renders.set(renders.get() + 1));
             let record = self.branch[position];
-            let id = &*self.index.record(record).id;
+            let id = &*self.record(record).id;
             match self.kind(position) {
                 Kind::User => {
                     if let Some(line) = self.parse::<UserLine>(record)? {
@@ -1898,7 +2165,7 @@ impl View<'_> {
         entries: &mut Vec<TranscriptEntry>,
     ) -> Result<(), TranscriptError> {
         let record = self.branch[position];
-        let id = &*self.index.record(record).id;
+        let id = &*self.record(record).id;
         let Some(line) = self.parse::<AssistantLine>(record)? else {
             return Ok(());
         };
@@ -1942,7 +2209,7 @@ impl View<'_> {
             if tool == "todo" {
                 continue;
             }
-            let result = self.index.result_for(call_id);
+            let result = self.result_for(call_id);
             if let Some(seen) = changed_since {
                 // Re-send only what moved since the client's cursor: a result
                 // that landed after it, or a call that will never get one.
@@ -1967,7 +2234,7 @@ impl View<'_> {
                 };
                 let (answer, form_answer, form_status) = match result {
                     Some(result) => {
-                        let failed = self.index.record(result).failed;
+                        let failed = self.record(result).failed;
                         let line = self.parse::<ResultLine>(result)?;
                         let details = line.as_ref().and_then(|line| line.message.details.as_ref());
                         match &form {
@@ -2005,7 +2272,7 @@ impl View<'_> {
                 continue;
             }
             let status = match result {
-                Some(result) if self.index.record(result).failed => TranscriptStepStatus::Error,
+                Some(result) if self.record(result).failed => TranscriptStepStatus::Error,
                 Some(_) => TranscriptStepStatus::Ok,
                 // A later model message or an exit means the call never finished.
                 None if lost => TranscriptStepStatus::Error,
@@ -2053,7 +2320,7 @@ impl View<'_> {
             let Some(items) = normalize::plan_items(line.message.details.as_ref()) else {
                 continue;
             };
-            let turn_id = &self.index.record(self.branch[turn]).id;
+            let turn_id = &self.record(self.branch[turn]).id;
             return Ok(Some(TranscriptEntry::Plan {
                 id: format!("{turn_id}:plan"),
                 ts_ms: normalize::ts_ms(line.message.timestamp, line.timestamp.as_deref()),
@@ -2094,7 +2361,7 @@ impl View<'_> {
                 })
         };
         Ok(ts_ms.map(|ts_ms| TranscriptEntry::TurnEnd {
-            id: format!("{}:end", self.index.record(record).id),
+            id: format!("{}:end", self.record(record).id),
             ts_ms,
             status: TranscriptTurnStatus::Done,
             error: None,
@@ -2156,7 +2423,12 @@ impl View<'_> {
         let mut state = TopicSuggestionState::Open;
         let mut topic_id = None;
         let mut by = None;
-        for &change in self.index.suggestion_states(&details.id).iter().rev() {
+        let archived = self
+            .older
+            .iter()
+            .flat_map(|older| older.reader.archive.suggestion_states(&details.id));
+        let live = self.index.suggestion_states(&details.id).iter().rev();
+        for change in live.copied().chain(archived) {
             if self.position_of(change).is_none() {
                 continue;
             }
@@ -2218,7 +2490,7 @@ impl View<'_> {
                 && part
                     .id
                     .as_deref()
-                    .is_some_and(|call_id| self.index.result_for(call_id).is_none())
+                    .is_some_and(|call_id| self.result_for(call_id).is_none())
         });
         // A prompt typed after the ask means the user moved on without it.
         let abandoned =
@@ -2281,13 +2553,48 @@ impl View<'_> {
         })
     }
 
+    /// [`View::contains_reply_image`] of the whole conversation, with what
+    /// `archive` holds; `Reach::Part` asks for a part it lacks.
+    fn history_contains_reply_image(
+        &self,
+        target_path: &Path,
+        archive: Option<&Archive>,
+    ) -> Result<Reach<bool>, TranscriptError> {
+        if self.contains_reply_image(target_path)? {
+            return Ok(Reach::Done(true));
+        }
+        let Some((from, part)) = self.archived_from() else {
+            return Ok(Reach::Done(false));
+        };
+        let Some(archive) = archive else {
+            return Ok(Reach::Part(part));
+        };
+        self.with_older(archive, from, |view, next| {
+            let found = view.contains_reply_image(target_path)?;
+            Ok(match next {
+                Some(part) if !found => Reach::Part(part),
+                _ => Reach::Done(found),
+            })
+        })
+    }
+
     /// Whether any assistant `reply` entry on the active visible branch
     /// explicitly references `target_path` as an inline image. Scans newest
     /// first so recent replies match on the first record.
     pub(super) fn contains_reply_image(&self, target_path: &Path) -> Result<bool, TranscriptError> {
-        for &record in self.branch.iter().rev() {
-            if self.index.record(record).kind != Kind::Assistant {
+        // The rest of a view with archived records is what the caller tried.
+        let own = self
+            .older
+            .as_ref()
+            .map_or(self.branch.len(), |older| older.kept);
+        for &record in self.branch[..own].iter().rev() {
+            if self.record(record).kind != Kind::Assistant {
                 continue;
+            }
+            if let Some(older) = self.older.as_ref().filter(|_| record & ARCHIVED != 0) {
+                if !older.reader.archive.may_show_image(record) {
+                    continue;
+                }
             }
             let Some(line) = self.parse::<AssistantLine>(record)? else {
                 continue;
