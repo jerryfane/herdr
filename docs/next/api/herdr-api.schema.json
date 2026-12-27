@@ -23955,6 +23955,16 @@
               "description": "`agent.transcript` also serves Antigravity CLI (`agy`) agents by reading\ntheir SQLite conversation database. Clients offer Chat for `agy` only\nwhen this is true.",
               "type": "boolean"
             },
+            "transcript_claude": {
+              "default": false,
+              "description": "`agent.transcript` also serves Claude Code (`claude`) agents by reading\ntheir session JSONL files. Clients offer Chat for `claude` only when\nthis is true.",
+              "type": "boolean"
+            },
+            "transcript_codex": {
+              "default": false,
+              "description": "`agent.transcript` also serves Codex (`codex`) agents by reading their\nrollout JSONL files. Clients offer Chat for `codex` only when this is\ntrue.",
+              "type": "boolean"
+            },
             "transcript_compacting": {
               "default": false,
               "description": "`agent.transcript` may carry `compacting` while context compaction is in\nprogress, and `Summary` entries may carry `tokens_before`/`tokens_after`.",
