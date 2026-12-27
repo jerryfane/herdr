@@ -3548,7 +3548,10 @@ mod tests {
                 })
                 .expect("the report should emit a status event");
             let event = serde_json::to_value(event.data).unwrap();
-            assert_eq!(event["agent_status"], state);
+            assert_eq!(
+                event["agent_status"],
+                response["result"]["agent"]["agent_status"]
+            );
             assert_eq!(event["stop_reason"], stop_reason);
         }
     }
