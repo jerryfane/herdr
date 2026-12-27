@@ -6296,6 +6296,10 @@ if mode:
 
     builtins.open = fake_open
 
+if mode == "unreadable":
+    # A real macOS runner would otherwise read its own processes with sysctl.
+    sys.platform = "linux"
+
 if mode == "darwin":
     sys.platform = "darwin"
     payload = (
