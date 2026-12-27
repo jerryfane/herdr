@@ -2,7 +2,7 @@
 // managed by herdr; reinstalling or updating the integration overwrites this file.
 // add custom hooks/plugins beside this file instead of editing it.
 // HERDR_INTEGRATION_ID=omp
-// HERDR_INTEGRATION_VERSION=20
+// HERDR_INTEGRATION_VERSION=21
 // @ts-nocheck
 
 import net from "node:net";
@@ -436,18 +436,25 @@ function lastAssistantMessage(messages: unknown[]): any | undefined {
   return undefined;
 }
 
-function retryableErrorMessage(event: any): string | undefined {
+function runError(event: unknown): string | undefined {
   const messages = Array.isArray(event?.messages) ? event.messages : [];
   const assistant = lastAssistantMessage(messages);
-  if (assistant?.stopReason !== "error") {
-    return undefined;
-  }
+  return assistant?.stopReason === "error" ? assistant.errorMessage : undefined;
+}
 
-  const errorMessage = String(assistant.errorMessage ?? "");
-  if (!retryableErrorPattern.test(errorMessage)) {
-    return undefined;
-  }
-  return errorMessage || "retryable provider error";
+// A provider error can quote the key or the URL it refused, and Herdr keeps
+// this text as the reply to the prompt. Hiding too much is the safe mistake.
+// The key prefixes follow `CREDENTIAL_PREFIXES` in gram_redact.rs.
+function reportableError(error: string): string {
+  const redacted = error
+    .replace(
+      /((?:\b(?:bearer|basic)\s|(?:key|token|secret|password)["']?\s*[:=])["'\s]*)[^\s"'&,]{8,}/gi,
+      "$1[redacted]",
+    )
+    .replace(/:\/\/[^\s/@]+@/g, "://[redacted]@")
+    .replace(/\b(?:sk-|gh[pousr]_|github_pat_|glpat-|AKIA|xox[a-z]-|AIza|eyJ)[\w.*-]{8,}/g, "[redacted]")
+    .replace(/(?<![A-Za-z0-9])(?=[A-Za-z]*\d)(?=\d*[A-Za-z])[A-Za-z0-9]{24,}/g, "[redacted]");
+  return capChars(redacted.trim(), REPLY_REPORT_MAX_CHARS);
 }
 
 function askBlockedMessage(args: any): string {
@@ -582,7 +589,6 @@ export default function (pi) {
 
   function scheduleIdle() {
     clearPendingTimers();
-    clearFailureState();
     idleTimer = setTimeout(() => {
       idleTimer = undefined;
       publishState(false, true);
@@ -590,18 +596,20 @@ export default function (pi) {
     idleTimer.unref?.();
   }
 
-  function holdForRetry(message: string) {
+  // Always timed: omp can drop a retry it announced without another event.
+  function holdForRetry(waitMs: number) {
     clearPendingTimers();
     retryHoldActive = true;
-    failureMessage = message;
     publishState();
 
-    retryTimer = setTimeout(() => {
-      retryTimer = undefined;
-      retryHoldActive = false;
-      publishState(false, true);
-    }, retryGraceMs);
+    retryTimer = setTimeout(endRetryHold, waitMs);
     retryTimer.unref?.();
+  }
+
+  function endRetryHold() {
+    clearPendingTimers();
+    retryHoldActive = false;
+    publishState(false, true);
   }
 
   function activateRootSession(ctx: any, sessionStartSource = "startup"): boolean {
@@ -824,9 +832,10 @@ export default function (pi) {
 
     agentActive = false;
 
-    const retryableMessage = retryableErrorMessage(event);
-    if (retryableMessage) {
-      holdForRetry(retryableMessage);
+    const error = runError(event);
+    failureMessage = error ? reportableError(error) : undefined;
+    if (error && retryableErrorPattern.test(error)) {
+      holdForRetry(retryGraceMs);
       return;
     }
 
@@ -835,12 +844,26 @@ export default function (pi) {
       // idle until a job result starts the next run, which can come at once.
       // Report the turn end now: the debounce would let that run cancel it.
       clearPendingTimers();
-      clearFailureState();
       publishState(false, true);
       return;
     }
 
     scheduleIdle();
+  });
+
+  // Before 16.0.5 omp ends the run, then announces the retry and how long it
+  // waits. Later builds announce it and wait while the run is still active.
+  pi.on("auto_retry_start", (event) => {
+    if (rootSession && !agentActive) {
+      holdForRetry(event.delayMs + retryGraceMs);
+    }
+  });
+
+  // No retry follows: they are used up, or the user cancelled the wait.
+  pi.on("auto_retry_end", () => {
+    if (retryHoldActive) {
+      endRetryHold();
+    }
   });
 
   pi.on("session_shutdown", () => {
