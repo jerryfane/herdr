@@ -1883,23 +1883,15 @@ impl ConfirmedMergedFailure {
     }
 }
 
-/// Since when every check of an open PR's head has ended, see
-/// `PrSlotState::note_checks_ended`.
+/// The `LATE_CHECK_GRACE` window of an open PR's head whose checks have all
+/// ended, see `PrSlotState::note_checks_ended`.
 #[derive(Debug, Clone)]
 struct ChecksEnded {
     sha: String,
     /// GitHub's end time of the newest check. Only ever compared with another
     /// of GitHub's times, never with the local clock, which can be wrong.
     newest_ms: Option<u64>,
-    seen_at: Instant,
-    /// How long the newest check had ended at `seen_at`, by GitHub's clock.
-    age_when_seen: Duration,
-}
-
-impl ChecksEnded {
-    fn grace_over(&self, now: Instant) -> bool {
-        self.age_when_seen + now.saturating_duration_since(self.seen_at) >= LATE_CHECK_GRACE
-    }
+    grace_ends: Instant,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -2112,8 +2104,7 @@ impl PrSlotState {
             self.checks_ended = Some(ChecksEnded {
                 sha: sha.to_owned(),
                 newest_ms,
-                seen_at: now,
-                age_when_seen: Duration::from_millis(age_ms),
+                grace_ends: now + LATE_CHECK_GRACE.saturating_sub(Duration::from_millis(age_ms)),
             });
         }
     }
@@ -4805,7 +4796,7 @@ impl CiPoller {
             || pr
                 .checks_ended
                 .as_ref()
-                .is_some_and(|ended| ended.grace_over(start_now))
+                .is_some_and(|ended| ended.grace_ends <= start_now)
             || pr.current_closure() == Some(PrState::Closed)
             || pr
                 .pr_meta
@@ -5104,7 +5095,7 @@ impl CiPoller {
                 && pr
                     .checks_ended
                     .as_ref()
-                    .is_some_and(|ended| ended.grace_over(start_now));
+                    .is_some_and(|ended| ended.grace_ends <= eval_now);
 
             // Record durable merged failure whenever PR metadata confirms
             // `Merged` on `sha` and at least one independently confirmed source
