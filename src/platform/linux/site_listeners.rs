@@ -33,14 +33,6 @@ struct ProcStatMeta {
     start_time_ticks: u64,
 }
 
-#[allow(dead_code)] // Kept for direct single-pane callers and tests.
-pub(crate) fn discover_pane_loopback_listeners(query: &PaneSiteQuery<'_>) -> Vec<LoopbackListener> {
-    discover_panes_loopback_listeners(std::slice::from_ref(query))
-        .into_iter()
-        .next()
-        .unwrap_or_default()
-}
-
 /// Discovers loopback TCP listeners for all `queries` using a single `/proc`
 /// and `/proc/net/tcp*` snapshot (avoiding O(panes × procs × fds) scanning).
 pub(crate) fn discover_panes_loopback_listeners(

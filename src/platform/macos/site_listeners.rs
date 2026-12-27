@@ -17,14 +17,6 @@ const INI_IPV4: u8 = 0x1;
 const INI_IPV6: u8 = 0x2;
 const TSI_S_LISTEN: i32 = 1;
 
-#[allow(dead_code)] // Kept for direct single-pane callers and tests.
-pub(crate) fn discover_pane_loopback_listeners(query: &PaneSiteQuery<'_>) -> Vec<LoopbackListener> {
-    discover_panes_loopback_listeners(std::slice::from_ref(query))
-        .into_iter()
-        .next()
-        .unwrap_or_default()
-}
-
 /// Discovers loopback TCP listeners for all `queries` using a single PID and
 /// socket snapshot (avoiding O(panes × procs × fds) scanning).
 pub(crate) fn discover_panes_loopback_listeners(

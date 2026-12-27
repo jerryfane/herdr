@@ -66,14 +66,6 @@ extern "system" {
     ) -> u32;
 }
 
-#[allow(dead_code)] // Kept for direct single-pane callers and tests.
-pub(crate) fn discover_pane_loopback_listeners(query: &PaneSiteQuery<'_>) -> Vec<LoopbackListener> {
-    discover_panes_loopback_listeners(std::slice::from_ref(query))
-        .into_iter()
-        .next()
-        .unwrap_or_default()
-}
-
 /// Discovers loopback TCP listeners for all `queries` using a single TCP table
 /// and process snapshot, verifying both user SID and parent creation-time
 /// ordering to defeat PID reuse.
@@ -394,9 +386,7 @@ fn process_user_sid_from_handle(process_handle: HANDLE) -> Option<String> {
     if unsafe { ConvertSidToStringSidW(user.User.Sid, &mut sid_ptr) } == 0 || sid_ptr.is_null() {
         return None;
     }
-    let sid_text = unsafe { U16CStr::from_ptr_str(sid_ptr) }
-        .to_string_lossy()
-        .into_owned();
+    let sid_text = unsafe { U16CStr::from_ptr_str(sid_ptr) }.to_string_lossy();
     unsafe {
         LocalFree(sid_ptr.cast());
     }

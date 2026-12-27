@@ -45,8 +45,7 @@ mod systemd;
 pub(crate) use systemd::{show_own_systemd_unit, systemd_notify, systemd_notify_barrier};
 mod site_listeners;
 pub(crate) use site_listeners::{
-    discover_pane_loopback_listeners, discover_panes_loopback_listeners, own_listening_ports,
-    verify_loopback_listener,
+    discover_panes_loopback_listeners, own_listening_ports, verify_loopback_listener,
 };
 
 const WSL_MARKER_ENV_VARS: &[&str] = &["WSL_DISTRO_NAME", "WSL_INTEROP"];

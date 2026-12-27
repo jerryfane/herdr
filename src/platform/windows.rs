@@ -27,8 +27,7 @@ pub(crate) use notifications::{
 };
 pub(crate) use power::monitor_host_power;
 pub(crate) use site_listeners::{
-    discover_pane_loopback_listeners, discover_panes_loopback_listeners, own_listening_ports,
-    verify_loopback_listener,
+    discover_panes_loopback_listeners, own_listening_ports, verify_loopback_listener,
 };
 
 static ALLOW_UNELEVATED_CLIENTS: OnceLock<bool> = OnceLock::new();
