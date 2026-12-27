@@ -5401,6 +5401,91 @@ pub(super) mod tests {
         ));
     }
 
+    /// After a restart no transcript page has shown the message yet: the
+    /// owner's open chat names the agent to read it as. A guest of that same
+    /// chat is refused, and gitmoot is never asked.
+    #[test]
+    fn a_message_opens_by_its_chat_for_the_owner_and_never_for_a_guest() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        struct PathRestore(Option<std::ffi::OsString>);
+        impl Drop for PathRestore {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(path) => std::env::set_var("PATH", path),
+                    None => std::env::remove_var("PATH"),
+                }
+            }
+        }
+
+        let _env = crate::config::test_config_env_lock()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let harness = start("gitmoot-message");
+        let guest = harness.admit();
+        let bin = TempDir::new("gate-gitmoot-message");
+        std::fs::create_dir_all(&bin.0).unwrap();
+        let gitmoot = bin.0.join("gitmoot");
+        let asked = bin.0.join("asked");
+        std::fs::write(
+            &gitmoot,
+            format!(
+                "#!/bin/sh\necho \"$HERDR_PANE_ID $*\" >> '{}'\nprintf '{{\"id\":987654321777,\"from\":\"jarvis\",\"to\":\"llm-opt\",\"message\":\"the whole message\"}}\\n'\n",
+                asked.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&gitmoot, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let _path = PathRestore(std::env::var_os("PATH"));
+        std::env::set_var(
+            "PATH",
+            format!(
+                "{}:{}",
+                bin.0.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        );
+        let show =
+            |params: Value| json!({"id": "m", "method": "gitmoot.message.show", "params": params});
+        let as_owner = |params: Value| -> Value {
+            let request: Request = serde_json::from_value(show(params)).unwrap();
+            serde_json::from_str(&super::super::handle_request(
+                request,
+                &harness.api_tx,
+                None,
+                None,
+                None,
+                None,
+            ))
+            .unwrap()
+        };
+        let pane = &harness.pane_ids[0];
+
+        for target in [pane.as_str(), "llm-opt", guest.grant.terminal_id.as_str()] {
+            let request = show(json!({"id": "987654321777", "target": target}));
+            let lines = harness.call(&guest, request);
+            assert_eq!(code(&lines), "guest_forbidden", "{target} -> {lines:?}");
+        }
+        for params in [
+            json!({"id": "987654321777"}),
+            json!({"id": "987654321777", "target": "no-such-agent"}),
+        ] {
+            let reply = as_owner(params);
+            assert_eq!(
+                reply["error"]["code"], "gitmoot_message_unavailable",
+                "{reply}"
+            );
+        }
+        assert!(!asked.exists(), "gitmoot was asked for a refused message");
+
+        let reply = as_owner(json!({"id": "987654321777", "target": pane}));
+        assert_eq!(reply["result"]["message"], "the whole message", "{reply}");
+        assert_eq!(
+            std::fs::read_to_string(&asked).unwrap(),
+            format!("{pane} message show 987654321777 --json\n")
+        );
+    }
+
     /// The granted agent waits on a menu (`blocked`).
     fn block_granted_agent(harness: &Harness) {
         harness.with_granted_terminal(|terminal| {
