@@ -453,24 +453,25 @@ function lastAssistantMessage(messages: unknown[]): any | undefined {
   return undefined;
 }
 
-function runError(event: unknown): string | undefined {
-  const messages = Array.isArray(event?.messages) ? event.messages : [];
-  const assistant = lastAssistantMessage(messages);
-  return assistant?.stopReason === "error" ? assistant.errorMessage : undefined;
-}
-
 // omp's own verdict on a failed request (`Flag.UsageLimit` in the assistant
 // message's `errorId`): the account's limit is reached. The error text and
 // status 429 do not tell that from a short throttle.
 const OMP_ERROR_USAGE_LIMIT = 0x0008_0000;
 
 type StopReason = "usage_limit";
+type RunFailure = { message?: string; stopReason?: StopReason };
 
-function runStopReason(event: { messages?: unknown[] }): StopReason | undefined {
-  const assistant = lastAssistantMessage(event.messages ?? []);
-  return assistant?.stopReason === "error" && (assistant.errorId & OMP_ERROR_USAGE_LIMIT) !== 0
-    ? "usage_limit"
-    : undefined;
+// Empty when the run did not fail.
+function runFailure(event: unknown): RunFailure {
+  const messages = Array.isArray(event?.messages) ? event.messages : [];
+  const assistant = lastAssistantMessage(messages);
+  if (assistant?.stopReason !== "error") {
+    return {};
+  }
+  return {
+    message: assistant.errorMessage,
+    stopReason: (assistant.errorId & OMP_ERROR_USAGE_LIMIT) !== 0 ? "usage_limit" : undefined,
+  };
 }
 
 function askBlockedMessage(args: any): string {
@@ -489,15 +490,11 @@ export default function (pi) {
 
   let agentActive = false;
   let retryHoldActive = false;
-  let failureMessage: string | undefined;
-  let stopReason: StopReason | undefined;
+  let failure: RunFailure = {};
   let blockedCount = 0;
   let blockedMessage: string | undefined;
   let compacting: CompactingState | undefined;
-  let lastState: AgentState | undefined;
-  let lastMessage: string | undefined;
-  let lastStopReason: StopReason | undefined;
-  let lastCompactingKey: string | undefined;
+  let published: (RunFailure & { state: AgentState; compactingKey?: string }) | undefined;
   let idleTimer: ReturnType<typeof setTimeout> | undefined;
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
   let resendTimer: ReturnType<typeof setTimeout> | undefined;
@@ -509,14 +506,14 @@ export default function (pi) {
   // Re-report the idle state when its job count changed since the last
   // report; the refresh runs only while idle with jobs counted running.
   function refreshJobs() {
-    if (lastState === "idle" && runningBackgroundJobs(jobContext) !== reportedBackgroundJobs) {
+    if (published?.state === "idle" && runningBackgroundJobs(jobContext) !== reportedBackgroundJobs) {
       publishState(true);
     }
     syncJobRefresh();
   }
 
   function syncJobRefresh() {
-    const wanted = lastState === "idle" && (reportedBackgroundJobs ?? 0) > 0 && jobRefreshMs > 0;
+    const wanted = published?.state === "idle" && (reportedBackgroundJobs ?? 0) > 0 && jobRefreshMs > 0;
     if (wanted && !jobRefresh) {
       jobRefresh = setInterval(refreshJobs, jobRefreshMs);
       jobRefresh.unref?.();
@@ -541,8 +538,7 @@ export default function (pi) {
 
   function clearFailureState() {
     retryHoldActive = false;
-    failureMessage = undefined;
-    stopReason = undefined;
+    failure = {};
   }
 
   function desiredState() {
@@ -553,7 +549,7 @@ export default function (pi) {
       return { state: "working" as const, message: undefined };
     }
     // A failed run waits for the next prompt, not for an answer.
-    return { state: "idle" as const, message: failureMessage, stopReason };
+    return { state: "idle" as const, ...failure };
   }
 
   function compactingKey(state: CompactingState | undefined): string | undefined {
@@ -574,16 +570,18 @@ export default function (pi) {
   function publishState(force = false, boundary = false) {
     const next = desiredState();
     const nextCompactingKey = compactingKey(compacting);
-    const compactingChanged = nextCompactingKey !== lastCompactingKey;
-    if (!force && !compactingChanged && next.state === lastState && next.message === lastMessage) {
+    const compactingChanged = nextCompactingKey !== published?.compactingKey;
+    if (
+      !force &&
+      !compactingChanged &&
+      next.state === published?.state &&
+      next.message === published.message
+    ) {
       return;
     }
     const compactingPayload =
       activeCompacting() ?? (compactingChanged ? { active: false as const } : undefined);
-    lastState = next.state;
-    lastMessage = next.message;
-    lastStopReason = next.stopReason;
-    lastCompactingKey = nextCompactingKey;
+    published = { ...next, compactingKey: nextCompactingKey };
     queueState(next.state, next.message, boundary || compactingChanged, compactingPayload, next.stopReason);
     syncJobRefresh();
   }
@@ -594,8 +592,8 @@ export default function (pi) {
   function resendStatus() {
     resendTimer = undefined;
     void reportSession();
-    if (lastState) {
-      queueState(lastState, lastMessage, true, activeCompacting(), lastStopReason);
+    if (published) {
+      queueState(published.state, published.message, true, activeCompacting(), published.stopReason);
       syncJobRefresh();
     }
   }
@@ -864,9 +862,11 @@ export default function (pi) {
 
     agentActive = false;
 
-    const error = runError(event);
-    failureMessage = error ? capChars(error.trim(), ERROR_REPORT_MAX_CHARS) : undefined;
-    stopReason = runStopReason(event);
+    const { message: error, stopReason } = runFailure(event);
+    failure = {
+      message: error ? capChars(error.trim(), ERROR_REPORT_MAX_CHARS) : undefined,
+      stopReason,
+    };
     if (error && retryableErrorPattern.test(error)) {
       holdForRetry(retryGraceMs);
       return;
