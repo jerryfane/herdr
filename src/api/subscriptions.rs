@@ -291,6 +291,8 @@ pub(super) struct ActiveEventSubscription {
     last_sequence: u64,
     /// Held by an `agent.background_work_changed` subscription.
     _interest: Option<BackgroundWorkInterest>,
+    /// Held by an `agent.files_changed` subscription.
+    _files_interest: Option<crate::app::AgentFilesInterest>,
 }
 
 pub(super) enum ActiveSubscription {
@@ -317,6 +319,8 @@ impl ActiveSubscription {
                 last_sequence: event_start_sequence,
                 _interest: (event_kind == EventKind::AgentBackgroundWorkChanged)
                     .then(BackgroundWorkInterest::new),
+                _files_interest: (event_kind == EventKind::AgentFilesChanged)
+                    .then(crate::app::AgentFilesInterest::new),
             })
         };
 
@@ -373,6 +377,9 @@ impl ActiveSubscription {
             Subscription::PaneWakeFailed {} => Ok(event_subscription(EventKind::PaneWakeFailed)),
             Subscription::PaneToolRequested {} => {
                 Ok(event_subscription(EventKind::PaneToolRequested))
+            }
+            Subscription::AgentFilesChanged {} => {
+                Ok(event_subscription(EventKind::AgentFilesChanged))
             }
             Subscription::PaneOutputMatched {
                 pane_id,

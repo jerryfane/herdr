@@ -33,7 +33,8 @@ use super::{
     ConnectionPrincipal, EventHub,
 };
 use crate::api::schema::{
-    AgentGroupFolder, AgentInfo, AgentTranscriptImageParams, AgentTranscriptParams, EmptyParams,
+    AgentFilesParams, AgentGroupFolder, AgentInfo, AgentTranscriptImageParams,
+    AgentTranscriptParams, EmptyParams,
     ErrorResponse, FsListDirParams, FsReadFileParams, GramGetFileChunkParams, GramGetFileParams,
     GramPostParams, GramRelayBoundPostParams, GramRelayCall, GramRelayParams, GramRelayPostParams,
     GramUploadChunkParams, GramUploadDiscardParams, GuestAgentProbeParams, GuestAuditEvent,
@@ -770,7 +771,8 @@ fn project_pong(result: ResponseResult) -> Option<serde_json::Value> {
             "transcript_compacting": true,
             "fs_read_file": true,
             "guest_tools": true,
-            "pane_show_tool": true
+            "pane_show_tool": true,
+            "agent_files": true
         },
     }))
 }
@@ -804,6 +806,91 @@ fn guest_allows_tool_requested_payload(
             .is_some_and(|tid| matches!(resolve_target(guest, tid, api_tx), TargetState::Live(_)));
     }
     true
+}
+
+fn project_agent_files(result: ResponseResult) -> Option<serde_json::Value> {
+    match result {
+        ResponseResult::AgentFiles { .. } => serde_json::to_value(result).ok(),
+        _ => None,
+    }
+}
+
+fn guest_files_revision(
+    guest: &GuestPrincipal,
+    agent: &AgentInfo,
+    api_tx: &ApiRequestSender,
+) -> Option<u64> {
+    let root = guest_project_root(agent)?;
+    let scope = folder_scope(
+        guest,
+        GuestFolderTarget::Terminal {
+            terminal_id: agent.terminal_id.clone(),
+            require_running: true,
+        },
+    );
+    let request = Request {
+        id: "guest-files-rev".into(),
+        method: Method::AgentFiles(AgentFilesParams {
+            target: agent.pane_id.clone(),
+            before: None,
+            limit: Some(1),
+            topic: None,
+            guest_root: Some(root),
+        }),
+    };
+    let response = dispatch_scoped_to_app_with_timeout(request, scope.as_ref(), api_tx, None);
+    let parsed: SuccessResponse = serde_json::from_str(&response).ok()?;
+    match parsed.result {
+        ResponseResult::AgentFiles { revision, .. } => Some(revision),
+        _ => None,
+    }
+}
+
+/// Filter and project subscription payloads for a guest stream:
+/// - `pane.tool_requested`: only for granted live panes/terminals.
+/// - `agent.files_changed`: only when the guest-openable file list for that
+///   granted pane actually changed; rewrites `revision` to the guest-filtered
+///   revision so files outside the guest's root never leak.
+fn guest_filter_subscription_payload(
+    guest: &GuestPrincipal,
+    api_tx: &ApiRequestSender,
+    last_guest_files_rev: &mut std::collections::HashMap<String, u64>,
+    payload: &mut crate::api::schema::SubscriptionStreamPayload,
+) -> bool {
+    if matches!(
+        payload,
+        crate::api::schema::SubscriptionStreamPayload::Event(envelope)
+            if matches!(
+                envelope.data,
+                crate::api::schema::EventData::PaneToolRequested { .. }
+            )
+    ) {
+        return guest_allows_tool_requested_payload(guest, api_tx, payload);
+    }
+    let crate::api::schema::SubscriptionStreamPayload::Event(envelope) = payload else {
+        return false;
+    };
+    match &mut envelope.data {
+        crate::api::schema::EventData::AgentFilesChanged { pane_id, revision } => {
+            let TargetState::Live(agent) = resolve_target(guest, pane_id, api_tx) else {
+                return false;
+            };
+            let Some(guest_rev) = guest_files_revision(guest, &agent, api_tx) else {
+                return false;
+            };
+            let prev = last_guest_files_rev
+                .get(pane_id.as_str())
+                .copied()
+                .unwrap_or(0);
+            if guest_rev == prev {
+                return false;
+            }
+            last_guest_files_rev.insert(pane_id.clone(), guest_rev);
+            *revision = guest_rev;
+            true
+        }
+        _ => false,
+    }
 }
 
 /// A guest's `agent.topics.*` reply: the agent's topics or the outcome of
@@ -2125,6 +2212,50 @@ fn serve_request(
                 &guest_reply(&id, &response, project_transcript_image),
             )
         }
+        Method::AgentFiles(params) => {
+            let agent = match resolve_target(guest, &params.target, api_tx) {
+                TargetState::Forbidden => return forbidden(stream),
+                TargetState::Paused { .. } | TargetState::Gone => return paused(stream),
+                TargetState::Live(agent) => agent,
+            };
+            let Some(root) = guest_project_root(&agent) else {
+                let empty = serde_json::json!({
+                    "id": id,
+                    "ok": true,
+                    "result": {
+                        "type": "agent_files",
+                        "files": [],
+                        "revision": 0,
+                    },
+                });
+                return write_text_line_allow_disconnect(stream, &empty.to_string());
+            };
+            let scope = folder_scope(
+                guest,
+                GuestFolderTarget::Terminal {
+                    terminal_id: agent.terminal_id.clone(),
+                    require_running: true,
+                },
+            );
+            let request = Request {
+                id: id.clone(),
+                method: Method::AgentFiles(AgentFilesParams {
+                    target: agent.pane_id.clone(),
+                    guest_root: Some(root),
+                    ..params
+                }),
+            };
+            let response =
+                dispatch_scoped_to_app_with_timeout(request, scope.as_ref(), api_tx, None);
+            note_scoped_gate_rejection(&response, guest, method, ends);
+            if is_revoked(guest, live) {
+                return revoked(stream);
+            }
+            write_text_line_allow_disconnect(
+                stream,
+                &guest_reply(&id, &response, project_agent_files),
+            )
+        }
         Method::FsListDir(params) => {
             let agent = match params
                 .target
@@ -2517,6 +2648,7 @@ fn serve_request(
                     matches!(
                         subscription,
                         crate::api::schema::Subscription::PaneToolRequested {}
+                            | crate::api::schema::Subscription::AgentFilesChanged {}
                     )
                 })
             {
@@ -2524,6 +2656,17 @@ fn serve_request(
             }
             ends.set(true);
             params.local_only = true;
+            let mut last_guest_files_rev = std::collections::HashMap::new();
+            if params.subscriptions.iter().any(|s| {
+                matches!(s, crate::api::schema::Subscription::AgentFilesChanged {})
+            }) && !guest.grant.is_folder()
+            {
+                if let GrantState::Live(agent) = grant_state(guest, api_tx) {
+                    if let Some(rev) = guest_files_revision(guest, &agent, api_tx) {
+                        last_guest_files_rev.insert(agent.pane_id.clone(), rev);
+                    }
+                }
+            }
             let mut last_store_check = Instant::now();
             let mut watch = || -> Option<String> {
                 let store_due = last_store_check.elapsed() >= WATCH_INTERVAL;
@@ -2536,8 +2679,13 @@ fn serve_request(
                 None
             };
             let mut event_filter =
-                |payload: &crate::api::schema::SubscriptionStreamPayload| -> bool {
-                    guest_allows_tool_requested_payload(guest, api_tx, payload)
+                |payload: &mut crate::api::schema::SubscriptionStreamPayload| -> bool {
+                    guest_filter_subscription_payload(
+                        guest,
+                        api_tx,
+                        &mut last_guest_files_rev,
+                        payload,
+                    )
                 };
             super::stream_subscriptions_watched_filtered(
                 stream,
@@ -6955,6 +7103,120 @@ pub(super) mod tests {
 
         drop(reader);
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn guest_agent_files_and_files_changed_only_expose_openable_files() {
+        let harness = start("guest-agent-files");
+        let mut sessions = omp_sessions(&harness);
+        let dir = std::env::temp_dir().join(format!(
+            "herdr-guest-agent-files-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let work_dir = dir.join("work");
+        let outside_dir = dir.join("outside");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let work_dir_for_terminal = work_dir.clone();
+        harness.with_granted_terminal(move |terminal| {
+            terminal.cwd = work_dir_for_terminal;
+        });
+
+        let inside_pdf = work_dir.join("report.pdf");
+        let outside_pdf = outside_dir.join("secret.pdf");
+        let escape_link = work_dir.join("escape.pdf");
+        std::fs::write(&inside_pdf, b"%PDF-1.4\ninside").unwrap();
+        std::fs::write(&outside_pdf, b"%PDF-1.4\noutside").unwrap();
+        std::os::unix::fs::symlink(&outside_pdf, &escape_link).unwrap();
+
+        let guest = harness.admit();
+        let granted_pane = harness.pane_ids[0].clone();
+
+        let (mut reader, handle) = harness.open(
+            &guest,
+            json!({
+                "id": "sub",
+                "method": "events.subscribe",
+                "params": {
+                    "subscriptions": [{"type": "agent.files_changed"}]
+                }
+            }),
+        );
+        let mut ack_line = String::new();
+        reader.read_line(&mut ack_line).unwrap();
+        let ack: Value = serde_json::from_str(&ack_line).unwrap();
+        assert_eq!(ack["result"]["type"], "subscription_started", "{ack}");
+
+        // 1) Agent mentions outside file and symlink escaping root -> guest sees
+        //    0 files and gets NO agent.files_changed event.
+        sessions[0].assistant_at(
+            vec![crate::agent_transcript::tests::text(&format!(
+                "Private: {} and {}",
+                outside_pdf.display(),
+                escape_link.display(),
+            ))],
+            "stop",
+            1_000,
+        );
+        let r1 = harness.call(
+            &guest,
+            json!({"id": "f1", "method": "agent.files", "params": {"target": granted_pane}}),
+        );
+        assert_eq!(r1[0]["result"]["type"], "agent_files", "{r1:?}");
+        assert_eq!(r1[0]["result"]["files"].as_array().unwrap().len(), 0, "{r1:?}");
+        assert_eq!(r1[0]["result"]["revision"], 0, "{r1:?}");
+
+        harness.event_hub.push(crate::api::schema::EventEnvelope {
+            event: crate::api::schema::EventKind::AgentFilesChanged,
+            data: crate::api::schema::EventData::AgentFilesChanged {
+                pane_id: granted_pane.clone(),
+                revision: 111,
+            },
+        });
+
+        // 2) Agent mentions an openable file inside root -> guest sees it and
+        //    receives agent.files_changed with the guest-filtered revision.
+        sessions[0].assistant_at(
+            vec![crate::agent_transcript::tests::text(&format!(
+                "Public: [Shop Report]({})",
+                inside_pdf.display(),
+            ))],
+            "stop",
+            2_000,
+        );
+        let r2 = harness.call(
+            &guest,
+            json!({"id": "f2", "method": "agent.files", "params": {"target": granted_pane}}),
+        );
+        assert_eq!(r2[0]["result"]["type"], "agent_files", "{r2:?}");
+        assert_eq!(r2[0]["result"]["files"].as_array().unwrap().len(), 1, "{r2:?}");
+        assert_eq!(r2[0]["result"]["files"][0]["title"], "Shop Report", "{r2:?}");
+        let guest_rev = r2[0]["result"]["revision"].as_u64().unwrap();
+        assert_ne!(guest_rev, 0);
+
+        harness.event_hub.push(crate::api::schema::EventEnvelope {
+            event: crate::api::schema::EventKind::AgentFilesChanged,
+            data: crate::api::schema::EventData::AgentFilesChanged {
+                pane_id: granted_pane.clone(),
+                revision: 222,
+            },
+        });
+
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let ev: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(ev["event"], "agent_files_changed", "{ev}");
+        assert_eq!(ev["data"]["pane_id"], granted_pane, "{ev}");
+        assert_eq!(ev["data"]["revision"], guest_rev, "{ev}");
+
+        drop(reader);
+        handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

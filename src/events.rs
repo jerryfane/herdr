@@ -683,6 +683,11 @@ pub enum AppEvent {
     AgentBackgroundWorkRefreshed {
         results: Vec<crate::app::BackgroundWorkResult>,
     },
+    /// The agent-files watcher finished a batch and found panes whose file list
+    /// revision changed.
+    AgentFilesRefreshed {
+        changed: Vec<(String, u64)>,
+    },
     /// A background transcript read for a terminal-typed prompt finished.
     /// `page` is `None` when the transcript could not be read.
     PromptLogTextResolved {

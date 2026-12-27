@@ -47,6 +47,7 @@ const CHAT: &[&str] = &[
     "agent.read",
     "agent.transcript",
     "agent.transcript.image",
+    "agent.files",
     "agent.prompt",
     "agent.answer",
     "agent.answer_form",
@@ -145,6 +146,7 @@ const CHAT_EVENTS: &[&str] = &[
     "prompt_log.changed",
     "agent.background_work_changed",
     "pane.tool_requested",
+    "agent.files_changed",
 ];
 
 /// Capabilities an owner browser's `ping` reports: only what this gate
@@ -184,6 +186,7 @@ const CHAT_CAPABILITIES: &[&str] = &[
     "transcript_compacting",
     "pane_show_tool",
     "gitmoot_message_show",
+    "agent_files",
 ];
 const TERMINAL_CAPABILITIES: &[&str] = &[
     "pane_input_stream",
@@ -344,6 +347,7 @@ fn chat_target(method: &Method) -> Result<Option<&str>, ()> {
         Method::AgentRead(params) => &params.target,
         Method::AgentTranscript(params) => &params.target,
         Method::AgentTranscriptImage(params) => &params.target,
+        Method::AgentFiles(params) => &params.target,
         Method::AgentPrompt(params) => &params.target,
         Method::AgentAnswer(params) => &params.target,
         Method::AgentAnswerForm(params) => &params.target,

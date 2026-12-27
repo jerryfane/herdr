@@ -509,6 +509,7 @@ pub(crate) fn default_capabilities() -> Option<ServerCapabilities> {
         #[cfg(not(unix))]
         mcp_grants: false,
         gitmoot_message_show: true,
+        agent_files: true,
     })
 }
 
@@ -2436,6 +2437,7 @@ fn routable_target_mut(method: &mut Method) -> Option<&mut String> {
         Method::AgentRead(params) => Some(&mut params.target),
         Method::AgentTranscript(params) => Some(&mut params.target),
         Method::AgentTranscriptImage(params) => Some(&mut params.target),
+        Method::AgentFiles(params) => Some(&mut params.target),
         // A remote agent's topics are served by its own Herdr, which reaches
         // the agent's control socket locally; the socket never crosses machines.
         Method::AgentTopicsList(params) => Some(&mut params.target),
@@ -3863,7 +3865,7 @@ fn stream_subscriptions_watched_filtered(
     heartbeat_interval: Duration,
     mut watch: Option<&mut dyn FnMut() -> Option<String>>,
     mut event_filter: Option<
-        &mut dyn FnMut(&crate::api::schema::SubscriptionStreamPayload) -> bool,
+        &mut dyn FnMut(&mut crate::api::schema::SubscriptionStreamPayload) -> bool,
     >,
 ) -> std::io::Result<()> {
     let events_v2 = params.events_v2;
@@ -3966,9 +3968,9 @@ fn stream_subscriptions_watched_filtered(
             }
             wrote = true;
         }
-        for (_, line) in lines.drain(..) {
+        for (_, mut line) in lines.drain(..) {
             if let Some(filter) = event_filter.as_deref_mut() {
-                if !filter(&line.payload) {
+                if !filter(&mut line.payload) {
                     continue;
                 }
             }
@@ -5009,6 +5011,7 @@ mod tests {
                 guest_tools: false,
                 mcp_grants: false,
                 gitmoot_message_show: false,
+                agent_files: false,
             }),
             None,
             None,
@@ -6634,6 +6637,7 @@ mod federation_tests {
             ("agent.read", AllowedAt(Observe)),
             ("agent.transcript", AllowedAt(Observe)),
             ("agent.transcript.image", AllowedAt(Observe)),
+            ("agent.files", AllowedAt(Observe)),
             ("agent.topics.list", AllowedAt(Observe)),
             ("agent.topics.new", AllowedAt(Interact)),
             ("agent.topics.send", AllowedAt(Interact)),

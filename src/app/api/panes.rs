@@ -642,6 +642,12 @@ impl App {
             PaneToolKind::Files | PaneToolKind::Prompts => (None, None),
         };
 
+        let requested_at_ms = crate::app::actions::current_unix_ms();
+        if params.tool == PaneToolKind::Preview {
+            if let Some(ref preview_path) = path {
+                self.record_agent_shown_file(ws_idx, pane_id, preview_path, requested_at_ms);
+            }
+        }
         self.emit_event(EventEnvelope {
             event: EventKind::PaneToolRequested,
             data: EventData::PaneToolRequested {
@@ -649,7 +655,7 @@ impl App {
                 tool: params.tool,
                 path,
                 terminal_id,
-                requested_at_ms: crate::app::actions::current_unix_ms(),
+                requested_at_ms,
             },
         });
         encode_success(id, ResponseResult::Ok {})

@@ -146,6 +146,7 @@ pub(crate) fn federation_method_policy(method_wire_name: &str) -> FederationMeth
         | "agent.read"
         | "agent.transcript"
         | "agent.transcript.image"
+        | "agent.files"
         | "agent.topics.list"
         | "agent.explain"
         | "agent.avatar.get"

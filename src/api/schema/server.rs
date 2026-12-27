@@ -330,4 +330,8 @@ pub struct ServerCapabilities {
     /// browsers) to read a single gitmoot message by numeric ID.
     #[serde(default)]
     pub gitmoot_message_show: bool,
+    /// Serves `agent.files` and emits `agent.files_changed` for files the agent
+    /// named or sent in its conversation (omp, Claude Code, and Codex).
+    #[serde(default)]
+    pub agent_files: bool,
 }

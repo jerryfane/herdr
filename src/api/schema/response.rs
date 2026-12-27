@@ -312,6 +312,14 @@ pub enum ResponseResult {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         relay_entries: bool,
     },
+    /// `agent.files`: files the agent named or sent in this conversation,
+    /// newest first.
+    AgentFiles {
+        files: Vec<super::transcript::AgentFileItem>,
+        revision: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<String>,
+    },
     /// `agent.topics.list`: the agent's topics, as Herdr last heard them from
     /// the agent (or, before the agent first answers, as the session file
     /// records them: `stale`, every `state` `unknown`). Herdr answers at once

@@ -88,6 +88,7 @@ const READ: &[&str] = &[
     "agent.get",
     "agent.read",
     "agent.transcript",
+    "agent.files",
     "agent.topics.list",
     "agent.explain",
     "fence.explain",

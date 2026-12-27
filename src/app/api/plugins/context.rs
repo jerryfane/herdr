@@ -210,7 +210,8 @@ impl App {
                 }),
             EventData::PromptLogChanged { .. } => empty_plugin_context(correlation_id),
             EventData::AgentBackgroundWorkChanged { pane_id, .. }
-            | EventData::PaneToolRequested { pane_id, .. } => self
+            | EventData::PaneToolRequested { pane_id, .. }
+            | EventData::AgentFilesChanged { pane_id, .. } => self
                 .plugin_context_for_public_pane_id(pane_id, correlation_id)
                 .unwrap_or_else(|| {
                     let mut context = empty_plugin_context(correlation_id);

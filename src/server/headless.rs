@@ -591,6 +591,7 @@ impl HeadlessServer {
             // one place, after every mutation this tick could make.
             self.app.sync_prompt_log();
             self.app.sync_background_work(now);
+            self.app.sync_agent_files(now);
             self.app.run_hibernate_sweep(now);
             self.app.progress_hibernation_wakes(now);
             self.deliver_held_wake_input();
@@ -3526,6 +3527,11 @@ impl HeadlessServer {
             // stall the main loop.
             self.app
                 .handle_deferred_transcript_request(msg.request, msg.respond_to);
+            return changed;
+        }
+        if matches!(&msg.request.method, api::schema::Method::AgentFiles(_)) {
+            self.app
+                .handle_deferred_agent_files_request(msg.request, msg.respond_to);
             return changed;
         }
         if matches!(&msg.request.method, api::schema::Method::GramGetFile(_)) {
