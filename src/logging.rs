@@ -2,12 +2,16 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use tracing_subscriber::fmt::writer::MakeWriter;
 use tracing_subscriber::EnvFilter;
 
 const DEFAULT_MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
 const DEFAULT_RETAINED_LOG_FILES: usize = 0;
+/// How long the log drops lines after an error before it opens its file again, so a
+/// full disk costs one attempt per delay instead of one per line.
+const LOG_RETRY_DELAY: Duration = Duration::from_secs(30);
 
 pub(crate) fn init_file_logging(file_name: &str) {
     let Ok(make_writer) = RotatingFileMakeWriter::new(
@@ -492,7 +496,7 @@ impl RotatingFileMakeWriter {
             retained_files,
             file: None,
             current_size: 0,
-            disabled: false,
+            retry_at: None,
         };
         state.open_current_file()?;
         Ok(Self {
@@ -520,11 +524,11 @@ impl Write for RotatingFileGuard {
         let Ok(mut state) = self.state.lock() else {
             return Ok(buf.len());
         };
-        if state.disabled {
+        if state.retry_at.is_some_and(|at| Instant::now() < at) {
             return Ok(buf.len());
         }
         if state.rotate_if_needed(buf.len() as u64).is_err() {
-            state.disabled = true;
+            state.pause_after_error();
             return Ok(buf.len());
         }
         if let Some(file) = state.file.as_mut() {
@@ -534,7 +538,7 @@ impl Write for RotatingFileGuard {
                     Ok(written)
                 }
                 Err(_) => {
-                    state.disabled = true;
+                    state.pause_after_error();
                     Ok(buf.len())
                 }
             }
@@ -547,14 +551,11 @@ impl Write for RotatingFileGuard {
         let Ok(mut state) = self.state.lock() else {
             return Ok(());
         };
-        if state.disabled {
-            return Ok(());
-        }
         match state.file.as_mut() {
             Some(file) => match file.flush() {
                 Ok(()) => Ok(()),
                 Err(_) => {
-                    state.disabled = true;
+                    state.pause_after_error();
                     Ok(())
                 }
             },
@@ -569,10 +570,15 @@ struct RotatingFileState {
     retained_files: usize,
     file: Option<File>,
     current_size: u64,
-    disabled: bool,
+    /// Set by an error: lines before this moment are dropped.
+    retry_at: Option<Instant>,
 }
 
 impl RotatingFileState {
+    fn pause_after_error(&mut self) {
+        self.file = None;
+        self.retry_at = Some(Instant::now() + LOG_RETRY_DELAY);
+    }
     fn rotate_if_needed(&mut self, incoming_len: u64) -> io::Result<()> {
         if self.file.is_none() {
             self.open_current_file()?;
@@ -683,7 +689,7 @@ mod tests {
             retained_files: 2,
             file: None,
             current_size: 0,
-            disabled: false,
+            retry_at: None,
         };
         state.rotate_files().unwrap();
 
@@ -716,6 +722,32 @@ mod tests {
 
         assert_eq!(fs::read_to_string(&path).unwrap(), "abc");
         assert!(!rotated_log_path(&path, 1).exists());
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// 2026-11-30: a disk that was full for a while ended the server log until the
+    /// server was replaced a day later. `/dev/full` fails writes like a full disk.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_log_continues_after_a_full_disk() {
+        fn let_the_retry_delay_pass(writer: &RotatingFileMakeWriter) {
+            writer.state.lock().unwrap().retry_at = Some(Instant::now());
+        }
+
+        let path = temp_log_path("full-disk");
+        let dir = path.parent().unwrap().to_path_buf();
+        let writer = RotatingFileMakeWriter::new(dir.clone(), "herdr.log", 1024, 0).unwrap();
+        let full = OpenOptions::new().write(true).open("/dev/full").unwrap();
+        writer.state.lock().unwrap().file = Some(full);
+
+        let mut guard = writer.make_writer();
+        guard.write_all(b"lost\n").unwrap();
+        guard.write_all(b"too soon\n").unwrap();
+        let_the_retry_delay_pass(&writer);
+        guard.write_all(b"back\n").unwrap();
+
+        assert_eq!(fs::read_to_string(&path).unwrap(), "back\n");
 
         let _ = fs::remove_dir_all(dir);
     }
