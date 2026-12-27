@@ -294,14 +294,8 @@ fn scan_sibling_folders(reported: &Path) -> Option<PathBuf> {
 
     let entries = std::fs::read_dir(&canonical_root).ok()?;
     let mut candidates: Vec<Candidate> = Vec::new();
-    let mut inspected = 0usize;
 
-    for entry in entries {
-        if inspected >= MAX_SIBLING_DIRS {
-            break;
-        }
-        inspected += 1;
-
+    for entry in entries.take(MAX_SIBLING_DIRS) {
         let Ok(entry) = entry else { continue };
         let Ok(file_type) = entry.file_type() else {
             continue;
