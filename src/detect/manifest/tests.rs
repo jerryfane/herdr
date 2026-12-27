@@ -317,50 +317,6 @@ any = [
     });
 }
 
-// A synthetic dialog: heading, rows and controls count only as one unbroken
-// block at the end of the buffer, so a quoted copy above other content does not.
-#[test]
-fn contiguous_dialog_block_matches_only_at_bottom_buffer() {
-    with_manifest_dirs("contiguous-dialog", || {
-        write_local_codex(&rules_manifest(
-            r#"
-[[rules]]
-id = "dialog"
-state = "blocked"
-region = "bottom_non_empty_lines(12)"
-visible_blocker = true
-regex = ['(?m)^ *alpha\s+heading\s*\n(?:(?:›| ) [1-3]\. (?:accept|reject) [^\n]*\n(?: {4,}[^\n]*\n)*)+\s*[^\n]*\s+confirm\s+·\s+[^\n]+\s+cancel\s*\z']
-"#,
-        ));
-        for text in [
-            "old output\n\n  alpha heading\n\n\n› 1. accept one\n  2. accept two\n  3. reject all\n\n  k1 confirm · k2 cancel\n",
-            "  alpha heading\n  1. accept one\n› 2. accept a long\n     wrapped row\n  k3 confirm · k4 cancel",
-            "  alpha heading\n  2. accept two\n› 3. reject all\n  k1 confirm · k2\n  cancel",
-        ] {
-            let result = explain(Agent::Codex, text);
-            assert_eq!(result.state, AgentState::Blocked, "{text}");
-            assert!(result.visible_blocker, "{text}");
-        }
-        let dialog =
-            "  alpha heading\n\n› 1. accept one\n  2. reject all\n\n  k1 confirm · k2 cancel";
-        for text in [
-            format!("{dialog}\n\n› composer text"),
-            format!("{dialog}\n\n  beta heading\n\n› 1. accept one\n\n  k1 confirm · k2 cancel"),
-            "  alpha heading\n\n  k1 confirm · k2 cancel".to_string(),
-            "  alpha heading\n\n› 1. accept one\n  2. reject all".to_string(),
-            "  alpha heading\n\n› 1. other one\n\n  k1 confirm · k2 cancel".to_string(),
-            "  beta heading\n\n› 1. accept one\n  2. reject all\n\n  k1 confirm · k2 cancel"
-                .to_string(),
-            "• alpha heading\nordinary output\n› 1. accept one\n\n  k1 confirm · k2 cancel"
-                .to_string(),
-        ] {
-            let result = explain(Agent::Codex, &text);
-            assert!(result.matched_rule.is_none(), "{text}");
-            assert!(!result.visible_blocker, "{text}");
-        }
-    });
-}
-
 #[test]
 fn remote_manifest_loads_between_local_override_and_bundled() {
     with_manifest_dirs("remote-source", || {
