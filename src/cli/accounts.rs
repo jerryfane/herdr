@@ -175,6 +175,15 @@ fn run_prepare(args: &[String]) -> std::io::Result<i32> {
             println!("  trusted directory       {dir}");
         }
     }
+
+    // Without the hook in this config home its agents report no session, and herdr
+    // cannot restart them.
+    let config_dir = std::path::Path::new(&account.config_dir);
+    if let Err(err) = crate::integration::ensure_claude_session_hook(config_dir) {
+        eprintln!("could not install the claude integration for {id}: {err}");
+        return Ok(1);
+    }
+    println!("  claude integration      installed");
     Ok(0)
 }
 
@@ -337,6 +346,8 @@ fn print_help() {
     println!("         this: `claude auth login` writes credentials and nothing else, so a");
     println!("         freshly signed-in account still opens the theme picker on launch and");
     println!("         any agent moved onto it is destroyed reaching that picker.");
+    println!("         Also installs the claude integration there if it is missing, so");
+    println!("         the account's agents can be restarted.");
     println!();
     println!("         Run it while the account is idle — Claude Code rewrites this file as");
     println!("         it runs, and a concurrent write would be lost.");

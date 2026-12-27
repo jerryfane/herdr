@@ -94,6 +94,25 @@ pub(crate) fn install(content: &str, settings_path: &Path, hook_path: &Path) -> 
     )
 }
 
+/// Whether these settings run the hook at `hook_path` when a session starts.
+pub(crate) fn runs_session_hook(content: &str, hook_path: &Path) -> bool {
+    let Ok(settings) = serde_json::from_str::<Value>(content) else {
+        return false;
+    };
+    let commands = hook_command_variants(hook_path, Some("session"));
+    settings["hooks"]["SessionStart"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry["hooks"].as_array())
+        .flatten()
+        .any(|hook| {
+            commands
+                .iter()
+                .any(|command| is_matching_command_hook(hook, command))
+        })
+}
+
 pub(crate) fn uninstall(
     content: &str,
     settings_path: &Path,

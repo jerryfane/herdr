@@ -1306,6 +1306,36 @@ impl App {
         );
     }
 
+    /// Why a Claude agent has no session, when the cause is a config home without
+    /// herdr's integration: nothing there reports the session. `None` otherwise.
+    fn missing_claude_integration_message(
+        &self,
+        terminal_id: &crate::terminal::TerminalId,
+    ) -> Option<String> {
+        let terminal = self.state.terminals.get(terminal_id)?;
+        if terminal.effective_known_agent() != Some(crate::detect::Agent::Claude) {
+            return None;
+        }
+        let dir = match terminal.agent_account.as_deref() {
+            Some(account_id) => std::path::PathBuf::from(
+                &self
+                    .loaded_accounts
+                    .iter()
+                    .find(|account| account.id == account_id)?
+                    .config_dir,
+            ),
+            None => crate::integration::claude_dir().ok()?,
+        };
+        if crate::integration::claude_session_hook_installed(&dir) {
+            return None;
+        }
+        Some(format!(
+            "the Claude integration is not installed in {}, so this agent never reported its session. Install it with `{}`, then start the agent again",
+            dir.display(),
+            crate::integration::claude_install_command(&dir)
+        ))
+    }
+
     /// Restart an agent in place: kill its harness process and reopen the same
     /// session with `--resume`, keeping the pane. The resume plan is built from
     /// the LIVE session identity already resident on the terminal (no
@@ -1365,7 +1395,10 @@ impl App {
             return Err(encode_error(
                 id,
                 "no_resumable_session",
-                "agent has no resumable session — not a herdr-launched agent, or no session was reported",
+                self.missing_claude_integration_message(&terminal_id)
+                    .unwrap_or_else(|| {
+                        "agent has no resumable session — not a herdr-launched agent, or no session was reported".to_string()
+                    }),
             ));
         };
         // FAIL LOUD before tearing anything down (#477): the agent resumes in its
@@ -10797,6 +10830,67 @@ How is Antigravity doing this session? (optional)
             .pending_agent_resume_plan
             .is_none());
         super::super::test_support::shutdown_test_runtimes(&mut app);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn agent_restart_names_a_missing_claude_integration_and_its_repair() {
+        let dir = swap_temp_root("no-integration");
+        let mut app = app_with_agent();
+        app.loaded_accounts = vec![swap_account("work", &dir)];
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.workspaces[0].tabs[0].panes[&pane_id]
+            .attached_terminal_id
+            .clone();
+        {
+            let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+            terminal.set_agent_name("noresume".into());
+            terminal.set_detected_state(Some(Agent::Claude), AgentState::Working);
+            terminal.agent_account = Some("work".into());
+        }
+        let restart_error = |app: &mut App| {
+            let response = app.handle_agent_restart(
+                "req".into(),
+                AgentRestartParams {
+                    target: "noresume".into(),
+                    account: None,
+                },
+            );
+            serde_json::from_str::<crate::api::schema::ErrorResponse>(&response)
+                .unwrap()
+                .error
+        };
+
+        let error = restart_error(&mut app);
+        assert_eq!(error.code, "no_resumable_session");
+        let repair = format!(
+            "CLAUDE_CONFIG_DIR='{}' herdr integration install claude",
+            dir.display()
+        );
+        assert!(error.message.contains(&repair), "{}", error.message);
+
+        // With the integration in place the session is missing for another reason, so
+        // the error must not send the user to install it.
+        let hook = dir.join("hooks/herdr-agent-state.sh");
+        std::fs::create_dir_all(dir.join("hooks")).unwrap();
+        std::fs::write(&hook, "#!/bin/sh\n").unwrap();
+        std::fs::write(
+            dir.join("settings.json"),
+            serde_json::json!({"hooks": {"SessionStart": [{"hooks": [{
+                "type": "command",
+                "command": format!("bash '{}' session", hook.display()),
+            }]}]}})
+            .to_string(),
+        )
+        .unwrap();
+        let error = restart_error(&mut app);
+        assert_eq!(error.code, "no_resumable_session");
+        assert!(
+            !error.message.contains("integration install"),
+            "{}",
+            error.message
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     fn arm_codex_agent(app: &mut App, name: &str) -> crate::terminal::TerminalId {
