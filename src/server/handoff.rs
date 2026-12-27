@@ -14,10 +14,15 @@ use std::time::Duration;
 #[cfg(unix)]
 use serde::{Deserialize, Serialize};
 #[cfg(unix)]
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 #[cfg(unix)]
 const HANDOFF_VERSION: u32 = 1;
+/// Starts the line an import server sends instead of `validated` or `restored` when it
+/// gives up; the reason follows. A server from before this line fails the handoff on it
+/// as on any other unexpected answer, and an older import server just closes the stream.
+#[cfg(unix)]
+const REJECTED: &str = "rejected ";
 #[cfg(unix)]
 const READY_TIMEOUT: Duration = Duration::from_secs(30);
 // Descriptors are transferred in batches of this size. A single SCM_RIGHTS
@@ -186,7 +191,7 @@ pub(crate) fn accept_and_validate_on(
     stream.flush()?;
 
     stream.set_read_timeout(Some(READY_TIMEOUT))?;
-    let validated = read_line_unbuffered(&mut stream)?;
+    let validated = read_import_answer(&mut stream)?;
     if validated.trim_end() != "validated" {
         return Err(io::Error::other("handoff import did not validate manifest"));
     }
@@ -194,12 +199,25 @@ pub(crate) fn accept_and_validate_on(
     Ok(stream)
 }
 
+/// The import server's next line; a rejection is an error that names its reason.
+#[cfg(unix)]
+fn read_import_answer(stream: &mut UnixStream) -> io::Result<String> {
+    let line = read_line_unbuffered(stream)?;
+    match line.strip_prefix(REJECTED) {
+        Some(reason) => Err(io::Error::other(format!(
+            "the new server refused the handoff: {}",
+            reason.trim_end()
+        ))),
+        None => Ok(line),
+    }
+}
+
 #[cfg(unix)]
 pub(crate) fn send_fds_and_wait_restored(stream: &mut UnixStream, fds: &[RawFd]) -> io::Result<()> {
     send_fds(stream, fds)?;
 
     stream.set_read_timeout(Some(READY_TIMEOUT))?;
-    let restored = read_line_unbuffered(&mut *stream)?;
+    let restored = read_import_answer(stream)?;
     if restored.trim_end() != "restored" {
         return Err(io::Error::other(
             "handoff import did not report restored runtimes",
@@ -298,12 +316,30 @@ pub(crate) fn wait_owned_ack(stream: &mut UnixStream, timeout: Duration) -> io::
 
 #[cfg(unix)]
 pub(crate) fn receive(socket_path: &Path, token: &str) -> io::Result<ReceivedHandoff> {
-    let mut stream = UnixStream::connect(socket_path)?;
+    let mut stream = UnixStream::connect(socket_path).inspect_err(log_import_failure)?;
+    match receive_on(&mut stream, token) {
+        Ok((manifest, fds)) => Ok(ReceivedHandoff {
+            manifest,
+            fds,
+            stream,
+        }),
+        Err(err) => {
+            // Logged first: the old server kills this process once it has the line.
+            log_import_failure(&err);
+            // Best effort: the old server may be what went away.
+            let _ = stream.write_all(format!("{REJECTED}{err}\n").as_bytes());
+            Err(err)
+        }
+    }
+}
+
+#[cfg(unix)]
+fn receive_on(stream: &mut UnixStream, token: &str) -> io::Result<(HandoffManifest, Vec<RawFd>)> {
     stream.write_all(token.as_bytes())?;
     stream.write_all(b"\n")?;
     stream.flush()?;
 
-    let manifest_line = read_line_unbuffered(&mut stream)?;
+    let manifest_line = read_line_unbuffered(stream)?;
     let manifest: HandoffManifest =
         serde_json::from_str(&manifest_line).map_err(io::Error::other)?;
     if manifest.version != HANDOFF_VERSION {
@@ -335,12 +371,8 @@ pub(crate) fn receive(socket_path: &Path, token: &str) -> io::Result<ReceivedHan
     }
     stream.write_all(b"validated\n")?;
     stream.flush()?;
-    let fds = recv_fds(&stream, manifest.panes.len())?;
-    Ok(ReceivedHandoff {
-        manifest,
-        fds,
-        stream,
-    })
+    let fds = recv_fds(stream, manifest.panes.len())?;
+    Ok((manifest, fds))
 }
 
 #[cfg(unix)]
@@ -653,6 +685,13 @@ fn recv_fd_batch(stream: &UnixStream, wanted: usize) -> io::Result<Vec<RawFd>> {
 #[cfg(unix)]
 pub(crate) fn log_import_result(panes: usize) {
     info!(panes, "handoff import ready");
+}
+
+/// The import server's stderr goes nowhere, so its log is the only place an old server
+/// that doesn't know [`REJECTED`] leaves the reason.
+#[cfg(unix)]
+fn log_import_failure(err: &io::Error) {
+    error!(err = %err, "handoff import failed");
 }
 
 #[cfg(all(test, unix))]

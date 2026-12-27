@@ -1605,10 +1605,7 @@ impl App {
             input_prompt_kind: pane.input_prompt_kind,
             composer: pane.composer.clone(),
             screen_detection_skipped: terminal.full_lifecycle_hook_authority_active(),
-            stop_reason: terminal
-                .hook_authority
-                .as_ref()
-                .and_then(|authority| authority.stop_reason),
+            stop_reason: pane.stop_reason,
             state_labels: pane.state_labels.clone(),
             tokens: pane.tokens.clone(),
             agent_session: pane.agent_session.clone(),

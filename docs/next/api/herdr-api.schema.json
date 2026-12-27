@@ -108,6 +108,21 @@
           ],
           "type": "string"
         },
+        "AgentStopReason": {
+          "description": "Why an agent's last run ended, when no input to its pane resolves the cause.",
+          "oneOf": [
+            {
+              "const": "usage_limit",
+              "description": "The provider refused the run because the account's usage limit is reached.",
+              "type": "string"
+            },
+            {
+              "const": "unknown",
+              "description": "A reason this version does not know yet.",
+              "type": "string"
+            }
+          ]
+        },
         "AgentTopicChangeReason": {
           "description": "Why a topic changed (`agent.topics.changed`).",
           "oneOf": [
@@ -906,6 +921,16 @@
                   },
                   "type": "object"
                 },
+                "stop_reason": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/schemas/event/$defs/AgentStopReason"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
                 "title": {
                   "type": [
                     "string",
@@ -1528,6 +1553,17 @@
                 "type": "string"
               },
               "type": "object"
+            },
+            "stop_reason": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/event/$defs/AgentStopReason"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Why the agent's last run ended, when its integration reported a cause\nthat no input to the pane resolves. The next run clears it."
             },
             "tab_id": {
               "type": "string"
@@ -11765,6 +11801,21 @@
           ],
           "type": "string"
         },
+        "AgentStopReason": {
+          "description": "Why an agent's last run ended, when no input to its pane resolves the cause.",
+          "oneOf": [
+            {
+              "const": "usage_limit",
+              "description": "The provider refused the run because the account's usage limit is reached.",
+              "type": "string"
+            },
+            {
+              "const": "unknown",
+              "description": "A reason this version does not know yet.",
+              "type": "string"
+            }
+          ]
+        },
         "ComposerAuthor": {
           "oneOf": [
             {
@@ -11978,6 +12029,16 @@
               },
               "type": "object"
             },
+            "stop_reason": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/subscription_event/$defs/AgentStopReason"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "title": {
               "type": [
                 "string",
@@ -12144,6 +12205,17 @@
                 "type": "string"
               },
               "type": "object"
+            },
+            "stop_reason": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/subscription_event/$defs/AgentStopReason"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Why the agent's last run ended, when its integration reported a cause\nthat no input to the pane resolves. The next run clears it."
             },
             "tab_id": {
               "type": "string"
@@ -12540,6 +12612,21 @@
             "unknown"
           ],
           "type": "string"
+        },
+        "AgentStopReason": {
+          "description": "Why an agent's last run ended, when no input to its pane resolves the cause.",
+          "oneOf": [
+            {
+              "const": "usage_limit",
+              "description": "The provider refused the run because the account's usage limit is reached.",
+              "type": "string"
+            },
+            {
+              "const": "unknown",
+              "description": "A reason this version does not know yet.",
+              "type": "string"
+            }
+          ]
         },
         "AgentTopicChangeReason": {
           "description": "Why a topic changed (`agent.topics.changed`).",
@@ -13339,6 +13426,16 @@
                   },
                   "type": "object"
                 },
+                "stop_reason": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/schemas/subscription_stream_event/$defs/AgentStopReason"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
                 "title": {
                   "type": [
                     "string",
@@ -13884,6 +13981,16 @@
               },
               "type": "object"
             },
+            "stop_reason": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/subscription_stream_event/$defs/AgentStopReason"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "title": {
               "type": [
                 "string",
@@ -14050,6 +14157,17 @@
                 "type": "string"
               },
               "type": "object"
+            },
+            "stop_reason": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/subscription_stream_event/$defs/AgentStopReason"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Why the agent's last run ended, when its integration reported a cause\nthat no input to the pane resolves. The next run clears it."
             },
             "tab_id": {
               "type": "string"
@@ -17205,6 +17323,16 @@
                   },
                   "type": "object"
                 },
+                "stop_reason": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/schemas/success_response/$defs/AgentStopReason"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
                 "title": {
                   "type": [
                     "string",
@@ -19501,6 +19629,17 @@
                 "type": "string"
               },
               "type": "object"
+            },
+            "stop_reason": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/AgentStopReason"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Why the agent's last run ended, when its integration reported a cause\nthat no input to the pane resolves. The next run clears it."
             },
             "tab_id": {
               "type": "string"

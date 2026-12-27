@@ -546,6 +546,8 @@ pub struct PaneAgentStatusChangedEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_prompt_kind: Option<crate::detect::InputPromptKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<super::panes::AgentStopReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
@@ -719,6 +721,8 @@ pub enum EventData {
         input_pending: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         input_prompt_kind: Option<crate::detect::InputPromptKind>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stop_reason: Option<super::panes::AgentStopReason>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         agent: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -2101,9 +2101,19 @@ fn live_handoff_bad_expected_protocol_rolls_back_old_server() {
             "params": {"expected_protocol": 999999}
         }),
     );
+    // The reason must reach the caller, and the log for a caller whose old server
+    // doesn't know the rejection line.
+    let reason = "handoff expected protocol 999999, but this server speaks protocol";
+    let message = failed["error"]["message"].as_str().unwrap_or_default();
     assert!(
-        failed.get("error").is_some(),
-        "bad protocol handoff should fail: {failed}"
+        message.contains(reason),
+        "bad protocol handoff should say why it failed: {failed}"
+    );
+    let log = fs::read_to_string(config_home.join("herdr-dev/herdr-server.log")).unwrap();
+    assert!(
+        log.lines()
+            .any(|line| line.contains("handoff import failed") && line.contains(reason)),
+        "the import server should log why it refused: {log}"
     );
     wait_for_api(&api_socket, Duration::from_secs(5));
     assert_eq!(unsafe { libc::kill(child_pid as libc::pid_t, 0) }, 0);
