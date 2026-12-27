@@ -54,23 +54,102 @@ try {
 } catch {
 }
 
+function Split-CommandLine([string]$Line) {
+    $backslash = [char]92
+    $quote = [char]34
+    $index = 0
+    while ($index -lt $Line.Length) {
+        if ($Line[$index] -eq [char]32 -or $Line[$index] -eq [char]9) { $index++; continue }
+        $word = New-Object System.Text.StringBuilder
+        $inQuote = $false
+        $slashes = 0
+        while ($index -lt $Line.Length) {
+            $c = $Line[$index]
+            if (($c -eq [char]32 -or $c -eq [char]9) -and -not $inQuote) { break }
+            $index++
+            if ($c -eq $backslash) { $slashes++; continue }
+            if ($c -eq $quote) {
+                [void]$word.Append($backslash, [int][math]::Floor($slashes / 2))
+                if ($slashes % 2 -eq 0) {
+                    if ($inQuote -and $index -lt $Line.Length -and $Line[$index] -eq $quote) {
+                        [void]$word.Append($quote)
+                        $index++
+                    }
+                    $inQuote = -not $inQuote
+                } else {
+                    [void]$word.Append($quote)
+                }
+                $slashes = 0
+                continue
+            }
+            [void]$word.Append($backslash, $slashes)
+            $slashes = 0
+            [void]$word.Append($c)
+        }
+        [void]$word.Append($backslash, $slashes)
+        $word.ToString()
+    }
+}
+
+function ConvertTo-AsciiJson([string]$Json) {
+    return [System.Text.RegularExpressions.Regex]::Replace(
+        $Json,
+        '[^\x00-\x7F]',
+        { param($m) '\u{0:x4}' -f [int][char]$m.Value[0] }
+    )
+}
+
 function Test-HeadlessClaude {
     if (-not [string]::IsNullOrWhiteSpace($env:CLAUDE_CODE_ENTRYPOINT) -and $env:CLAUDE_CODE_ENTRYPOINT.ToLowerInvariant().StartsWith("sdk")) {
         return $true
     }
+    $claudeNames = @("claude", "claude.exe")
+    $interpreters = '^(node|bun|deno|python3?|sh|bash|zsh)(\.exe)?$'
+    $valueFlags = @(
+        "--agent", "--agents", "--append-system-prompt", "--append-system-prompt-file",
+        "--autocompact", "--debug-file", "--effort", "--environment", "--fallback-model",
+        "--input-format", "--json-schema", "--max-budget-usd", "--max-turns", "--model",
+        "-n", "--name", "--output-format", "--permission-mode", "--permission-prompt-tool",
+        "--plugin-dir", "-r", "--resume", "--session-id", "--setting-sources", "--settings",
+        "--system-prompt", "--system-prompt-file", "--tools"
+    )
     try {
         $processId = $PID
-        for ($depth = 0; $depth -lt 6; $depth++) {
+        for ($depth = 0; $depth -lt 8; $depth++) {
             $proc = Get-CimInstance Win32_Process -Filter "ProcessId=$processId" -ErrorAction Stop
-            if ($null -eq $proc) { break }
-            $cmdLine = "$($proc.CommandLine)"
-            if ($cmdLine -match '(?i)(^|[\s"\\])claude(\.exe)?(\s|"|$)') {
-                return ($cmdLine -match '(?i)(^|\s)(-p|--print(=|\s|$)|--bare(\s|$))')
+            if ($null -eq $proc -or $null -eq $proc.CommandLine) { return $true }
+            $argv = @(Split-CommandLine "$($proc.CommandLine)")
+            $skip = 0
+            if ($argv.Count -gt 0) {
+                $first = [System.IO.Path]::GetFileName($argv[0]).ToLowerInvariant()
+                if ($claudeNames -contains $first) {
+                    $skip = 1
+                } elseif ($argv.Count -gt 1 -and $first -match $interpreters -and
+                    $claudeNames -contains [System.IO.Path]::GetFileName($argv[1]).ToLowerInvariant()) {
+                    $skip = 2
+                }
+            }
+            if ($skip -gt 0) {
+                $args = @($argv | Select-Object -Skip $skip)
+                $index = 0
+                while ($index -lt $args.Count) {
+                    $arg = $args[$index]
+                    $index++
+                    if ($arg -ceq "--") { break }
+                    if ($arg -ceq "-p" -or $arg -ceq "--print" -or $arg -ceq "--bare" -or $arg.StartsWith("--print=")) {
+                        return $true
+                    }
+                    if ($valueFlags -ccontains $arg) {
+                        $index++
+                    }
+                }
+                return $false
             }
             $processId = [int]$proc.ParentProcessId
             if ($processId -le 0) { break }
         }
     } catch {
+        return $true
     }
     return $false
 }
@@ -80,11 +159,12 @@ if ($env:HERDR_REPLY_HINT -ne "0" -and -not (Test-HeadlessClaude)) {
 "__HERDR_REPLY_HINT_JSON__"
 '@ | ConvertFrom-Json
     if (-not [string]::IsNullOrWhiteSpace($herdrReplyHint) -and $herdrReplyHint -cne ("__HERDR_REPLY_HINT_" + "JSON__")) {
-        [pscustomobject]@{
+        $json = [pscustomobject]@{
             hookSpecificOutput = [pscustomobject]@{
                 hookEventName = "SessionStart"
                 additionalContext = $herdrReplyHint
             }
         } | ConvertTo-Json -Compress -Depth 4
+        ConvertTo-AsciiJson $json
     }
 }
