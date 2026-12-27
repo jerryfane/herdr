@@ -195,15 +195,41 @@ pub(crate) struct AgentManifest {
 }
 
 #[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
 enum BuiltinRuleMatcher {
-    AgyProactiveFeedbackSurvey,
+    #[serde(rename = "agy_proactive_feedback_survey")]
+    Survey,
+    #[serde(rename = "agy_survey_open_question")]
+    SurveyOpenQuestion,
+    #[serde(rename = "agy_survey_running")]
+    SurveyRunning,
 }
 
 impl BuiltinRuleMatcher {
     const fn as_str(self) -> &'static str {
         match self {
-            Self::AgyProactiveFeedbackSurvey => "agy_proactive_feedback_survey",
+            Self::Survey => "agy_proactive_feedback_survey",
+            Self::SurveyOpenQuestion => "agy_survey_open_question",
+            Self::SurveyRunning => "agy_survey_running",
+        }
+    }
+
+    const fn min_engine_version(self) -> u32 {
+        match self {
+            Self::Survey => 6,
+            Self::SurveyOpenQuestion | Self::SurveyRunning => 7,
+        }
+    }
+
+    fn matches(self, screen: &str) -> bool {
+        use super::agy_screen::{
+            screen_has_proactive_feedback_survey, survey_activity, SurveyActivity,
+        };
+        match self {
+            Self::Survey => screen_has_proactive_feedback_survey(screen),
+            Self::SurveyOpenQuestion => {
+                survey_activity(screen) == Some(SurveyActivity::OpenQuestion)
+            }
+            Self::SurveyRunning => survey_activity(screen) == Some(SurveyActivity::Running),
         }
     }
 }
@@ -553,13 +579,10 @@ fn evaluate_loaded_manifest(
         .zip(loaded.compiled_rules.iter())
     {
         let region_text = region(input, &rule.region);
-        let matched_rule = match rule.builtin {
-            Some(BuiltinRuleMatcher::AgyProactiveFeedbackSurvey) => {
-                crate::detect::agy_screen::screen_has_proactive_feedback_survey(input.screen)
-                    && compiled_rule_matches(compiled_rule, region_text)
-            }
-            None => compiled_rule_matches(compiled_rule, region_text),
-        };
+        let matched_rule = rule
+            .builtin
+            .is_none_or(|matcher| matcher.matches(input.screen))
+            && compiled_rule_matches(compiled_rule, region_text);
         evaluated_rules.push(EvaluatedRule {
             id: rule.id.clone(),
             priority: rule.priority,
@@ -1558,15 +1581,16 @@ fn validate_manifest(manifest: &AgentManifest) -> Result<(), String> {
                 rule.id, TOP_NON_EMPTY_LINES_ENGINE_VERSION
             ));
         }
-        if rule.builtin.is_some()
-            && manifest
+        if let Some(required) = rule.builtin.map(BuiltinRuleMatcher::min_engine_version) {
+            if manifest
                 .min_engine_version
-                .is_some_and(|version| version < BUILTIN_MATCHER_ENGINE_VERSION)
-        {
-            return Err(format!(
-                "rule {} uses builtin matcher but min_engine_version is below {}",
-                rule.id, BUILTIN_MATCHER_ENGINE_VERSION
-            ));
+                .is_some_and(|version| version < required)
+            {
+                return Err(format!(
+                    "rule {} uses builtin matcher but min_engine_version is below {required}",
+                    rule.id
+                ));
+            }
         }
         validate_rule_gate(rule, &mut complexity)
             .map_err(|err| format!("rule {} has invalid matcher gates: {err}", rule.id))?;
@@ -2006,7 +2030,6 @@ fn region_count(spec: &str, name: &str) -> Option<usize> {
 }
 
 const TOP_NON_EMPTY_LINES_ENGINE_VERSION: u32 = 3;
-const BUILTIN_MATCHER_ENGINE_VERSION: u32 = 6;
 const MAX_TOP_REGION_LINE_COUNT: usize = u16::MAX as usize;
 
 fn top_region_count(spec: &str) -> Option<usize> {
