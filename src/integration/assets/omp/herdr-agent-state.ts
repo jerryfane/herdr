@@ -373,6 +373,9 @@ function stateRequest(
 // reaches omp behind the guest's label, hence the headroom.
 const PROMPT_REPORT_MAX_CHARS = 8192;
 const REPLY_REPORT_MAX_CHARS = 512;
+// Herdr hides the secrets in a run's error, then keeps up to 8 KiB of it. It
+// must see each key whole, so this only keeps the request under its size limit.
+const ERROR_REPORT_MAX_CHARS = 65_536;
 
 function messageText(message: unknown): string {
   const content =
@@ -454,21 +457,6 @@ function runError(event: unknown): string | undefined {
   const messages = Array.isArray(event?.messages) ? event.messages : [];
   const assistant = lastAssistantMessage(messages);
   return assistant?.stopReason === "error" ? assistant.errorMessage : undefined;
-}
-
-// A provider error can quote the key or the URL it refused, and Herdr keeps
-// this text as the reply to the prompt. Hiding too much is the safe mistake.
-// The key prefixes follow `CREDENTIAL_PREFIXES` in gram_redact.rs.
-function reportableError(error: string): string {
-  const redacted = error
-    .replace(
-      /((?:\b(?:bearer|basic)\s|(?:key|token|secret|password)["']?\s*[:=])["'\s]*)[^\s"'&,]{8,}/gi,
-      "$1[redacted]",
-    )
-    .replace(/:\/\/[^\s/@]+@/g, "://[redacted]@")
-    .replace(/\b(?:sk-|gh[pousr]_|github_pat_|glpat-|AKIA|xox[a-z]-|AIza|eyJ)[\w.*-]{8,}/g, "[redacted]")
-    .replace(/(?<![A-Za-z0-9])(?=[A-Za-z]*\d)(?=\d*[A-Za-z])[A-Za-z0-9]{24,}/g, "[redacted]");
-  return capChars(redacted.trim(), REPLY_REPORT_MAX_CHARS);
 }
 
 // omp's own verdict on a failed request (`Flag.UsageLimit` in the assistant
@@ -672,8 +660,9 @@ export default function (pi) {
     compacting = undefined;
   }
 
+  // A pending idle or retry timer keeps running: it changes nothing while
+  // blocked, and nothing else ends a retry hold whose retry never comes.
   function activateBlocked(message: string | undefined) {
-    clearPendingTimers();
     blockedCount += 1;
     blockedMessage = message;
     publishState();
@@ -876,7 +865,7 @@ export default function (pi) {
     agentActive = false;
 
     const error = runError(event);
-    failureMessage = error ? reportableError(error) : undefined;
+    failureMessage = error ? capChars(error.trim(), ERROR_REPORT_MAX_CHARS) : undefined;
     stopReason = runStopReason(event);
     if (error && retryableErrorPattern.test(error)) {
       holdForRetry(retryGraceMs);
