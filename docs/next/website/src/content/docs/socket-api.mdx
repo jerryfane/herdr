@@ -911,6 +911,14 @@ the field leaves none. Herdr does not hibernate an agent while its count is
 above zero, and never hibernates an omp agent automatically until it has
 reported `0`.
 
+An agent whose run ended because the account's usage limit is reached can add
+`stop_reason: "usage_limit"` to the report that ends the run. `agent.get` and
+`agent.list` then carry the same `stop_reason`. `agent_status` is the same as
+after any other run: the agent waits for the limit to reset or for another
+account, not for an answer. The next accepted report without the field clears
+it. The field says how the last run ended, not whether the limit still holds.
+Of the official integrations, only omp reports it.
+
 Session-only official integrations report native session references with `pane.report_agent_session`. State-reporting integrations can still include native session references in `pane.report_agent`. State-independent session reports do not affect waits, notifications, or rollups.
 
 ```json

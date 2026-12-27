@@ -1547,6 +1547,7 @@ impl AppState {
                 process_pid,
                 background_jobs,
                 compacting,
+                stop_reason,
             } => {
                 let native_state_only =
                     crate::agent_resume::is_reserved_native_state_source(&source, &agent_label);
@@ -1590,6 +1591,9 @@ impl AppState {
                             }
                             _ => None,
                         };
+                        if let Some(authority) = terminal.hook_authority.as_mut() {
+                            authority.stop_reason = stop_reason;
+                        }
                     }
                     if mutation.is_some() && reports_omp_runtime {
                         if let Some(session_ref) = runtime_session_ref.as_ref() {
@@ -3700,6 +3704,7 @@ mod tests {
                 process_pid: None,
                 background_jobs: None,
                 compacting: None,
+                stop_reason: None,
             });
             if seq == 2 {
                 assert!(!app.workspaces[1].panes[&pane_id].seen);
@@ -4090,6 +4095,7 @@ mod tests {
             process_pid: None,
             background_jobs: None,
             compacting: None,
+            stop_reason: None,
         });
         state.handle_app_event(AppEvent::AgentResumeReported {
             pane_id,
@@ -4212,6 +4218,7 @@ mod tests {
                 process_pid: None,
                 background_jobs: jobs,
                 compacting: None,
+                stop_reason: None,
             });
             assert_eq!(state.terminals[&terminal_id].reported_background_jobs, jobs);
 
@@ -4260,6 +4267,7 @@ mod tests {
             process_pid: None,
             background_jobs: None,
             compacting: None,
+            stop_reason: None,
         });
 
         assert!(state.terminals[&terminal_id].reported_resume().is_none());
@@ -4370,6 +4378,7 @@ mod tests {
             process_pid: None,
             background_jobs: None,
             compacting: None,
+            stop_reason: None,
         });
         assert!(!state.terminals[&terminal_id].self_reported_agent_active());
 
@@ -4403,6 +4412,7 @@ mod tests {
             process_pid: None,
             background_jobs: None,
             compacting: None,
+            stop_reason: None,
         });
 
         let toast = state.toast.as_ref().unwrap();
@@ -4446,6 +4456,7 @@ mod tests {
             process_pid: None,
             background_jobs: None,
             compacting: None,
+            stop_reason: None,
         });
         state.handle_app_event(AppEvent::StateChanged {
             runtime_epoch: None,
@@ -4500,6 +4511,7 @@ mod tests {
             process_pid: None,
             background_jobs: None,
             compacting: None,
+            stop_reason: None,
         });
         let terminal = state.terminals.get(&terminal_id).unwrap();
         assert_eq!(terminal.state, AgentState::Working);
@@ -4616,6 +4628,7 @@ mod tests {
             process_pid: None,
             background_jobs: None,
             compacting: None,
+            stop_reason: None,
         });
 
         let terminal = state.terminals.get(&terminal_id).unwrap();
@@ -4644,6 +4657,7 @@ mod tests {
             process_pid: None,
             background_jobs: None,
             compacting: None,
+            stop_reason: None,
         });
         assert_eq!(first_updates.len(), 1);
         state.session_dirty = false;
@@ -4660,6 +4674,7 @@ mod tests {
             process_pid: None,
             background_jobs: None,
             compacting: None,
+            stop_reason: None,
         });
 
         assert!(second_updates.is_empty());

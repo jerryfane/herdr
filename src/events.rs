@@ -532,6 +532,8 @@ pub enum AppEvent {
         background_jobs: Option<u32>,
         /// Active context compaction state reported by the agent hook.
         compacting: Option<crate::api::schema::PaneAgentCompacting>,
+        /// Why the run that this report ends stopped.
+        stop_reason: Option<crate::api::schema::AgentStopReason>,
     },
     /// Agent session identity was reported without state authority.
     AgentSessionReported {

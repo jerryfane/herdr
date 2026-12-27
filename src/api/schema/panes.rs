@@ -609,6 +609,17 @@ pub struct PaneAgentCompacting {
     pub manual: bool,
 }
 
+/// Why an agent's last run ended, when no input to its pane resolves the cause.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentStopReason {
+    /// The provider refused the run because the account's usage limit is reached.
+    UsageLimit,
+    /// A reason this version does not know yet.
+    #[serde(other)]
+    Unknown,
+}
+
 crate::cli::projection::cli_params! {
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
     pub struct PaneReportAgentParams => PaneReportAgentProjection {
@@ -641,6 +652,10 @@ crate::cli::projection::cli_params! {
         /// Active context compaction state reported by the agent hook.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub compacting: Option<PaneAgentCompacting> => Field::new(None::<PaneAgentCompacting>),
+        /// Why the run that this report ends stopped. A later report without it
+        /// clears it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub stop_reason: Option<AgentStopReason> => Field::new(None::<AgentStopReason>),
     }
 }
 

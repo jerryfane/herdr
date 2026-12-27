@@ -338,6 +338,7 @@ function stateRequest(
   state: AgentState,
   message?: string,
   compacting?: CompactingPayload,
+  stopReason?: StopReason,
 ): unknown {
   reportedBackgroundJobs = runningBackgroundJobs(jobContext);
   return {
@@ -352,6 +353,7 @@ function stateRequest(
       seq: nextReportSeq(),
       ...(reportedBackgroundJobs === undefined ? {} : { background_jobs: reportedBackgroundJobs }),
       ...(compacting === undefined ? {} : { compacting }),
+      ...(stopReason === undefined ? {} : { stop_reason: stopReason }),
     }),
   };
 }
@@ -411,9 +413,10 @@ function queueState(
   message: string | undefined,
   boundary: boolean,
   compacting?: CompactingPayload,
+  stopReason?: StopReason,
 ): void {
   const item = {
-    request: stateRequest(state, message, compacting),
+    request: stateRequest(state, message, compacting, stopReason),
     replaceable: !boundary,
     status: true,
   };
@@ -457,6 +460,20 @@ function reportableError(error: string): string {
   return capChars(redacted.trim(), REPLY_REPORT_MAX_CHARS);
 }
 
+// omp's own verdict on a failed request (`Flag.UsageLimit` in the assistant
+// message's `errorId`): the account's limit is reached. The error text and
+// status 429 do not tell that from a short throttle.
+const OMP_ERROR_USAGE_LIMIT = 0x0008_0000;
+
+type StopReason = "usage_limit";
+
+function runStopReason(event: { messages?: unknown[] }): StopReason | undefined {
+  const assistant = lastAssistantMessage(event.messages ?? []);
+  return assistant?.stopReason === "error" && (assistant.errorId & OMP_ERROR_USAGE_LIMIT) !== 0
+    ? "usage_limit"
+    : undefined;
+}
+
 function askBlockedMessage(args: any): string {
   const questions = Array.isArray(args?.questions) ? args.questions : [];
   const firstQuestion = questions.find((question: any) => typeof question?.question === "string");
@@ -474,11 +491,13 @@ export default function (pi) {
   let agentActive = false;
   let retryHoldActive = false;
   let failureMessage: string | undefined;
+  let stopReason: StopReason | undefined;
   let blockedCount = 0;
   let blockedMessage: string | undefined;
   let compacting: CompactingState | undefined;
   let lastState: AgentState | undefined;
   let lastMessage: string | undefined;
+  let lastStopReason: StopReason | undefined;
   let lastCompactingKey: string | undefined;
   let idleTimer: ReturnType<typeof setTimeout> | undefined;
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
@@ -524,6 +543,7 @@ export default function (pi) {
   function clearFailureState() {
     retryHoldActive = false;
     failureMessage = undefined;
+    stopReason = undefined;
   }
 
   function desiredState() {
@@ -534,7 +554,7 @@ export default function (pi) {
       return { state: "working" as const, message: undefined };
     }
     // A failed run waits for the next prompt, not for an answer.
-    return { state: "idle" as const, message: failureMessage };
+    return { state: "idle" as const, message: failureMessage, stopReason };
   }
 
   function compactingKey(state: CompactingState | undefined): string | undefined {
@@ -563,8 +583,9 @@ export default function (pi) {
       activeCompacting() ?? (compactingChanged ? { active: false as const } : undefined);
     lastState = next.state;
     lastMessage = next.message;
+    lastStopReason = next.stopReason;
     lastCompactingKey = nextCompactingKey;
-    queueState(next.state, next.message, boundary || compactingChanged, compactingPayload);
+    queueState(next.state, next.message, boundary || compactingChanged, compactingPayload, next.stopReason);
     syncJobRefresh();
   }
 
@@ -575,7 +596,7 @@ export default function (pi) {
     resendTimer = undefined;
     void reportSession();
     if (lastState) {
-      queueState(lastState, lastMessage, true, activeCompacting());
+      queueState(lastState, lastMessage, true, activeCompacting(), lastStopReason);
       syncJobRefresh();
     }
   }
@@ -834,6 +855,7 @@ export default function (pi) {
 
     const error = runError(event);
     failureMessage = error ? reportableError(error) : undefined;
+    stopReason = runStopReason(event);
     if (error && retryableErrorPattern.test(error)) {
       holdForRetry(retryGraceMs);
       return;

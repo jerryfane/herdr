@@ -2342,6 +2342,7 @@ impl App {
             seq: params.seq,
             background_jobs: params.background_jobs,
             compacting: params.compacting,
+            stop_reason: params.stop_reason,
         });
         #[cfg(unix)]
         self.reconcile_agent_control(ws_idx, pane_id);
@@ -3392,6 +3393,7 @@ mod tests {
                 resume_argv: None,
                 background_jobs: None,
                 compacting: None,
+                stop_reason: None,
             };
 
         let response = app
@@ -3473,6 +3475,7 @@ mod tests {
             resume_argv: None,
             background_jobs,
             compacting: None,
+            stop_reason: None,
         };
         let jobs = |app: &App| app.state.terminals[&terminal_id].reported_background_jobs;
 
@@ -3489,6 +3492,53 @@ mod tests {
         let response = app.handle_pane_report_agent("uncounted".into(), report(11, None));
         let _: SuccessResponse = serde_json::from_str(&response).unwrap();
         assert_eq!(jobs(&app), None);
+    }
+
+    #[test]
+    fn agent_get_tells_a_used_up_account_from_a_waiting_agent() {
+        let (mut app, public_pane_id) = app_with_test_workspace();
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.terminal_id_for_pane(0, pane_id).unwrap();
+        let session_path = std::env::current_dir()
+            .unwrap()
+            .join("omp-usage-limit.jsonl")
+            .display()
+            .to_string();
+        let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+        terminal.set_detected_state(Some(Agent::Omp), AgentState::Idle);
+        terminal.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+            source: "herdr:omp".into(),
+            agent: "omp".into(),
+            session_ref: crate::agent_resume::AgentSessionRef::path(session_path.clone()).unwrap(),
+        });
+
+        for (seq, state, stop_reason) in [
+            (10, "idle", serde_json::json!("usage_limit")),
+            (11, "working", serde_json::Value::Null),
+            (12, "idle", serde_json::Value::Null),
+        ] {
+            let params = serde_json::from_value(serde_json::json!({
+                "pane_id": public_pane_id,
+                "source": "herdr:omp",
+                "agent": "omp",
+                "state": state,
+                "seq": seq,
+                "agent_session_path": session_path,
+                "stop_reason": stop_reason,
+            }))
+            .unwrap();
+            let response = app.handle_pane_report_agent("report".into(), params);
+            let _: SuccessResponse = serde_json::from_str(&response).unwrap();
+
+            let response = app.handle_agent_get(
+                "get".into(),
+                crate::api::schema::AgentTarget {
+                    target: public_pane_id.clone(),
+                },
+            );
+            let response: serde_json::Value = serde_json::from_str(&response).unwrap();
+            assert_eq!(response["result"]["agent"]["stop_reason"], stop_reason);
+        }
     }
 
     #[test]
@@ -3529,6 +3579,7 @@ mod tests {
                 resume_argv: None,
                 background_jobs: None,
                 compacting,
+                stop_reason: None,
             };
         let status_events = |app: &App| {
             app.event_hub

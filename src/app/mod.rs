@@ -5735,6 +5735,7 @@ mod tests {
                         resume_argv: None,
                         background_jobs: None,
                         compacting: None,
+                        stop_reason: None,
                     },
                 ),
             });

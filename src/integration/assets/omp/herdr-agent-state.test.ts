@@ -20,7 +20,13 @@ const originalEnvironment = environmentNames.map((name) => [name, process.env[na
 type Report = {
   id: string;
   method: string;
-  params: { state?: string; message?: string; seq: number; agent_session_path?: string };
+  params: {
+    state?: string;
+    message?: string;
+    stop_reason?: string;
+    seq: number;
+    agent_session_path?: string;
+  };
 };
 type Loss = "close" | "server_unavailable";
 type Handler = (event: unknown, context: unknown) => unknown;
@@ -127,6 +133,39 @@ async function waitFor(predicate: () => boolean): Promise<void> {
 }
 
 const states = (reports: Report[]) => reports.map(({ params }) => params.state);
+
+test("only a run that omp ended on the account's usage limit reports it", async () => {
+  process.env.HERDR_OMP_RETRY_GRACE_MS = "20";
+  const emit = await installExtension();
+  const context = agentContext(false);
+  // `errorId` as omp 19 sets it.
+  const failures = [
+    { errorId: 0x8_1000, errorMessage: "The usage limit has been reached (code=usage_limit_reached)" },
+    { errorId: 0xa_1000, errorMessage: "429 This request would exceed your account's rate limit" },
+    { errorId: 0x2_1000, errorMessage: "429 Too many requests" },
+  ];
+
+  emit("session_start", {}, context);
+  await waitFor(() => taken.length === 1);
+  for (const failure of failures) {
+    const before = taken.length;
+    emit("agent_end", { messages: [{ role: "assistant", stopReason: "error", ...failure }] }, context);
+    await waitFor(() => taken.length === before + 1);
+    emit("agent_start", {}, context);
+    await waitFor(() => taken.at(-1)?.params.state === "working");
+  }
+
+  const reported = taken.filter(({ method }) => method === "pane.report_agent");
+  expect(reported.map(({ params }) => [params.state, params.stop_reason])).toEqual([
+    ["working", undefined],
+    ["idle", "usage_limit"],
+    ["working", undefined],
+    ["idle", "usage_limit"],
+    ["working", undefined],
+    ["idle", undefined],
+    ["working", undefined],
+  ]);
+});
 
 test("a run that failed at the provider is idle with its error; only an approval is blocked", async () => {
   process.env.HERDR_OMP_RETRY_GRACE_MS = "20";

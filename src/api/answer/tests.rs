@@ -211,6 +211,7 @@ fn harness(questions: Value) -> Harness {
         input_prompt_kind: None,
         composer: Default::default(),
         screen_detection_skipped: false,
+        stop_reason: None,
         state_labels: Default::default(),
         tokens: Default::default(),
         agent_session: Some(AgentSessionInfo {
