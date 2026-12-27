@@ -120,11 +120,8 @@ pub(crate) enum GitmootSendError {
 
 /// Abstraction over Gitmoot CLI invocations for deterministic testing.
 pub(crate) trait GitmootClient: Send + Sync {
-    fn lookup_role(
-        &self,
-        local_agent_name: Option<&str>,
-        local_pane_id: Option<&str>,
-    ) -> Option<String>;
+    /// Registered org roles, or `None` when the org chart cannot be read.
+    fn org_chart(&self) -> Option<Vec<GitmootOrgEntry>>;
     fn send_message(&self, role: &str, text: &str) -> Result<Option<String>, GitmootSendError>;
 }
 
@@ -417,6 +414,18 @@ pub(crate) fn match_gitmoot_role(
     None
 }
 
+/// Resolve a target without a live pane to a registered Gitmoot org role
+/// (excluding `"owner"` itself). The target names a role, so an exact role wins
+/// whichever pane or agent it is bound to; otherwise the target may be the name
+/// of the agent a role is bound to.
+fn match_inbox_role(entries: &[GitmootOrgEntry], target: &str) -> Option<String> {
+    entries
+        .iter()
+        .find(|entry| entry.role != "owner" && entry.role == target)
+        .map(|entry| entry.role.clone())
+        .or_else(|| match_gitmoot_role(entries, Some(target), None))
+}
+
 fn truncate_detail(detail: &str) -> String {
     let cleaned = sanitize_notification_body(detail, MAX_NOTIFICATION_DETAIL_CHARS);
     cleaned.replace('\n', " ")
@@ -512,11 +521,10 @@ pub(crate) fn map_agent_prompt_response(
 fn try_gitmoot_delivery(
     job: &GramNotifyJob,
     gitmoot: &dyn GitmootClient,
-    local_agent_name: Option<&str>,
-    local_pane_id: Option<&str>,
+    match_role: impl FnOnce(&[GitmootOrgEntry]) -> Option<String>,
     is_shutting_down: &dyn Fn() -> bool,
 ) -> Option<StoredNotificationStatus> {
-    if !job.allow_gitmoot || (local_agent_name.is_none() && local_pane_id.is_none()) {
+    if !job.allow_gitmoot {
         return None;
     }
     if is_shutting_down() {
@@ -528,10 +536,7 @@ fn try_gitmoot_delivery(
             super::unix_millis_now(),
         ));
     }
-    let role = gitmoot.lookup_role(local_agent_name, local_pane_id)?;
-    if role == "owner" {
-        return None;
-    }
+    let role = match_role(&gitmoot.org_chart()?)?;
     // Re-check shutdown right at the actual Gitmoot send boundary AFTER role
     // lookup (which can block for seconds) so shutdown never spawns `gitmoot`.
     if is_shutting_down() {
@@ -614,14 +619,17 @@ pub(crate) fn execute_notification_with_shutdown(
             expected_occupant,
             missing_pane_detail,
         } => {
-            if let Some(status) = try_gitmoot_delivery(
-                job,
-                gitmoot,
-                agent_name.as_deref(),
-                pane_id.as_deref(),
-                is_shutting_down,
-            ) {
-                return status;
+            if agent_name.is_some() || pane_id.is_some() {
+                if let Some(status) = try_gitmoot_delivery(
+                    job,
+                    gitmoot,
+                    |entries| {
+                        match_gitmoot_role(entries, agent_name.as_deref(), pane_id.as_deref())
+                    },
+                    is_shutting_down,
+                ) {
+                    return status;
+                }
             }
             if is_shutting_down() {
                 return settled_status(
@@ -699,9 +707,12 @@ pub(crate) fn execute_notification_with_shutdown(
             missing_pane_state,
             missing_pane_detail,
         } => {
-            if let Some(status) =
-                try_gitmoot_delivery(job, gitmoot, Some(role.as_str()), None, is_shutting_down)
-            {
+            if let Some(status) = try_gitmoot_delivery(
+                job,
+                gitmoot,
+                |entries| match_inbox_role(entries, role),
+                is_shutting_down,
+            ) {
                 return status;
             }
             let target = if *missing_pane_state == StoredNotificationState::NoTarget {
@@ -750,8 +761,8 @@ impl Default for CliGitmootClient {
     }
 }
 
-impl CliGitmootClient {
-    fn fetch_org_chart(&self) -> Option<Vec<GitmootOrgEntry>> {
+impl GitmootClient for CliGitmootClient {
+    fn org_chart(&self) -> Option<Vec<GitmootOrgEntry>> {
         {
             let guard = GITMOOT_ORG_CACHE
                 .lock()
@@ -809,17 +820,6 @@ impl CliGitmootClient {
                 None
             }
         }
-    }
-}
-
-impl GitmootClient for CliGitmootClient {
-    fn lookup_role(
-        &self,
-        local_agent_name: Option<&str>,
-        local_pane_id: Option<&str>,
-    ) -> Option<String> {
-        let entries = self.fetch_org_chart()?;
-        match_gitmoot_role(&entries, local_agent_name, local_pane_id)
     }
 
     fn send_message(&self, role: &str, text: &str) -> Result<Option<String>, GitmootSendError> {
@@ -1312,12 +1312,8 @@ mod tests {
     }
 
     impl GitmootClient for FakeGitmoot {
-        fn lookup_role(
-            &self,
-            local_agent_name: Option<&str>,
-            local_pane_id: Option<&str>,
-        ) -> Option<String> {
-            match_gitmoot_role(&self.entries, local_agent_name, local_pane_id)
+        fn org_chart(&self) -> Option<Vec<GitmootOrgEntry>> {
+            Some(self.entries.clone())
         }
 
         fn send_message(&self, role: &str, text: &str) -> Result<Option<String>, GitmootSendError> {
@@ -1570,6 +1566,39 @@ mod tests {
             prompt.calls().is_empty(),
             "prompt must not run when gitmoot succeeded"
         );
+    }
+
+    #[test]
+    fn a_message_to_a_role_reaches_its_inbox_when_its_agent_has_another_name() {
+        let entry = |role: &str, pane: &str| GitmootOrgEntry {
+            role: role.into(),
+            pane: Some(pane.into()),
+        };
+        let gitmoot = FakeGitmoot::ok(
+            vec![
+                entry("triage", "agent:reviewer"),
+                entry("reviewer", "agent:code-review"),
+            ],
+            Some("42"),
+        );
+        let prompt = FakePrompt::returning(prompted_ok_json());
+        // The exact role wins over a role bound to an agent of that name; a
+        // target that is no role still reaches the role its agent holds.
+        for (target, role) in [("reviewer", "reviewer"), ("code-review", "reviewer")] {
+            let mut job = sample_job();
+            job.target = PendingNotifyTarget {
+                display_target: target.into(),
+                route: NotifyRoute::InboxOnly {
+                    role: target.into(),
+                    missing_pane_state: StoredNotificationState::AgentOffline,
+                    missing_pane_detail: "target agent is offline".into(),
+                },
+            };
+            let status = execute_notification(&job, &gitmoot, &prompt);
+            assert_eq!(status.status, StoredNotificationState::DeliveredInbox);
+            assert_eq!(status.target.as_deref(), Some(role), "target {target}");
+            assert_eq!(gitmoot.calls().last().unwrap().0, role, "target {target}");
+        }
     }
 
     #[test]
@@ -1870,15 +1899,14 @@ mod tests {
             send_calls: Mutex<Vec<(String, String)>>,
         }
         impl GitmootClient for ShutdownDuringLookupGitmoot {
-            fn lookup_role(
-                &self,
-                _local_agent_name: Option<&str>,
-                _local_pane_id: Option<&str>,
-            ) -> Option<String> {
+            fn org_chart(&self) -> Option<Vec<GitmootOrgEntry>> {
                 // Simulate daemon shutdown starting while `gitmoot org chart`
                 // was running!
                 self.shutting_down.store(true, Ordering::Release);
-                Some("enyo".to_string())
+                Some(vec![GitmootOrgEntry {
+                    role: "enyo".into(),
+                    pane: None,
+                }])
             }
             fn send_message(
                 &self,
