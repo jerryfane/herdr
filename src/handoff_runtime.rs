@@ -31,6 +31,8 @@ pub(crate) struct HandoffRuntimeState {
     pub agent_state: Option<crate::terminal::state::HandoffAgentState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_incarnation: Option<crate::terminal::state::HandoffAgentIncarnation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site_token: Option<String>,
 }
 
 #[cfg(unix)]
