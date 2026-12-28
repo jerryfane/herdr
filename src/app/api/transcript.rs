@@ -1998,4 +1998,110 @@ mod tests {
             crate::detect::AgentState::Idle
         );
     }
+
+    #[test]
+    fn omp_move_there_and_back_keeps_fresh_report_and_drops_alias() {
+        let dir = std::env::temp_dir().join(format!(
+            "herdr-omp-move-back-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let dir_a = dir.join("sessions").join("--tmp-a--");
+        let dir_b = dir.join("sessions").join("--tmp-b--");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        let file_name = "2026-12-28T02-00-00-000Z_sess-roundtrip.jsonl";
+        let path_a = dir_a.join(file_name);
+        let path_b = dir_b.join(file_name);
+        std::fs::write(
+            &path_a,
+            "{\"type\":\"session\",\"id\":\"sess-roundtrip\"}\n",
+        )
+        .unwrap();
+
+        let (mut app, terminal_id, pane_id) = test_omp_app();
+        report_omp_session(&mut app, &pane_id, &path_a, 1, "startup");
+        report_omp_state(
+            &mut app,
+            &pane_id,
+            &path_a,
+            2,
+            crate::api::schema::PaneAgentState::Idle,
+            None,
+        );
+
+        // /move A -> B while a client reads the transcript, so the server adopts B.
+        std::fs::rename(&path_a, &path_b).unwrap();
+        app.handle_internal_event_with_render_impact(
+            crate::events::AppEvent::OmpSessionPathRelocated {
+                terminal_id: terminal_id.clone(),
+                old_path: path_a.clone(),
+                new_path: path_b.clone(),
+            },
+        );
+        let (_, _, active_b) = app.state.terminals[&terminal_id]
+            .current_session()
+            .expect("active session after move A -> B");
+        assert_eq!(active_b.value, path_b.display().to_string());
+
+        // /move B -> A back to original folder, then omp's agent_start sends
+        // reportSession() (default session_start_source "startup") naming A.
+        std::fs::rename(&path_b, &path_a).unwrap();
+        report_omp_session(&mut app, &pane_id, &path_a, 3, "startup");
+        report_omp_state(
+            &mut app,
+            &pane_id,
+            &path_a,
+            4,
+            crate::api::schema::PaneAgentState::Working,
+            None,
+        );
+        let (_, _, active_a) = app.state.terminals[&terminal_id]
+            .current_session()
+            .expect("active session after move back B -> A");
+        assert_eq!(
+            active_a.value,
+            path_a.display().to_string(),
+            "fresh report for existing path A must not be rewritten to missing path B"
+        );
+        assert!(
+            std::path::Path::new(&active_a.value).is_file(),
+            "active session path must exist on disk"
+        );
+
+        // Also test moving A -> B and back B -> A via relocation events: the
+        // alias must be dropped so a stale report naming B is not rewritten to A.
+        std::fs::rename(&path_a, &path_b).unwrap();
+        app.handle_internal_event_with_render_impact(
+            crate::events::AppEvent::OmpSessionPathRelocated {
+                terminal_id: terminal_id.clone(),
+                old_path: path_a.clone(),
+                new_path: path_b.clone(),
+            },
+        );
+        std::fs::rename(&path_b, &path_a).unwrap();
+        app.handle_internal_event_with_render_impact(
+            crate::events::AppEvent::OmpSessionPathRelocated {
+                terminal_id: terminal_id.clone(),
+                old_path: path_b.clone(),
+                new_path: path_a.clone(),
+            },
+        );
+        let (_, _, active_back) = app.state.terminals[&terminal_id]
+            .current_session()
+            .expect("active session after relocation back to A");
+        assert_eq!(active_back.value, path_a.display().to_string());
+        // With the alias dropped, a stale report naming B must not match current session.
+        assert!(
+            !app.state.terminals[&terminal_id].session_ref_is_current(
+                &crate::agent_resume::AgentSessionRef::path(path_b.display().to_string()).unwrap()
+            ),
+            "moving back to A must drop the alias"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

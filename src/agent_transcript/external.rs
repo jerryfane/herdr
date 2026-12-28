@@ -519,6 +519,8 @@ struct ExternalRecords {
     /// Up to 64 leading bytes of the newest indexed record for rewrite checks.
     last_record_prefix: Vec<u8>,
     by_id: HashMap<Box<str>, u32>,
+    /// Claude copied `uuid` -> active branch tip when the latest copy was seen.
+    copy_anchors: HashMap<Box<str>, u32>,
     /// Claude `parent_uuid` -> child record indices waiting for that parent.
     waiting_children: HashMap<Box<str>, Vec<u32>>,
     /// Claude record indices whose declared parent has not appeared yet.
@@ -658,6 +660,7 @@ impl ExternalRecords {
             records: Vec::new(),
             last_record_prefix: Vec::new(),
             by_id: HashMap::new(),
+            copy_anchors: HashMap::new(),
             waiting_children: HashMap::new(),
             unresolved_parents: HashSet::new(),
             children: HashMap::new(),
@@ -700,6 +703,9 @@ impl ExternalRecords {
             self.rebuild_branch();
             return;
         }
+        if first_new == self.records.len() {
+            return;
+        }
         let leaf = (self.records.len() - 1) as u32;
         let old_leaf = *self.branch.last().unwrap_or(&NO_PARENT);
         let mut tail = Vec::new();
@@ -708,7 +714,7 @@ impl ExternalRecords {
             tail.push(cursor);
             cursor = self.records[cursor as usize].parent;
         }
-        if cursor != old_leaf {
+        if cursor != old_leaf || tail.len() != self.records.len() - first_new {
             self.rebuild_branch();
             return;
         }
@@ -752,18 +758,11 @@ impl ExternalRecords {
         }
     }
 
-    fn rebuild_branch(&mut self) {
-        self.branch.clear();
-        let len = self.records.len();
-        if len == 0 {
-            return;
-        }
-        let leaf = (len - 1) as u32;
-
+    fn tip_from(&self, start: u32) -> u32 {
         // If the newest record was written after its own child (swapped pair or
         // late-arriving parent), walk forward to the newest descendant so the
         // child stays on the branch.
-        let mut tip = leaf;
+        let mut tip = start;
         let mut fwd_seen = HashSet::new();
         fwd_seen.insert(tip);
         while let Some(kids) = self.children.get(&tip) {
@@ -774,12 +773,23 @@ impl ExternalRecords {
                 break;
             }
         }
+        tip
+    }
+
+    fn rebuild_branch(&mut self) {
+        self.branch.clear();
+        let len = self.records.len();
+        if len == 0 {
+            return;
+        }
+        let tip = self.tip_from((len - 1) as u32);
 
         // One rule for the parent walk: follow `parent` when it is present and
-        // not yet on the branch (neither by index nor by uuid). When a record's
-        // declared parent is missing OR already on the branch (a cycle or
-        // duplicate-uuid back-link), continue from the nearest earlier record
-        // in file order that is not yet on the branch (by index or uuid).
+        // not yet on the branch. When a record's declared parent is missing OR
+        // already on the branch (a cycle), continue from the nearest earlier
+        // record in file order that is not yet on the branch. Every record in
+        // `self.records` has a distinct uuid (re-appended copies are not added),
+        // so index membership alone prevents duplicate entries.
         // Stop only at the start of the file or at a true rewind/root:
         // - A rewind to an earlier turn sets `parent` to that earlier record
         //   (present and not yet on the branch), so the walk jumps over the
@@ -789,9 +799,8 @@ impl ExternalRecords {
         //   `unresolved_parents`), so the walk stops there and leaves earlier
         //   abandoned turns hidden.
         let mut in_branch = vec![false; len];
-        let mut in_branch_ids: HashSet<&str> = HashSet::with_capacity(len);
         // Path-compressed union-find for the nearest earlier index not yet
-        // marked in `in_branch` / `in_branch_ids`, keeping repeated bridges O(N).
+        // marked in `in_branch`, keeping repeated long bridges O(N).
         let mut prev_free: Vec<u32> = (0..len as u32).collect();
         fn find_prev(prev_free: &mut [u32], mut x: u32) -> u32 {
             let mut root = x;
@@ -807,17 +816,13 @@ impl ExternalRecords {
         }
 
         let mut cursor = tip;
-        while cursor != NO_PARENT && !in_branch[cursor as usize] {
-            let cursor_id = &*self.records[cursor as usize].id;
-            if !in_branch_ids.insert(cursor_id) {
-                break;
-            }
+        while cursor != NO_PARENT {
             in_branch[cursor as usize] = true;
             prev_free[cursor as usize] = cursor.checked_sub(1).unwrap_or(NO_PARENT);
 
             let next = self.records[cursor as usize].parent;
             let need_bridge = if next != NO_PARENT {
-                in_branch[next as usize] || in_branch_ids.contains(&*self.records[next as usize].id)
+                in_branch[next as usize]
             } else {
                 self.unresolved_parents.contains(&cursor)
             };
@@ -825,23 +830,9 @@ impl ExternalRecords {
             cursor = if !need_bridge {
                 next
             } else {
-                let mut probe = cursor
+                cursor
                     .checked_sub(1)
-                    .map_or(NO_PARENT, |p| find_prev(&mut prev_free, p));
-                while probe != NO_PARENT {
-                    if in_branch[probe as usize]
-                        || in_branch_ids.contains(&*self.records[probe as usize].id)
-                    {
-                        let earlier = probe
-                            .checked_sub(1)
-                            .map_or(NO_PARENT, |p| find_prev(&mut prev_free, p));
-                        prev_free[probe as usize] = earlier;
-                        probe = earlier;
-                    } else {
-                        break;
-                    }
-                }
-                probe
+                    .map_or(NO_PARENT, |p| find_prev(&mut prev_free, p))
             };
         }
 
@@ -858,25 +849,13 @@ impl ExternalRecords {
         for mid in active_message_ids {
             if let Some(siblings) = self.by_message_id.get(&mid) {
                 for &sib in siblings {
-                    let sib_id = &*self.records[sib as usize].id;
-                    if self.by_id.get(sib_id) != Some(&sib) {
-                        continue;
-                    }
-                    if !in_branch[sib as usize] && !in_branch_ids.insert(sib_id) {
-                        continue;
-                    }
                     in_branch[sib as usize] = true;
                     hidden_queue.push_back(sib);
                     if let Some(calls) = self.tool_calls.get(&sib) {
                         for call_id in calls {
                             if let Some(&(res_idx, _)) = self.results.get(call_id) {
-                                let res_id = &*self.records[res_idx as usize].id;
-                                if in_branch[res_idx as usize] {
-                                    hidden_queue.push_back(res_idx);
-                                } else if in_branch_ids.insert(res_id) {
-                                    in_branch[res_idx as usize] = true;
-                                    hidden_queue.push_back(res_idx);
-                                }
+                                in_branch[res_idx as usize] = true;
+                                hidden_queue.push_back(res_idx);
                             }
                         }
                     }
@@ -886,10 +865,8 @@ impl ExternalRecords {
         while let Some(parent_idx) = hidden_queue.pop_front() {
             if let Some(kids) = self.children.get(&parent_idx) {
                 for &kid in kids {
-                    let kid_id = &*self.records[kid as usize].id;
                     if self.records[kid as usize].kind == ExtKind::Hidden
                         && !in_branch[kid as usize]
-                        && in_branch_ids.insert(kid_id)
                     {
                         in_branch[kid as usize] = true;
                         hidden_queue.push_back(kid);
@@ -989,6 +966,18 @@ impl ExternalRecords {
             // `ai-title`, `mode`, `permission-mode`, etc.) carry no uuid.
             return;
         };
+        // A uuid is defined by its first row in the file. A later row with the
+        // same uuid is a re-appended copy: it adds no record and does not
+        // change the original row's parent, but records the current branch tip
+        // as an anchor so later rows linked to the copy continue from here
+        // instead of jumping back over turns between the original and the copy.
+        if self.by_id.contains_key(uuid.as_ref()) {
+            if let Some(last) = self.records.len().checked_sub(1) {
+                let anchor = self.tip_from(last as u32);
+                self.copy_anchors.insert(uuid.as_ref().into(), anchor);
+            }
+            return;
+        }
         let Ok(len) = u32::try_from(body.len()) else {
             self.malformed += 1;
             return;
@@ -1093,25 +1082,16 @@ impl ExternalRecords {
             }
         };
 
-        let parent_key = head
-            .parent_uuid
+        let raw_parent = head.parent_uuid.as_deref().filter(|p| !p.is_empty());
+        let raw_logical = head
+            .logical_parent_uuid
             .as_deref()
-            .filter(|p| !p.is_empty() && *p != uuid.as_ref())
-            .or_else(|| {
-                head.logical_parent_uuid
-                    .as_deref()
-                    .filter(|p| !p.is_empty() && *p != uuid.as_ref())
-            })
-            .or_else(|| {
-                head.parent_uuid
-                    .as_deref()
-                    .filter(|p| !p.is_empty())
-                    .or_else(|| {
-                        head.logical_parent_uuid
-                            .as_deref()
-                            .filter(|p| !p.is_empty())
-                    })
-            });
+            .filter(|p| !p.is_empty());
+        let parent_key = raw_parent
+            .filter(|p| *p != uuid.as_ref())
+            .or_else(|| raw_logical.filter(|p| *p != uuid.as_ref()))
+            .or(raw_parent)
+            .or(raw_logical);
         let parent = match parent_key {
             Some(p) if p == uuid.as_ref() => {
                 // Self-loop: keep as an explicit cycle (`parent = index`) so
@@ -1119,7 +1099,12 @@ impl ExternalRecords {
                 self.needs_branch_rebuild = true;
                 index
             }
-            Some(p) => match self.by_id.get(p).copied() {
+            Some(p) => match self
+                .copy_anchors
+                .get(p)
+                .copied()
+                .or_else(|| self.by_id.get(p).copied())
+            {
                 Some(parent_idx) => {
                     self.children.entry(parent_idx).or_default().push(index);
                     parent_idx
@@ -1137,11 +1122,7 @@ impl ExternalRecords {
             None => NO_PARENT,
         };
         let id: Box<str> = uuid.as_ref().into();
-        if self.by_id.insert(id.clone(), index).is_some() {
-            // Re-appended row with an existing uuid: force a full branch
-            // rebuild so the fast-path append cannot duplicate it on `branch`.
-            self.needs_branch_rebuild = true;
-        }
+        self.by_id.insert(id.clone(), index);
         self.last_record_prefix.clear();
         self.last_record_prefix
             .extend_from_slice(&body[..body.len().min(64)]);
@@ -6018,33 +5999,555 @@ mod tests {
     }
 
     #[test]
-    #[ignore]
-    fn claude_walk_linear_speed_bench() {
-        let dir = temp_dir("claude-walk-speed");
-        for count in [8_000usize, 50_000usize] {
-            let sid = format!("claude-speed-{count}");
-            let path = dir.join(format!("{sid}.jsonl"));
-            {
-                let mut file = File::create(&path).unwrap();
-                for i in 0..count {
-                    writeln!(
-                        file,
-                        "{{\"type\":\"user\",\"uuid\":\"u{i}\",\"parentUuid\":\"missing-{i}\",\"sessionId\":\"{sid}\",\"timestamp\":\"2026-12-27T10:00:00.000Z\",\"message\":{{\"role\":\"user\",\"content\":\"msg {i}\"}}}}"
-                    )
-                    .unwrap();
+    fn claude_walk_reappended_old_rows_and_second_compact_keeps_middle_turns() {
+        let dir = temp_dir("claude-walk-reappend-second-compact");
+        let sid = "claude-walk-92089";
+        let path = dir.join(format!("{sid}.jsonl"));
+
+        let u1 = claude_user("u1", None, sid, "alpha");
+        let a1 = claude_assistant("a1", Some("u1"), sid, "m1", "alpha!");
+        let u2 = claude_user("u2", Some("a1"), sid, "beta?");
+        let a2 = claude_assistant("a2", Some("u2"), sid, "m2", "beta!");
+        let u3 = claude_user("u3", Some("a2"), sid, "gamma?");
+        let a3 = claude_assistant("a3", Some("u3"), sid, "m3", "gamma!");
+        let cb1 = claude_boundary("cb1", Some("a3"), sid);
+        let sum1 = claude_compact_summary("sum1", "cb1", sid);
+        let u4 = claude_user("u4", Some("sum1"), sid, "delta?");
+        let a4 = claude_assistant("a4", Some("u4"), sid, "m4", "delta!");
+        let stop_hook = json!({
+            "type": "system", "subtype": "stop_hook_summary",
+            "uuid": "sh1", "parentUuid": "u2", "sessionId": sid,
+            "timestamp": "2026-12-27T10:00:05.000Z"
+        });
+        let cb2 = claude_boundary("cb2", Some("sh1"), sid);
+        let sum2 = claude_compact_summary("sum2", "cb2", sid);
+        let u5 = claude_user("u5", Some("sum2"), sid, "epsilon");
+
+        // Layout from anthropics/claude-code#92089: second /compact re-appends
+        // old rows u1, a1, u2 (same uuids), then links stop_hook_summary to u2
+        // (the last copy) and cb2 to stop_hook_summary.
+        let rows = vec![
+            u1.clone(),
+            a1.clone(),
+            u2.clone(),
+            a2,
+            u3,
+            a3,
+            cb1,
+            sum1,
+            u4,
+            a4,
+            u1,
+            a1,
+            u2,
+            stop_hook,
+            cb2,
+            sum2,
+            u5,
+        ];
+
+        write_lines(&path, &rows[..1]);
+        let mut cur = read_page(ExternalFormat::Claude, &path, Some(sid), &default_req()).unwrap();
+        let mut streamed = cur.entries.clone();
+        for (i, row) in rows.iter().enumerate().skip(1) {
+            append_raw(&path, &format!("{row}\n"));
+            let next = read_page(
+                ExternalFormat::Claude,
+                &path,
+                Some(sid),
+                &PageRequest {
+                    after: Some(cur.after.clone()),
+                    ..default_req()
+                },
+            )
+            .unwrap_or_else(|e| panic!("row {i}: unexpected after error {e:?}"));
+            for entry in &next.entries {
+                assert!(
+                    !streamed.iter().any(|old| old.id() == entry.id()),
+                    "row {i}: after poll resent entry {}",
+                    entry.id()
+                );
+            }
+            streamed.extend(next.entries.clone());
+            cur = next;
+        }
+
+        let full = collect_all_before_pages(ExternalFormat::Claude, &path, Some(sid), MAX_TURNS);
+        let paged = collect_all_before_pages(ExternalFormat::Claude, &path, Some(sid), 2);
+        let _ = fs::remove_dir_all(dir);
+
+        assert_eq!(duplicate_entry_ids(&full), 0);
+        assert_eq!(
+            entry_texts(&full),
+            [
+                "alpha", "alpha!", "beta?", "beta!", "gamma?", "gamma!", "delta?", "delta!",
+                "epsilon"
+            ]
+        );
+        assert_eq!(
+            full.iter()
+                .filter(|e| matches!(e, TranscriptEntry::Summary { .. }))
+                .count(),
+            2
+        );
+        assert_eq!(paged, full);
+        assert_eq!(streamed, full);
+    }
+
+    #[test]
+    fn claude_walk_new_user_message_hanging_off_last_copy_keeps_middle_turns() {
+        let dir = temp_dir("claude-walk-user-off-copy");
+        let sid = "claude-walk-copy-user";
+        let path = dir.join(format!("{sid}.jsonl"));
+
+        let u1 = claude_user("u1", None, sid, "alpha");
+        let a1 = claude_assistant("a1", Some("u1"), sid, "m1", "alpha!");
+        let u2 = claude_user("u2", Some("a1"), sid, "beta?");
+        let a2 = claude_assistant("a2", Some("u2"), sid, "m2", "beta!");
+        let u3 = claude_user("u3", Some("a2"), sid, "gamma?");
+        let a3 = claude_assistant("a3", Some("u3"), sid, "m3", "gamma!");
+        let u4 = claude_user("u4", Some("u2"), sid, "delta");
+
+        let rows = vec![
+            u1.clone(),
+            a1.clone(),
+            u2.clone(),
+            a2,
+            u3,
+            a3,
+            u1,
+            a1,
+            u2,
+            u4,
+        ];
+        write_lines(&path, &rows[..6]);
+        let p1 = read_page(ExternalFormat::Claude, &path, Some(sid), &default_req()).unwrap();
+        let mut streamed = p1.entries.clone();
+        let mut after = p1.after;
+        for (i, row) in rows[6..].iter().enumerate() {
+            append_raw(&path, &format!("{row}\n"));
+            let next = read_page(
+                ExternalFormat::Claude,
+                &path,
+                Some(sid),
+                &PageRequest {
+                    after: Some(after),
+                    ..default_req()
+                },
+            )
+            .unwrap_or_else(|e| panic!("append {i}: unexpected after error {e:?}"));
+            streamed.extend(next.entries);
+            after = next.after;
+        }
+
+        let full = collect_all_before_pages(ExternalFormat::Claude, &path, Some(sid), MAX_TURNS);
+        let paged = collect_all_before_pages(ExternalFormat::Claude, &path, Some(sid), 2);
+        let _ = fs::remove_dir_all(dir);
+
+        assert_eq!(duplicate_entry_ids(&full), 0);
+        assert_eq!(
+            entry_texts(&full),
+            ["alpha", "alpha!", "beta?", "beta!", "gamma?", "gamma!", "delta"]
+        );
+        assert_eq!(paged, full);
+        assert_eq!(streamed, full);
+    }
+
+    #[test]
+    fn claude_walk_rewind_then_compact_reparented_copies_stays_hidden_and_no_resend() {
+        let dir = temp_dir("claude-walk-rewind-reparent-copies");
+        let sid = "claude-walk-probe03";
+        let path = dir.join(format!("{sid}.jsonl"));
+
+        // Rewind abandons ab_u/ab_a, then kept rows k1/k2, then compact boundary
+        // + summary, then k1/k2 re-appended with same uuids and k1 re-parented
+        // onto summary, then u3/a3 hanging off k2.
+        let rows = vec![
+            claude_user("u1", None, sid, "root prompt"),
+            claude_assistant("a1", Some("u1"), sid, "m1", "root reply"),
+            claude_user("ab_u", Some("a1"), sid, "ABANDONED prompt"),
+            claude_assistant("ab_a", Some("ab_u"), sid, "m_ab", "ABANDONED reply"),
+            claude_user("k1", Some("a1"), sid, "kept prompt"),
+            claude_assistant("k2", Some("k1"), sid, "m_k", "kept reply"),
+            claude_boundary("cb1", Some("k2"), sid),
+            claude_compact_summary("sum1", "cb1", sid),
+            claude_user("k1", Some("sum1"), sid, "kept prompt"),
+            claude_assistant("k2", Some("k1"), sid, "m_k", "kept reply"),
+            claude_user("u3", Some("k2"), sid, "after compact"),
+            claude_assistant("a3", Some("u3"), sid, "m3", "after reply"),
+        ];
+
+        // Start streaming after the rewind is settled (row 5) so only non-removing
+        // rows (compaction, copies, new turn) are appended.
+        write_lines(&path, &rows[..6]);
+        let mut cur = read_page(ExternalFormat::Claude, &path, Some(sid), &default_req()).unwrap();
+        let mut streamed = cur.entries.clone();
+        for (i, row) in rows.iter().enumerate().skip(6) {
+            append_raw(&path, &format!("{row}\n"));
+            let next = read_page(
+                ExternalFormat::Claude,
+                &path,
+                Some(sid),
+                &PageRequest {
+                    after: Some(cur.after.clone()),
+                    ..default_req()
+                },
+            )
+            .unwrap_or_else(|e| panic!("row {i}: unexpected after error {e:?}"));
+            for entry in &next.entries {
+                assert!(
+                    !streamed.iter().any(|old| old.id() == entry.id()),
+                    "row {i}: after poll resent entry {}",
+                    entry.id()
+                );
+            }
+            streamed.extend(next.entries.clone());
+            cur = next;
+        }
+
+        let full = collect_all_before_pages(ExternalFormat::Claude, &path, Some(sid), MAX_TURNS);
+        let paged = collect_all_before_pages(ExternalFormat::Claude, &path, Some(sid), 2);
+        let _ = fs::remove_dir_all(dir);
+
+        assert_eq!(duplicate_entry_ids(&full), 0);
+        let texts = entry_texts(&full);
+        assert!(
+            !texts.contains(&"ABANDONED prompt") && !texts.contains(&"ABANDONED reply"),
+            "rewound turns must stay hidden: {texts:?}"
+        );
+        assert_eq!(
+            texts,
+            [
+                "root prompt",
+                "root reply",
+                "kept prompt",
+                "kept reply",
+                "after compact",
+                "after reply"
+            ]
+        );
+        assert_eq!(
+            full.iter()
+                .filter(|e| matches!(e, TranscriptEntry::Summary { .. }))
+                .count(),
+            1,
+            "compaction summary must stay on the branch"
+        );
+        assert_eq!(paged, full);
+        assert_eq!(streamed, full);
+    }
+
+    #[test]
+    fn claude_walk_copy_without_original_and_rewind_after_compact() {
+        let dir = temp_dir("claude-walk-copy-first-rewind-after");
+        let sid = "claude-walk-cfra";
+        let path = dir.join(format!("{sid}.jsonl"));
+
+        // First row is a "copy" whose original is not in the file (parent missing):
+        // it defines the uuid. A second identical row is ignored as a copy.
+        let orphan_copy = claude_user("c0", Some("not-in-file"), sid, "first seen");
+        let rows = vec![
+            orphan_copy.clone(),
+            claude_assistant("a0", Some("c0"), sid, "m0", "reply 0"),
+            orphan_copy,
+            claude_boundary("cb1", Some("a0"), sid),
+            claude_compact_summary("sum1", "cb1", sid),
+            claude_user("u1", Some("sum1"), sid, "post 1"),
+            claude_assistant("a1", Some("u1"), sid, "m1", "post reply 1"),
+            // Abandoned turn after compaction, then rewind back to sum1.
+            claude_user("ab1", Some("a1"), sid, "rewound after compact"),
+            claude_assistant("aba1", Some("ab1"), sid, "mab1", "rewound reply"),
+            claude_user("u2", Some("a1"), sid, "kept after rewind"),
+            claude_assistant("a2", Some("u2"), sid, "m2", "kept reply 2"),
+        ];
+        write_lines(&path, &rows);
+        let full = collect_all_before_pages(ExternalFormat::Claude, &path, Some(sid), MAX_TURNS);
+        let paged = collect_all_before_pages(ExternalFormat::Claude, &path, Some(sid), 2);
+        let _ = fs::remove_dir_all(dir);
+
+        assert_eq!(duplicate_entry_ids(&full), 0);
+        assert_eq!(
+            entry_texts(&full),
+            [
+                "first seen",
+                "reply 0",
+                "post 1",
+                "post reply 1",
+                "kept after rewind",
+                "kept reply 2"
+            ]
+        );
+        assert_eq!(paged, full);
+    }
+
+    #[test]
+    fn claude_walk_randomized_row_by_row_matches_full_read() {
+        let dir = temp_dir("claude-walk-rand-row-by-row");
+        let mut seed: u64 = 0x1234_5678_9abc_def0;
+        let mut next_u64 = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            seed
+        };
+
+        for case in 0..20u32 {
+            let sid = format!("claude-rbr-{case}");
+            let live_path = dir.join(format!("{sid}-live.jsonl"));
+            let mut rows: Vec<(Value, bool)> = Vec::new(); // (row, may_remove_from_branch)
+            let mut written_uuids: Vec<String> = Vec::new();
+            let mut written_rows: Vec<Value> = Vec::new();
+            let mut prev: Option<String> = None;
+
+            let steps = 12 + (next_u64() % 10) as usize;
+            for step in 0..steps {
+                let kind = next_u64() % 10;
+                if step > 2 && kind == 0 {
+                    // Re-append 1..=3 old rows as copies, optionally re-parenting the first onto prev.
+                    let reparent = next_u64() % 2 == 0;
+                    let start = (next_u64() as usize) % written_rows.len();
+                    let count = (1 + (next_u64() as usize) % 3).min(written_rows.len() - start);
+                    let mut last_copy_uuid = None;
+                    for offset in 0..count {
+                        let mut copy = written_rows[start + offset].clone();
+                        if reparent && offset == 0 {
+                            copy["parentUuid"] = json!(prev.as_deref());
+                        }
+                        last_copy_uuid = copy["uuid"].as_str().map(str::to_owned);
+                        rows.push((copy, false));
+                    }
+                    // Next turn hangs off the last copy.
+                    if let Some(copy_u) = last_copy_uuid {
+                        let u = format!("u-{step}");
+                        let a = format!("a-{step}");
+                        let ur =
+                            claude_user(&u, Some(&copy_u), &sid, &format!("after copy {step}"));
+                        let ar = claude_assistant(
+                            &a,
+                            Some(&u),
+                            &sid,
+                            &format!("m-{step}"),
+                            &format!("reply copy {step}"),
+                        );
+                        written_uuids.push(u.clone());
+                        written_uuids.push(a.clone());
+                        written_rows.push(ur.clone());
+                        written_rows.push(ar.clone());
+                        rows.push((ur, false));
+                        rows.push((ar, false));
+                        prev = Some(a);
+                    }
+                } else if step > 1 && kind == 1 {
+                    // Compaction boundary (before, after, or missing logicalParentUuid).
+                    let cb = format!("cb-{step}");
+                    let sum = format!("sum-{step}");
+                    let u = format!("u-{step}");
+                    let a = format!("a-{step}");
+                    let lp = match next_u64() % 3 {
+                        0 => prev.clone(),
+                        1 => Some(format!("missing-lp-{step}")),
+                        _ => Some(a.clone()),
+                    };
+                    let cbr = claude_boundary(&cb, lp.as_deref(), &sid);
+                    let sumr = claude_compact_summary(&sum, &cb, &sid);
+                    let ur = claude_user(&u, Some(&sum), &sid, &format!("post compact {step}"));
+                    let ar = claude_assistant(
+                        &a,
+                        Some(&u),
+                        &sid,
+                        &format!("m-{step}"),
+                        &format!("post reply {step}"),
+                    );
+                    for (r, id) in [(cbr, cb), (sumr, sum), (ur, u), (ar, a.clone())] {
+                        written_uuids.push(id);
+                        written_rows.push(r.clone());
+                        rows.push((r, false));
+                    }
+                    prev = Some(a);
+                } else if step > 2 && kind == 2 {
+                    // Rewind to an earlier non-copied uuid.
+                    let target = written_uuids[(next_u64() as usize) % written_uuids.len()].clone();
+                    let u = format!("u-{step}");
+                    let a = format!("a-{step}");
+                    let ur = claude_user(&u, Some(&target), &sid, &format!("rewind {step}"));
+                    let ar = claude_assistant(
+                        &a,
+                        Some(&u),
+                        &sid,
+                        &format!("m-{step}"),
+                        &format!("rewind reply {step}"),
+                    );
+                    written_uuids.push(u);
+                    written_uuids.push(a.clone());
+                    written_rows.push(ur.clone());
+                    written_rows.push(ar.clone());
+                    rows.push((ur, true));
+                    rows.push((ar, false));
+                    prev = Some(a);
+                } else if kind == 3 {
+                    // Sidechain row (must be ignored).
+                    let sc = json!({
+                        "type": "user", "uuid": format!("sc-{step}"), "parentUuid": prev.as_deref(),
+                        "sessionId": sid, "isSidechain": true,
+                        "timestamp": "2026-12-27T10:00:00.000Z",
+                        "message": {"role": "user", "content": "sidechain"}
+                    });
+                    rows.push((sc, false));
+                } else {
+                    // Normal turn (occasionally with missing parent or self-loop).
+                    let u = format!("u-{step}");
+                    let a = format!("a-{step}");
+                    let p = match next_u64() % 6 {
+                        0 => Some(format!("missing-{step}")),
+                        1 => Some(u.clone()),
+                        _ => prev.clone(),
+                    };
+                    let ur = claude_user(&u, p.as_deref(), &sid, &format!("msg {step}"));
+                    let ar = claude_assistant(
+                        &a,
+                        Some(&u),
+                        &sid,
+                        &format!("m-{step}"),
+                        &format!("ans {step}"),
+                    );
+                    written_uuids.push(u);
+                    written_uuids.push(a.clone());
+                    written_rows.push(ur.clone());
+                    written_rows.push(ar.clone());
+                    rows.push((ur, false));
+                    rows.push((ar, false));
+                    prev = Some(a);
                 }
             }
-            let mut idx = ExternalIndex::new(ExternalFormat::Claude, &path);
-            let t0 = Instant::now();
-            idx.refresh().unwrap();
-            let total_ms = t0.elapsed().as_millis();
-            let t1 = Instant::now();
-            idx.rebuild_branch();
-            let rebuild_ms = t1.elapsed().as_millis();
-            assert_eq!(idx.branch.len(), count);
-            println!("bench_no_parents rows={count} refresh_ms={total_ms} rebuild_ms={rebuild_ms}");
+
+            // Stream row by row and compare with a fresh full read at every step.
+            write_lines(&live_path, &[rows[0].0.clone()]);
+            let mut cur = read_page(
+                ExternalFormat::Claude,
+                &live_path,
+                Some(&sid),
+                &default_req(),
+            )
+            .unwrap();
+            let mut streamed = cur.entries.clone();
+            for i in 1..rows.len() {
+                append_raw(&live_path, &format!("{}\n", rows[i].0));
+                let fresh_path = dir.join(format!("{sid}-fresh-{i}.jsonl"));
+                let prefix: Vec<Value> = rows[..=i].iter().map(|(v, _)| v.clone()).collect();
+                write_lines(&fresh_path, &prefix);
+                let full = collect_all_before_pages(
+                    ExternalFormat::Claude,
+                    &fresh_path,
+                    Some(&sid),
+                    MAX_TURNS,
+                );
+                let _ = fs::remove_file(&fresh_path);
+
+                match read_page(
+                    ExternalFormat::Claude,
+                    &live_path,
+                    Some(&sid),
+                    &PageRequest {
+                        after: Some(cur.after.clone()),
+                        ..default_req()
+                    },
+                ) {
+                    Ok(next) => {
+                        for entry in &next.entries {
+                            assert!(
+                                !streamed.iter().any(|old| old.id() == entry.id()),
+                                "case {case} row {i}: after poll duplicated entry {}",
+                                entry.id()
+                            );
+                        }
+                        streamed.extend(next.entries.clone());
+                        cur = next;
+                    }
+                    Err(TranscriptError::CursorExpired) => {
+                        assert!(
+                            rows[i].1,
+                            "case {case} row {i}: unexpected CursorExpired when nothing was removed"
+                        );
+                        cur = read_page(
+                            ExternalFormat::Claude,
+                            &live_path,
+                            Some(&sid),
+                            &default_req(),
+                        )
+                        .unwrap();
+                        streamed = cur.entries.clone();
+                    }
+                    Err(other) => panic!("case {case} row {i}: unexpected error {other:?}"),
+                }
+
+                assert_eq!(
+                    duplicate_entry_ids(&full),
+                    0,
+                    "case {case} row {i}: duplicate ids in full read"
+                );
+                assert_eq!(
+                    streamed, full,
+                    "case {case} row {i}: incremental read diverged from full read"
+                );
+            }
+            let paged = collect_all_before_pages(ExternalFormat::Claude, &live_path, Some(&sid), 2);
+            assert_eq!(paged, streamed, "case {case}: before pages diverged");
         }
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn claude_walk_repeated_long_bridges_keep_all_rows() {
+        let dir = temp_dir("claude-walk-long-bridges");
+        let sid = "claude-long-bridges";
+        let path = dir.join(format!("{sid}.jsonl"));
+        // Build a graph that exercises repeated bridges skipping over a large
+        // already-visited block:
+        // - 0..half: each row i has parent pointing forward to (half + block + i)
+        // - half..half+block: contiguous chain visited first from tip
+        // - half+block..total: rows with missing parents that must bridge past
+        //   the already-visited middle block onto the next row in 0..half.
+        let half = 300usize;
+        let block = 600usize;
+        let total = half + block + half;
+        {
+            let mut file = File::create(&path).unwrap();
+            for i in 0..half {
+                let p = if i == 0 {
+                    "null".to_string()
+                } else {
+                    format!("\"u{}\"", half + block + i - 1)
+                };
+                writeln!(
+                    file,
+                    "{{\"type\":\"user\",\"uuid\":\"u{i}\",\"parentUuid\":{p},\"sessionId\":\"{sid}\",\"timestamp\":\"2026-12-27T10:00:00.000Z\",\"message\":{{\"role\":\"user\",\"content\":\"msg {i}\"}}}}"
+                )
+                .unwrap();
+            }
+            for i in half..(half + block) {
+                let p = if i == half {
+                    format!("\"u{}\"", half + block + half - 1)
+                } else {
+                    format!("\"u{}\"", i - 1)
+                };
+                writeln!(
+                    file,
+                    "{{\"type\":\"user\",\"uuid\":\"u{i}\",\"parentUuid\":{p},\"sessionId\":\"{sid}\",\"timestamp\":\"2026-12-27T10:00:00.000Z\",\"message\":{{\"role\":\"user\",\"content\":\"msg {i}\"}}}}"
+                )
+                .unwrap();
+            }
+            for i in (half + block)..total {
+                writeln!(
+                    file,
+                    "{{\"type\":\"user\",\"uuid\":\"u{i}\",\"parentUuid\":\"missing-{i}\",\"sessionId\":\"{sid}\",\"timestamp\":\"2026-12-27T10:00:00.000Z\",\"message\":{{\"role\":\"user\",\"content\":\"msg {i}\"}}}}"
+                )
+                .unwrap();
+            }
+        }
+        let mut idx = ExternalIndex::new(ExternalFormat::Claude, &path);
+        idx.refresh().unwrap();
+        let _ = fs::remove_dir_all(dir);
+        assert_eq!(idx.branch.len(), total);
     }
 
     #[test]

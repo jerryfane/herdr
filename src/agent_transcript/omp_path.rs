@@ -1,14 +1,15 @@
 //! Resolves reported omp session paths when `/move` relocates the file to a
 //! sibling folder under the same `sessions/` root.
 //!
-//! Hot path (file exists at the reported path): one `metadata()` call, zero
-//! locks, zero directory scans.
+//! Hot path (file exists at the reported path): one `metadata()` call and zero
+//! directory scans (records the seen path in the cache).
 //!
 //! Relocation path (reported path is `NotFound`): bounded single-level scan of
 //! sibling directories under `reported.parent().parent()`, matching only the
 //! exact same file name, never following symlinks outside the sessions root,
-//! and never descending into nested subagent folders. Missing results back off
-//! so repeated polls do not rescan on every tick.
+//! and never descending into nested subagent folders. Missing results for files
+//! not yet observed to exist back off so repeated polls do not rescan on every
+//! tick.
 
 use std::collections::HashMap;
 use std::fs::File;
