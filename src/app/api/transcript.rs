@@ -141,6 +141,21 @@ impl TranscriptSource {
         db_path.ok_or(TranscriptReadError::NoConversation)
     }
 
+    /// Points this source at the omp session file's new place when `/move`
+    /// moved it, and returns the old and new path. Disk I/O: worker threads only.
+    pub(super) fn follow_moved_omp_file(&mut self) -> Option<(PathBuf, PathBuf)> {
+        let TranscriptKind::Omp { path } = &mut self.kind else {
+            return None;
+        };
+        let agent_transcript::omp_path::OmpSessionPathResolution::Relocated(new_path) =
+            agent_transcript::omp_path::resolve_omp_session_path(path)
+        else {
+            return None;
+        };
+        let old_path = std::mem::replace(path, new_path.clone());
+        Some((old_path, new_path))
+    }
+
     /// Read one page of this agent's transcript. Disk I/O: call it on a
     /// worker thread, never on the main loop.
     pub(crate) fn read_page(
@@ -536,20 +551,15 @@ fn notify_omp_relocation(
     terminal_id: Option<&crate::terminal::TerminalId>,
     event_tx: &crate::events::AppEventSender,
 ) {
-    let TranscriptKind::Omp { path, .. } = &mut source.kind else {
+    let Some((old_path, new_path)) = source.follow_moved_omp_file() else {
         return;
     };
-    if let agent_transcript::omp_path::OmpSessionPathResolution::Relocated(new_path) =
-        agent_transcript::omp_path::resolve_omp_session_path(path)
-    {
-        if let Some(terminal_id) = terminal_id {
-            let _ = event_tx.try_send(crate::events::AppEvent::OmpSessionPathRelocated {
-                terminal_id: terminal_id.clone(),
-                old_path: path.clone(),
-                new_path: new_path.clone(),
-            });
-        }
-        *path = new_path;
+    if let Some(terminal_id) = terminal_id {
+        let _ = event_tx.try_send(crate::events::AppEvent::OmpSessionPathRelocated {
+            terminal_id: terminal_id.clone(),
+            old_path,
+            new_path,
+        });
     }
 }
 
