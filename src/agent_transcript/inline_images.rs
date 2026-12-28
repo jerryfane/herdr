@@ -129,14 +129,12 @@ pub(crate) fn extract_local_image_paths(markdown: &str) -> Vec<PathBuf> {
     // Whether the previous line left a paragraph open. An indented line then
     // goes on with it; otherwise it is indented code (CommonMark §4.4).
     let mut in_paragraph = false;
-    // Whether that paragraph is in a quote. Only `>` lines are in the quote.
-    let mut in_quote = false;
-    // Content columns of the open list items, outermost first. Indented code
-    // is measured from the innermost item a line belongs to (CommonMark §5.2).
-    let mut items: Vec<usize> = Vec::new();
-    // The same for the items inside the quote that the paragraph's first line
-    // opens. Items that an earlier line of the quote opened are not followed.
-    let mut quote_items: Vec<usize> = Vec::new();
+    // The quotes and list items around the previous line. The paragraph and the
+    // fenced block are in the innermost one.
+    let mut open = Containers::default();
+    // Whether the innermost one is an item without any content so far. A blank
+    // line ends it (CommonMark §5.2).
+    let mut empty_item = false;
     // Where the paragraph of the last backtick run that was looked up ends. The
     // two memos below are about that paragraph.
     let mut paragraph_end = 0;
@@ -152,55 +150,38 @@ pub(crate) fn extract_local_image_paths(markdown: &str) -> Vec<PathBuf> {
         if at_line_start {
             let line_end = next_line_end(bytes, i);
             let line = strip_trailing_cr(&bytes[i..line_end]);
-            let mut text = line.trim_ascii_start();
-            if text.is_empty() {
-                in_paragraph = false;
-                i = advance_past_newline(bytes, line_end);
-                continue;
-            }
-            let (indent, depth, code_indent) = line_position(line, &items);
-            let goes_on = in_paragraph
-                && continues_paragraph(line, &items, in_quote.then_some(&quote_items[..]));
-            if !goes_on {
-                in_paragraph &= depth == items.len() && !in_quote;
-                // Text left of an item ends it, and a fenced block inside it.
-                if depth < items.len() {
-                    items.truncate(depth);
+            let (mut line, depth) = Line::enter(line, &open);
+            let inside = depth == open.depth();
+            if !(in_paragraph && line.continues_paragraph(inside)) {
+                let after_paragraph = std::mem::take(&mut in_paragraph) && inside;
+                let after_empty_item = std::mem::take(&mut empty_item) && inside;
+                // A fenced block ends with the quote or item around it.
+                if !inside {
+                    open.close_to(depth);
                     fence = None;
                 }
-            }
-            if let Some((fch, flen)) = fence {
-                if !code_indent && is_closing_fence(text, fch, flen) {
-                    fence = None;
+                let mut has_inlines = false;
+                if line.text.is_empty() {
+                    if after_empty_item {
+                        open.items.pop();
+                    }
+                } else if let Some((fch, flen)) = fence {
+                    if !line.is_code() && is_closing_fence(line.text, fch, flen) {
+                        fence = None;
+                    }
+                } else if !(line.is_code() || after_paragraph && is_setext_underline(line.text)) {
+                    let is_break = line.open_containers(&mut open);
+                    if line.text.is_empty() {
+                        empty_item = open.innermost_is_item();
+                    } else if !is_break && !line.is_code() {
+                        fence = opening_fence(line.text);
+                        has_inlines = fence.is_none();
+                        in_paragraph = has_inlines && !is_heading_break_or_comment(line.text);
+                    }
                 }
-                i = advance_past_newline(bytes, line_end);
-                continue;
-            }
-            if code_indent && !goes_on {
-                i = advance_past_newline(bytes, line_end);
-                continue;
-            }
-            if !goes_on {
-                if in_paragraph && is_setext_underline(text) {
-                    in_paragraph = false;
+                if !has_inlines {
                     i = advance_past_newline(bytes, line_end);
                     continue;
-                }
-                let is_break;
-                (text, is_break) = open_items(text, indent, &mut items);
-                fence = opening_fence(text);
-                if text.is_empty() || is_break || fence.is_some() {
-                    in_paragraph = false;
-                    i = advance_past_newline(bytes, line_end);
-                    continue;
-                }
-                in_paragraph = opens_paragraph(text);
-                in_quote = text[0] == b'>';
-                quote_items.clear();
-                if in_quote {
-                    let quoted = strip_quotes(text);
-                    let col = text_column(quoted, 0);
-                    open_items(quoted.trim_ascii_start(), col, &mut quote_items);
                 }
             }
         }
@@ -211,12 +192,8 @@ pub(crate) fn extract_local_image_paths(markdown: &str) -> Vec<PathBuf> {
                 let after_open = i + run_len;
                 if paragraph_end < after_open {
                     paragraph_end = find_paragraph_end(bytes, after_open, |line| {
-                        in_paragraph
-                            && continues_paragraph(
-                                line,
-                                &items,
-                                in_quote.then_some(&quote_items[..]),
-                            )
+                        let (line, depth) = Line::enter(line, &open);
+                        in_paragraph && line.continues_paragraph(depth == open.depth())
                     });
                     missing_tick_runs = 0;
                     missing_long_ticks.clear();
@@ -648,57 +625,25 @@ fn advance_past_newline(bytes: &[u8], line_end: usize) -> usize {
     }
 }
 
-/// Strip leading optional blockquote markers (`>`), each with up to 3 spaces
-/// before it and one after it.
-fn strip_quotes(mut line: &[u8]) -> &[u8] {
-    loop {
-        let spaces = line.iter().take_while(|&&b| b == b' ').count();
-        if spaces > 3 || line.get(spaces) != Some(&b'>') {
-            return line;
-        }
-        line = &line[spaces + 1..];
-        line = line.strip_prefix(b" ").unwrap_or(line);
-    }
-}
-
-/// Strip leading optional blockquote markers (`>`) and up to 3 spaces on a line
-/// before checking for a CommonMark code fence.
-fn strip_quote_and_indent(line: &[u8]) -> &[u8] {
-    let line = strip_quotes(strip_trailing_cr(line));
-    let spaces = line.iter().take_while(|&&b| b == b' ').count();
-    if spaces > 3 {
-        return b"";
-    }
-    &line[spaces..]
-}
-
-fn opening_fence(line: &[u8]) -> Option<(u8, usize)> {
-    let rest = strip_quote_and_indent(line);
-    let ch = *rest.first()?;
+fn opening_fence(text: &[u8]) -> Option<(u8, usize)> {
+    let ch = *text.first()?;
     if ch != b'`' && ch != b'~' {
         return None;
     }
-    let count = rest.iter().take_while(|&&b| b == ch).count();
+    let count = count_byte_run(text, 0, ch);
     if count < 3 {
         return None;
     }
     // CommonMark: backtick fence info strings cannot contain backticks.
-    if ch == b'`' && rest[count..].contains(&b'`') {
+    if ch == b'`' && text[count..].contains(&b'`') {
         return None;
     }
     Some((ch, count))
 }
 
-fn is_closing_fence(line: &[u8], fence_ch: u8, min_len: usize) -> bool {
-    let rest = strip_quote_and_indent(line);
-    if rest.first() != Some(&fence_ch) {
-        return false;
-    }
-    let count = rest.iter().take_while(|&&b| b == fence_ch).count();
-    if count < min_len {
-        return false;
-    }
-    rest[count..].iter().all(|&b| b == b' ' || b == b'\t')
+fn is_closing_fence(text: &[u8], fence_ch: u8, min_len: usize) -> bool {
+    let count = count_byte_run(text, 0, fence_ch);
+    count >= min_len && text[count..].iter().all(|&b| b == b' ' || b == b'\t')
 }
 
 fn count_byte_run(bytes: &[u8], start: usize, needle: u8) -> usize {
@@ -737,28 +682,162 @@ fn list_marker_len(text: &[u8]) -> Option<usize> {
     matches!(text.get(len), None | Some(b' ' | b'\t')).then_some(len)
 }
 
-/// Adds the content column of each list item that `text`, at column `col`,
-/// opens to `items`. Returns the text in the innermost one, which is empty if
-/// that is indented code, and whether it is a thematic break.
-fn open_items<'a>(mut text: &'a [u8], mut col: usize, items: &mut Vec<usize>) -> (&'a [u8], bool) {
-    let mut is_break = is_thematic_break(text);
-    while let Some(marker_len) = list_marker_len(text).filter(|_| !is_break) {
-        let marker = text[0];
-        let after = &text[marker_len..];
-        let marker_end = col + marker_len;
-        col = text_column(after, marker_end);
-        text = after.trim_ascii_start();
-        if text.is_empty() || col > marker_end + 4 {
-            // An empty item, or one that starts with indented code.
-            col = marker_end + 1;
-            text = &[];
-        }
-        items.push(col);
-        // After a marker of its own kind it cannot be a break, as the text
-        // before was none. Skipping it keeps this linear.
-        is_break = text.first() != Some(&marker) && is_thematic_break(text);
+/// An open list item.
+struct OpenItem {
+    /// How many of the open quotes are around it.
+    quotes: usize,
+    /// How far its content is from the content of the block around it.
+    width: usize,
+}
+
+/// The open quotes and list items, in the order in which they are nested.
+#[derive(Default)]
+struct Containers {
+    quotes: usize,
+    items: Vec<OpenItem>,
+}
+
+impl Containers {
+    /// The number of open quotes and of open items.
+    fn depth(&self) -> (usize, usize) {
+        (self.quotes, self.items.len())
     }
-    (text, is_break)
+
+    fn close_to(&mut self, (quotes, items): (usize, usize)) {
+        self.quotes = quotes;
+        self.items.truncate(items);
+    }
+
+    fn innermost_is_item(&self) -> bool {
+        self.items
+            .last()
+            .is_some_and(|item| item.quotes == self.quotes)
+    }
+}
+
+/// What is left of a line inside of its quotes and list items.
+struct Line<'a> {
+    /// The column where the content of the innermost of them starts.
+    col: usize,
+    /// The text after the indentation in there, and its column.
+    text: &'a [u8],
+    text_col: usize,
+}
+
+impl<'a> Line<'a> {
+    /// Goes into the `open` containers that `line` is in. Returns what is left
+    /// of the line and how many quotes and items those are.
+    fn enter(line: &'a [u8], open: &Containers) -> (Self, (usize, usize)) {
+        let mut line = Self {
+            col: 0,
+            text: line.trim_ascii_start(),
+            text_col: text_column(line, 0),
+        };
+        let (mut quotes, mut items) = (0, 0);
+        loop {
+            match open.items.get(items) {
+                Some(item) if item.quotes == quotes => {
+                    if line.indent() < item.width {
+                        break;
+                    }
+                    line.col += item.width;
+                    items += 1;
+                }
+                _ if quotes < open.quotes && line.skip_quote_marker() => quotes += 1,
+                _ => break,
+            }
+        }
+        if line.text.is_empty() {
+            // A blank line needs no indentation to be in an item.
+            items = open.items.partition_point(|item| item.quotes <= quotes);
+        }
+        (line, (quotes, items))
+    }
+
+    fn indent(&self) -> usize {
+        self.text_col - self.col
+    }
+
+    /// Whether the text is indented like code.
+    fn is_code(&self) -> bool {
+        self.indent() >= 4
+    }
+
+    /// Moves past the first `len` bytes of the text and the blanks after them.
+    fn skip(&mut self, len: usize) {
+        let rest = &self.text[len..];
+        self.col = self.text_col + len;
+        self.text_col = text_column(rest, self.col);
+        self.text = rest.trim_ascii_start();
+    }
+
+    /// Moves past a `>` and the one blank that belongs to it.
+    fn skip_quote_marker(&mut self) -> bool {
+        let is_quote = !self.is_code() && self.text.first() == Some(&b'>');
+        if is_quote {
+            self.skip(1);
+            self.col += self.indent().min(1);
+        }
+        is_quote
+    }
+
+    /// Moves past the markers of new quotes and list items and adds those to
+    /// `open`. Returns whether the text in there is a thematic break.
+    fn open_containers(&mut self, open: &mut Containers) -> bool {
+        let mut last_marker = None;
+        while !self.is_code() {
+            if self.skip_quote_marker() {
+                open.quotes += 1;
+                last_marker = None;
+                continue;
+            }
+            // After a list marker of its own kind it cannot be a break, as the
+            // text before was none. Skipping it keeps this linear.
+            let marker = self.text.first();
+            if marker != last_marker && is_thematic_break(self.text) {
+                return true;
+            }
+            let Some(marker_len) = list_marker_len(self.text) else {
+                break;
+            };
+            last_marker = marker;
+            let outer_col = self.col;
+            self.skip(marker_len);
+            let mut width = self.text_col - outer_col;
+            if self.text.is_empty() || self.indent() > 4 {
+                // An empty item, or one that starts with indented code.
+                width = self.col + 1 - outer_col;
+            }
+            self.col = self.text_col.min(outer_col + width);
+            open.items.push(OpenItem {
+                quotes: open.quotes,
+                width,
+            });
+        }
+        false
+    }
+
+    /// Whether the line goes on with the open paragraph. `inside` tells whether
+    /// it is in all of the containers around that paragraph.
+    fn continues_paragraph(&self, inside: bool) -> bool {
+        if self.text.is_empty() {
+            return false;
+        }
+        if self.is_code() {
+            return true;
+        }
+        if starts_block(self.text) {
+            return false;
+        }
+        let marker_len = list_marker_len(self.text);
+        if !inside {
+            // Text left of an item or outside of a quote still goes on with the
+            // paragraph in there (CommonMark §5.1, §5.2).
+            return marker_len.is_none();
+        }
+        !is_setext_underline(self.text)
+            && !marker_len.is_some_and(|len| item_interrupts_paragraph(self.text, len))
+    }
 }
 
 /// Whether the list item in `text` can start right after paragraph text: it
@@ -812,47 +891,6 @@ fn starts_block(text: &[u8]) -> bool {
     text.first() == Some(&b'>')
         || is_heading_break_or_comment(text)
         || opening_fence(text).is_some()
-}
-
-/// The column where the text of `line` starts, how many of the open list
-/// `items` it belongs to, and whether it is indented like code in there.
-fn line_position(line: &[u8], items: &[usize]) -> (usize, usize, bool) {
-    let indent = text_column(line, 0);
-    let depth = items.partition_point(|&col| col <= indent);
-    let code_indent = indent >= items[..depth].last().copied().unwrap_or(0) + 4;
-    (indent, depth, code_indent)
-}
-
-/// Whether `line` goes on with the open paragraph, which is in the innermost of
-/// the list `items`. If it is in a quote in there, `quote_items` are the list
-/// items around it inside that quote.
-fn continues_paragraph(line: &[u8], items: &[usize], quote_items: Option<&[usize]>) -> bool {
-    let text = line.trim_ascii_start();
-    if text.is_empty() {
-        return false;
-    }
-    let (_, depth, code_indent) = line_position(line, items);
-    if code_indent {
-        return true;
-    }
-    if let Some(quote_items) = quote_items.filter(|_| depth == items.len() && text[0] == b'>') {
-        return continues_paragraph(strip_quotes(text), quote_items, None);
-    }
-    if depth < items.len() || quote_items.is_some() {
-        // Text left of an item or outside of a quote still goes on with the
-        // paragraph in there, unless it starts a block (CommonMark §5.1, §5.2).
-        return !starts_block(text) && list_marker_len(text).is_none();
-    }
-    !starts_block(text)
-        && !is_setext_underline(text)
-        && !list_marker_len(text).is_some_and(|len| item_interrupts_paragraph(text, len))
-}
-
-/// Whether the next line can go on with the paragraph in `text`, a line that
-/// is neither blank nor a fence.
-fn opens_paragraph(text: &[u8]) -> bool {
-    let quoted = strip_quote_and_indent(text);
-    !quoted.is_empty() && !is_heading_break_or_comment(quoted)
 }
 
 /// Whether `bytes[newline_pos]` (`b'\n'`) is followed by a blank line
@@ -1489,6 +1527,7 @@ Must ignore everything below:
             "> quote\n10. ten\n\n    text\n    20. more\n        -     ![shot](/tmp/a.png)",
             "text\n3. Done\n    ```\n![shot](/tmp/a.png)\n```",
             "text\n    ```\n![shot](/tmp/a.png)\n```",
+            "> ```\n> ls\n\n![shot](/tmp/a.png)",
         ];
         for markdown in found {
             assert_eq!(
@@ -1512,6 +1551,8 @@ Must ignore everything below:
             "# Use `\n`![code](/tmp/b.png)`",
             "- `one\n  ![code](/tmp/b.png)\ntwo`",
             "> `one\n> ![code](/tmp/b.png)`",
+            // A blank line ends an item that is still empty.
+            "-\n\n    ![code](/tmp/b.png)",
         ];
         for markdown in code {
             assert!(
@@ -1528,6 +1569,8 @@ Must ignore everything below:
             "> - Press the ` key\n> - ![shot](/tmp/a.png)\n> - Press ` again",
             "> > 1. Press the ` key\n> > 2. ![shot](/tmp/a.png)\n> > 3. Press ` again",
             "> - 1. Press the ` key\n>   2. ![shot](/tmp/a.png)\n>   3. Press ` again",
+            "> - # Use the ` key\n> ![shot](/tmp/a.png)\n> Press ` again",
+            "> 1. Step:\n>\n>    Press the ` key\n> 2. ![shot](/tmp/a.png)\n> 3. Press ` again",
         ];
         for markdown in found {
             assert_eq!(
@@ -1541,6 +1584,12 @@ Must ignore everything below:
             // A number other than 1 does not start a list right after text.
             "> Press the ` key\n> 2. ![code](/tmp/b.png)\n> 3. Press ` again",
             "> - Press the ` key\n>   2. ![code](/tmp/b.png)\n>   3. Press ` again",
+            "> -\n> Press `x\n> 2. ![code](/tmp/b.png)`",
+            "> 10.\n> `![code](/tmp/b.png)\n> 10. `",
+            "> 1. Step:\n>\n>    Press the ` key\n> 2. Run `![code](/tmp/b.png)`",
+            "> - > text ` text\n>   > 2. ![code](/tmp/b.png) `",
+            // The marker is four columns into the outer quote, so it is text.
+            "> > - text ` text\n>     - ![code](/tmp/b.png) `",
         ];
         for markdown in code {
             assert!(
