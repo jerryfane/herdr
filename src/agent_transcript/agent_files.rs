@@ -20,7 +20,12 @@ use crate::api::schema::{AgentFileItem, AgentFileKind};
 
 use super::external::ExternalFormat;
 use super::file_identity::{ctime_of_metadata, FileIdentity, UnixTimestamp};
-use super::inline_images::normalize_local_image_path;
+use super::inline_images::{
+    advance_past_newline, continues_paragraph, count_byte_run, find_closing_backtick_run,
+    find_subslice, is_closing_fence, is_escaped, is_setext_underline, is_thematic_break,
+    line_position, list_marker_len, next_line_end, normalize_local_image_path, opening_fence,
+    opens_paragraph, starts_with_ascii_case_insensitive, strip_trailing_cr, text_column,
+};
 use super::TranscriptError;
 
 /// Default page size for `agent.files`.
@@ -34,13 +39,15 @@ const MAX_TITLE_CHARS: usize = 120;
 /// Maximum raw path/destination bytes scanned in one token.
 const MAX_DEST_LEN: usize = 4096;
 
-/// Metadata stamp identifying a session file state without reading its bytes.
+/// Metadata stamp identifying a session file (and any omp archive parts)
+/// without reading its bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FileStamp {
     len: u64,
     modified: Option<SystemTime>,
     identity: Option<FileIdentity>,
     ctime: Option<UnixTimestamp>,
+    archive_digest: Option<[u8; 32]>,
 }
 
 impl FileStamp {
@@ -52,7 +59,15 @@ impl FileStamp {
             modified: meta.modified().ok(),
             identity: FileIdentity::from_path(path),
             ctime: ctime_of_metadata(&meta),
+            archive_digest: None,
         })
+    }
+
+    /// Stat an omp session file and its archive folder metadata.
+    pub(crate) fn of_omp_session(path: &Path) -> Option<Self> {
+        let mut stamp = Self::of_path(path)?;
+        stamp.archive_digest = super::archive::archive_parts_digest(path);
+        Some(stamp)
     }
 }
 
@@ -151,7 +166,7 @@ pub(crate) fn list_files_for_omp(
     limit: Option<u32>,
 ) -> Result<AgentFilesPage, TranscriptError> {
     let session_path = super::resolve_topic_session_path(path, topic)?;
-    let (session_id, mentions) = cached_mentions(&session_path, || {
+    let (session_id, mentions) = cached_mentions(&session_path, FileStamp::of_omp_session, || {
         super::read_assistant_replies(&session_path)
     })?;
     Ok(build_page(
@@ -174,7 +189,7 @@ pub(crate) fn list_files_for_external(
     before: Option<&str>,
     limit: Option<u32>,
 ) -> Result<AgentFilesPage, TranscriptError> {
-    let (session_id, mentions) = cached_mentions(path, || {
+    let (session_id, mentions) = cached_mentions(path, FileStamp::of_path, || {
         super::external::read_assistant_replies(format, path, reported_session_id)
     })?;
     Ok(build_page(
@@ -187,14 +202,16 @@ pub(crate) fn list_files_for_external(
     ))
 }
 
-fn cached_mentions<F>(
+fn cached_mentions<S, F>(
     path: &Path,
+    stamp_of: S,
     read_replies: F,
 ) -> Result<(String, Vec<RawMention>), TranscriptError>
 where
+    S: Fn(&Path) -> Option<FileStamp>,
     F: FnOnce() -> Result<(String, Vec<(u64, String)>), TranscriptError>,
 {
-    let stamp = FileStamp::of_path(path);
+    let stamp = stamp_of(path);
     if let Some(stamp) = stamp {
         if let Ok(mut guard) = CACHE.lock() {
             if let Some(hit) = guard.get(path, stamp) {
@@ -220,7 +237,7 @@ where
         }
     }
 
-    if let Some(stamp) = stamp.or_else(|| FileStamp::of_path(path)) {
+    if let Some(stamp) = stamp.or_else(|| stamp_of(path)) {
         if let Ok(mut guard) = CACHE.lock() {
             guard.insert(
                 path.to_path_buf(),
@@ -530,16 +547,17 @@ pub(crate) fn classify_file(path: &Path) -> (AgentFileKind, &'static str) {
         // Text & code
         Some("txt" | "log") => (AgentFileKind::Text, "text/plain"),
         Some("md" | "markdown") => (AgentFileKind::Text, "text/markdown"),
-        Some("json" | "jsonl") => (AgentFileKind::Text, "application/json"),
+        Some("json" | "jsonl" | "ndjson") => (AgentFileKind::Text, "application/json"),
         Some("xml") => (AgentFileKind::Text, "application/xml"),
-        Some("yaml" | "yml") => (AgentFileKind::Text, "text/yaml"),
+        Some("yaml" | "yml") => (AgentFileKind::Text, "application/yaml"),
+        Some("toml") => (AgentFileKind::Text, "application/toml"),
         Some("css" | "scss" | "less") => (AgentFileKind::Text, "text/css"),
         Some("js" | "mjs" | "cjs" | "jsx") => (AgentFileKind::Text, "text/javascript"),
         Some("ts" | "tsx") => (AgentFileKind::Text, "text/typescript"),
         Some(
-            "toml" | "ini" | "cfg" | "conf" | "sh" | "bash" | "zsh" | "py" | "rs" | "swift" | "go"
-            | "java" | "kt" | "c" | "h" | "cpp" | "hpp" | "cc" | "cs" | "rb" | "php" | "sql"
-            | "vue" | "svelte" | "diff" | "patch",
+            "ini" | "cfg" | "conf" | "sh" | "bash" | "zsh" | "py" | "rs" | "swift" | "go" | "java"
+            | "kt" | "c" | "h" | "cpp" | "hpp" | "cc" | "cs" | "rb" | "php" | "sql" | "vue"
+            | "svelte" | "diff" | "patch" | "env" | "dockerfile" | "makefile",
         ) => (AgentFileKind::Text, "text/plain"),
         // Archive
         Some("zip") => (AgentFileKind::Archive, "application/zip"),
@@ -583,6 +601,7 @@ pub(crate) fn extract_reply_file_mentions(markdown: &str) -> Vec<ExtractedMentio
 
     let mut fence: Option<(u8, usize)> = None;
     let mut in_paragraph = false;
+    let mut in_quote = false;
     let mut items: Vec<usize> = Vec::new();
     let mut missing_tick_runs: u64 = 0;
     let mut missing_long_ticks: Vec<usize> = Vec::new();
@@ -596,33 +615,37 @@ pub(crate) fn extract_reply_file_mentions(markdown: &str) -> Vec<ExtractedMentio
             let mut text = line.trim_ascii_start();
             if text.is_empty() {
                 in_paragraph = false;
-                missing_tick_runs = 0;
-                missing_long_ticks.clear();
                 i = advance_past_newline(bytes, line_end);
                 continue;
             }
-            let indent = text_column(line, 0);
-            let depth = items.partition_point(|&col| col <= indent);
-            let code_indent = indent >= items[..depth].last().copied().unwrap_or(0) + 4;
-            let lazy = in_paragraph && depth < items.len() && (code_indent || !starts_block(text));
-            if depth < items.len() && !lazy {
-                items.truncate(depth);
-                fence = None;
+            let (indent, depth, code_indent) = line_position(line, &items);
+            let goes_on = in_paragraph && continues_paragraph(line, &items, in_quote);
+            if !goes_on {
+                missing_tick_runs = 0;
+                missing_long_ticks.clear();
+                in_paragraph &= depth == items.len() && !in_quote;
+                if depth < items.len() {
+                    items.truncate(depth);
+                    fence = None;
+                }
             }
             if let Some((fch, flen)) = fence {
                 if !code_indent && is_closing_fence(text, fch, flen) {
                     fence = None;
-                    missing_tick_runs = 0;
-                    missing_long_ticks.clear();
                 }
                 i = advance_past_newline(bytes, line_end);
                 continue;
             }
-            if code_indent && !in_paragraph {
+            if code_indent && !goes_on {
                 i = advance_past_newline(bytes, line_end);
                 continue;
             }
-            if !code_indent && !lazy {
+            if !goes_on {
+                if in_paragraph && is_setext_underline(text) {
+                    in_paragraph = false;
+                    i = advance_past_newline(bytes, line_end);
+                    continue;
+                }
                 let mut col = indent;
                 let mut is_break = is_thematic_break(text);
                 while let Some(marker_len) = list_marker_len(text).filter(|_| !is_break) {
@@ -645,6 +668,7 @@ pub(crate) fn extract_reply_file_mentions(markdown: &str) -> Vec<ExtractedMentio
                     continue;
                 }
                 in_paragraph = opens_paragraph(text);
+                in_quote = text[0] == b'>';
             }
         }
 
@@ -658,7 +682,11 @@ pub(crate) fn extract_reply_file_mentions(markdown: &str) -> Vec<ExtractedMentio
                     missing_long_ticks.contains(&run_len)
                 };
                 if !cached_miss {
-                    if let Some(close_end) = find_closing_backtick_run(bytes, after_open, run_len) {
+                    let goes_on =
+                        |line: &[u8]| in_paragraph && continues_paragraph(line, &items, in_quote);
+                    if let Some(close_end) =
+                        find_closing_backtick_run(bytes, after_open, run_len, goes_on)
+                    {
                         let inner = &markdown[after_open..close_end - run_len];
                         if let Some(path) = extract_single_code_span_path(inner) {
                             out.push(ExtractedMention { path, title: None });
@@ -721,7 +749,7 @@ pub(crate) fn extract_reply_file_mentions(markdown: &str) -> Vec<ExtractedMentio
             b'f' | b'F'
                 if is_bare_path_boundary(bytes, i)
                     && markdown[i..].len() > 7
-                    && markdown[i..i + 7].eq_ignore_ascii_case("file://") =>
+                    && starts_with_ascii_case_insensitive(&markdown[i..], "file://") =>
             {
                 let end = scan_bare_token_end(bytes, i);
                 let token = strip_trailing_punctuation(&markdown[i..end]);
@@ -765,7 +793,7 @@ fn strip_url_fragment(s: &str) -> &str {
         Some(idx) => &s[..idx],
         None => s,
     };
-    if without_hash.len() >= 7 && without_hash[..7].eq_ignore_ascii_case("file://") {
+    if starts_with_ascii_case_insensitive(without_hash, "file://") {
         match without_hash.find('?') {
             Some(idx) => &without_hash[..idx],
             None => without_hash,
@@ -783,7 +811,7 @@ fn extract_single_code_span_path(inner: &str) -> Option<PathBuf> {
     {
         return None;
     }
-    if trimmed.len() > 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
+    if trimmed.len() > 7 && starts_with_ascii_case_insensitive(trimmed, "file://") {
         return normalize_link_dest(trimmed, true);
     }
     normalize_bare_path(trimmed)
@@ -830,7 +858,7 @@ fn clean_label_title(label: &str, path: &Path) -> Option<String> {
     // If the label is literally the full path or a file:// URL, let the
     // filename be used as the title instead.
     if trimmed == path.to_string_lossy()
-        || (trimmed.len() > 7 && trimmed[..7].eq_ignore_ascii_case("file://"))
+        || (trimmed.len() > 7 && starts_with_ascii_case_insensitive(trimmed, "file://"))
     {
         return None;
     }
@@ -880,6 +908,10 @@ fn scan_bare_token_end(bytes: &[u8], start: usize) -> usize {
         {
             break;
         }
+        i += 1;
+    }
+    // Never stop inside a multi-byte UTF-8 sequence when capped at `limit`.
+    while i < bytes.len() && (bytes[i] & 0xC0) == 0x80 {
         i += 1;
     }
     i
@@ -971,6 +1003,9 @@ fn parse_markdown_link_or_image(
                 }
                 _ => k += 1,
             }
+        }
+        if k >= dest_limit {
+            return None;
         }
         (&markdown[start..k], k)
     };
@@ -1085,156 +1120,6 @@ fn extract_html_attr(tag_inner: &str, name: &str) -> Option<String> {
         }
     }
     None
-}
-
-// ---------------------------------------------------------------------------
-// Minimal CommonMark block/inline helpers (mirrors inline_images.rs)
-// ---------------------------------------------------------------------------
-
-fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || haystack.len() < needle.len() {
-        return None;
-    }
-    haystack.windows(needle.len()).position(|w| w == needle)
-}
-
-fn next_line_end(bytes: &[u8], start: usize) -> usize {
-    let mut i = start;
-    while i < bytes.len() && bytes[i] != b'\n' {
-        i += 1;
-    }
-    i
-}
-
-fn advance_past_newline(bytes: &[u8], line_end: usize) -> usize {
-    if line_end < bytes.len() && bytes[line_end] == b'\n' {
-        line_end + 1
-    } else {
-        line_end
-    }
-}
-
-fn strip_trailing_cr(line: &[u8]) -> &[u8] {
-    line.strip_suffix(b"\r").unwrap_or(line)
-}
-
-fn text_column(line: &[u8], start_col: usize) -> usize {
-    let mut col = start_col;
-    for &b in line {
-        match b {
-            b' ' => col += 1,
-            b'\t' => col += 4 - (col % 4),
-            _ => break,
-        }
-    }
-    col
-}
-
-fn opening_fence(text: &[u8]) -> Option<(u8, usize)> {
-    let ch = *text.first()?;
-    if ch != b'`' && ch != b'~' {
-        return None;
-    }
-    let count = count_byte_run(text, 0, ch);
-    if count < 3 {
-        return None;
-    }
-    if ch == b'`' && text[count..].contains(&b'`') {
-        return None;
-    }
-    Some((ch, count))
-}
-
-fn is_closing_fence(text: &[u8], fch: u8, flen: usize) -> bool {
-    let count = count_byte_run(text, 0, fch);
-    count >= flen && text[count..].iter().all(|b| matches!(b, b' ' | b'\t'))
-}
-
-fn is_thematic_break(text: &[u8]) -> bool {
-    let Some(&ch) = text.first() else {
-        return false;
-    };
-    if !matches!(ch, b'-' | b'*' | b'_') {
-        return false;
-    }
-    let mut count = 0usize;
-    for &b in text {
-        if b == ch {
-            count += 1;
-        } else if !matches!(b, b' ' | b'\t') {
-            return false;
-        }
-    }
-    count >= 3
-}
-
-fn list_marker_len(text: &[u8]) -> Option<usize> {
-    let &first = text.first()?;
-    if matches!(first, b'-' | b'+' | b'*') {
-        if text.len() == 1 || matches!(text[1], b' ' | b'\t') {
-            return Some(1);
-        }
-        return None;
-    }
-    if first.is_ascii_digit() {
-        let mut n = 0;
-        while n < text.len() && n < 9 && text[n].is_ascii_digit() {
-            n += 1;
-        }
-        if n > 0 && n < text.len() && matches!(text[n], b'.' | b')') {
-            let after = n + 1;
-            if after == text.len() || matches!(text[after], b' ' | b'\t') {
-                return Some(after);
-            }
-        }
-    }
-    None
-}
-
-fn starts_block(text: &[u8]) -> bool {
-    text.first() == Some(&b'>')
-        || text.first() == Some(&b'#')
-        || opening_fence(text).is_some()
-        || is_thematic_break(text)
-        || list_marker_len(text).is_some()
-}
-
-fn opens_paragraph(text: &[u8]) -> bool {
-    text.first() != Some(&b'#') && text.first() != Some(&b'>')
-}
-
-fn count_byte_run(bytes: &[u8], start: usize, ch: u8) -> usize {
-    let mut n = 0;
-    while start + n < bytes.len() && bytes[start + n] == ch {
-        n += 1;
-    }
-    n
-}
-
-fn find_closing_backtick_run(bytes: &[u8], start: usize, run_len: usize) -> Option<usize> {
-    let mut i = start;
-    while i < bytes.len() {
-        if bytes[i] == b'`' {
-            let len = count_byte_run(bytes, i, b'`');
-            if len == run_len {
-                return Some(i + len);
-            }
-            i += len;
-        } else {
-            i += 1;
-        }
-    }
-    None
-}
-
-fn is_escaped(bytes: &[u8], pos: usize) -> bool {
-    let mut backslashes = 0usize;
-    let mut idx = pos;
-    while idx > 0 && bytes[idx - 1] == b'\\' {
-        backslashes += 1;
-        idx -= 1;
-    }
-    backslashes % 2 == 1
 }
 
 #[cfg(test)]
@@ -1668,5 +1553,93 @@ mod tests {
         assert_ne!(guest.revision, owner.revision);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_reply_file_mentions_handles_non_ascii_at_every_offset_without_panic() {
+        // Real-world triggers from Finding 1: em dash, curly apostrophe, umlauts,
+        // CJK, emoji, combining marks, RTL, and half-finished Markdown.
+        let direct_cases = [
+            ("file — check /tmp/a.txt", Some("/tmp/a.txt")),
+            ("fails — and note /tmp/b.txt", Some("/tmp/b.txt")),
+            ("field\u{2019}s defaults /tmp/c.txt", Some("/tmp/c.txt")),
+            (
+                "f\u{00fc}nf \u{00c4}nderungen /tmp/d.txt",
+                Some("/tmp/d.txt"),
+            ),
+            ("`中文路径/a.txt`", None),
+            ("[中文标签](/tmp/e.txt)", Some("/tmp/e.txt")),
+            ("file🚀/tmp/f.txt", None),
+            ("filee\u{0301}a\u{0300} /tmp/g.txt", Some("/tmp/g.txt")),
+            ("مرحبا /tmp/h.txt שלום", Some("/tmp/h.txt")),
+            ("[unclosed(file://中文", None),
+            ("`unclosed file://中文", None),
+            ("<img src=\"file://中文", None),
+            ("<!-- unclosed file://中文", None),
+            ("![alt](file://中文", None),
+        ];
+        for (input, expected_path) in direct_cases {
+            let mentions = extract_reply_file_mentions(input);
+            if let Some(expected) = expected_path {
+                assert!(
+                    mentions.iter().any(|m| m.path == Path::new(expected)),
+                    "expected {expected} in {mentions:?} for input {input:?}"
+                );
+            }
+        }
+
+        // Sweep multi-byte samples at every offset 0..=12 after `f`, `F`, `file:`,
+        // `file:/`, `file://`, links `[...]`, and code spans `` `...` ``.
+        let samples = [
+            "—",
+            "ä",
+            "ü",
+            "中文",
+            "🚀",
+            "e\u{0301}",
+            "مرحبا",
+            "\u{2019}",
+        ];
+        let prefixes = ["f", "F", "file:", "file:/", "file://"];
+        for sample in samples {
+            for offset in 0..=12usize {
+                let pad = "a".repeat(offset);
+                for prefix in prefixes {
+                    let s = format!("{prefix}{pad}{sample} /tmp/ok.txt");
+                    let mentions = extract_reply_file_mentions(&s);
+                    assert!(
+                        mentions.iter().any(|m| m.path == Path::new("/tmp/ok.txt")),
+                        "missing /tmp/ok.txt for {s:?}"
+                    );
+                }
+                let code_span = format!("`{pad}{sample}/file.txt` /tmp/ok.txt");
+                let mentions = extract_reply_file_mentions(&code_span);
+                assert!(mentions.iter().any(|m| m.path == Path::new("/tmp/ok.txt")));
+
+                let link = format!("[{pad}{sample}](/tmp/ok.txt#L1)");
+                let mentions = extract_reply_file_mentions(&link);
+                assert!(mentions.iter().any(|m| m.path == Path::new("/tmp/ok.txt")));
+
+                let link_frag = format!("[label]({pad}{sample}#frag) /tmp/ok.txt");
+                let mentions = extract_reply_file_mentions(&link_frag);
+                assert!(mentions.iter().any(|m| m.path == Path::new("/tmp/ok.txt")));
+            }
+        }
+
+        // Over-long bare token and link destination (> MAX_DEST_LEN = 4096) with
+        // a multi-byte UTF-8 character straddling byte 4096.
+        for pad_len in 4090..=4098 {
+            let long_bare = format!("/tmp/{}中文.txt /tmp/after.txt", "a".repeat(pad_len));
+            let mentions = extract_reply_file_mentions(&long_bare);
+            assert!(mentions
+                .iter()
+                .any(|m| m.path == Path::new("/tmp/after.txt")));
+
+            let long_link = format!("[x](/tmp/{}中文.txt) /tmp/after.txt", "a".repeat(pad_len));
+            let mentions = extract_reply_file_mentions(&long_link);
+            assert!(mentions
+                .iter()
+                .any(|m| m.path == Path::new("/tmp/after.txt")));
+        }
     }
 }

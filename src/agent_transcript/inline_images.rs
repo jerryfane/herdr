@@ -606,7 +606,7 @@ fn hex_lower(bytes: &[u8]) -> String {
     out
 }
 
-fn starts_with_ascii_case_insensitive(s: &str, prefix: &str) -> bool {
+pub(super) fn starts_with_ascii_case_insensitive(s: &str, prefix: &str) -> bool {
     s.len() >= prefix.len() && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
 }
 
@@ -619,14 +619,14 @@ fn contains_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> bool {
         .any(|w| w.eq_ignore_ascii_case(needle))
 }
 
-fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+pub(super) fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || haystack.len() < needle.len() {
         return None;
     }
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-fn next_line_end(bytes: &[u8], start: usize) -> usize {
+pub(super) fn next_line_end(bytes: &[u8], start: usize) -> usize {
     let mut i = start;
     while i < bytes.len() && bytes[i] != b'\n' {
         i += 1;
@@ -634,7 +634,7 @@ fn next_line_end(bytes: &[u8], start: usize) -> usize {
     i
 }
 
-fn advance_past_newline(bytes: &[u8], line_end: usize) -> usize {
+pub(super) fn advance_past_newline(bytes: &[u8], line_end: usize) -> usize {
     if line_end < bytes.len() && bytes[line_end] == b'\n' {
         line_end + 1
     } else {
@@ -666,7 +666,7 @@ fn strip_quote_and_indent(mut line: &[u8]) -> &[u8] {
     &line[spaces..]
 }
 
-fn opening_fence(line: &[u8]) -> Option<(u8, usize)> {
+pub(super) fn opening_fence(line: &[u8]) -> Option<(u8, usize)> {
     let rest = strip_quote_and_indent(line);
     let ch = *rest.first()?;
     if ch != b'`' && ch != b'~' {
@@ -683,7 +683,7 @@ fn opening_fence(line: &[u8]) -> Option<(u8, usize)> {
     Some((ch, count))
 }
 
-fn is_closing_fence(line: &[u8], fence_ch: u8, min_len: usize) -> bool {
+pub(super) fn is_closing_fence(line: &[u8], fence_ch: u8, min_len: usize) -> bool {
     let rest = strip_quote_and_indent(line);
     if rest.first() != Some(&fence_ch) {
         return false;
@@ -695,7 +695,7 @@ fn is_closing_fence(line: &[u8], fence_ch: u8, min_len: usize) -> bool {
     rest[count..].iter().all(|&b| b == b' ' || b == b'\t')
 }
 
-fn count_byte_run(bytes: &[u8], start: usize, needle: u8) -> usize {
+pub(super) fn count_byte_run(bytes: &[u8], start: usize, needle: u8) -> usize {
     let mut n = 0;
     while start + n < bytes.len() && bytes[start + n] == needle {
         n += 1;
@@ -703,13 +703,13 @@ fn count_byte_run(bytes: &[u8], start: usize, needle: u8) -> usize {
     n
 }
 
-fn strip_trailing_cr(line: &[u8]) -> &[u8] {
+pub(super) fn strip_trailing_cr(line: &[u8]) -> &[u8] {
     line.strip_suffix(b"\r").unwrap_or(line)
 }
 
 /// The column where the text of `line` starts when `line` itself starts at
 /// column `col`.
-fn text_column(line: &[u8], mut col: usize) -> usize {
+pub(super) fn text_column(line: &[u8], mut col: usize) -> usize {
     for &b in line {
         match b {
             b' ' => col += 1,
@@ -721,7 +721,7 @@ fn text_column(line: &[u8], mut col: usize) -> usize {
 }
 
 /// The length of the list marker (`-`, `1.`) that `text` starts with.
-fn list_marker_len(text: &[u8]) -> Option<usize> {
+pub(super) fn list_marker_len(text: &[u8]) -> Option<usize> {
     let digits = text.iter().take_while(|b| b.is_ascii_digit()).count();
     let len = match (digits, text.get(digits)?) {
         (0, b'-' | b'+' | b'*') => 1,
@@ -742,14 +742,14 @@ fn item_interrupts_paragraph(text: &[u8], marker_len: usize) -> bool {
 }
 
 /// Whether `text`, right after paragraph text, makes a heading of it (`===`).
-fn is_setext_underline(text: &[u8]) -> bool {
+pub(super) fn is_setext_underline(text: &[u8]) -> bool {
     let ch = text[0];
     let underline = text.trim_ascii_end();
     matches!(ch, b'=' | b'-') && underline.iter().all(|&b| b == ch)
 }
 
 /// Whether `text` is a thematic break (`---`, `* * *`).
-fn is_thematic_break(text: &[u8]) -> bool {
+pub(super) fn is_thematic_break(text: &[u8]) -> bool {
     let Some(&ch @ (b'*' | b'-' | b'_')) = text.first() else {
         return false;
     };
@@ -786,7 +786,7 @@ fn starts_block(text: &[u8]) -> bool {
 
 /// The column where the text of `line` starts, how many of the open list
 /// `items` it belongs to, and whether it is indented like code in there.
-fn line_position(line: &[u8], items: &[usize]) -> (usize, usize, bool) {
+pub(super) fn line_position(line: &[u8], items: &[usize]) -> (usize, usize, bool) {
     let indent = text_column(line, 0);
     let depth = items.partition_point(|&col| col <= indent);
     let code_indent = indent >= items[..depth].last().copied().unwrap_or(0) + 4;
@@ -795,7 +795,7 @@ fn line_position(line: &[u8], items: &[usize]) -> (usize, usize, bool) {
 
 /// Whether `line` goes on with the open paragraph, which is in the innermost of
 /// the list `items`, and in a quote if `in_quote`.
-fn continues_paragraph(line: &[u8], items: &[usize], in_quote: bool) -> bool {
+pub(super) fn continues_paragraph(line: &[u8], items: &[usize], in_quote: bool) -> bool {
     let mut text = line.trim_ascii_start();
     if text.is_empty() {
         return false;
@@ -823,7 +823,7 @@ fn continues_paragraph(line: &[u8], items: &[usize], in_quote: bool) -> bool {
 
 /// Whether the next line can go on with the paragraph in `text`, a line that
 /// is neither blank nor a fence.
-fn opens_paragraph(text: &[u8]) -> bool {
+pub(super) fn opens_paragraph(text: &[u8]) -> bool {
     let quoted = strip_quote_and_indent(text);
     !quoted.is_empty() && !is_heading_break_or_comment(quoted)
 }
@@ -844,7 +844,7 @@ fn is_blank_line_after_newline(bytes: &[u8], newline_pos: usize) -> bool {
 /// The end of the next run of exactly `target_len` backticks. An inline code
 /// span never leaves its paragraph (CommonMark §6.1), so the search ends at the
 /// first line that does not go on with it.
-fn find_closing_backtick_run(
+pub(super) fn find_closing_backtick_run(
     bytes: &[u8],
     mut i: usize,
     target_len: usize,
@@ -874,7 +874,7 @@ fn find_closing_backtick_run(
     None
 }
 
-fn is_escaped(bytes: &[u8], pos: usize) -> bool {
+pub(super) fn is_escaped(bytes: &[u8], pos: usize) -> bool {
     let mut backslashes = 0usize;
     let mut idx = pos;
     while idx > 0 && bytes[idx - 1] == b'\\' {

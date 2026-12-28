@@ -67,6 +67,57 @@ pub(super) fn has_part(session: &Path, number: u32) -> bool {
     part_file(session, number).is_some()
 }
 
+/// Metadata digest of all regular `part-*.jsonl` files in `session`'s archive
+/// folder, or `None` when no archive folder exists. Used to key caches without
+/// reading archive bytes when nothing changed.
+pub(super) fn archive_parts_digest(session: &Path) -> Option<[u8; 32]> {
+    if session.extension()? != "jsonl" {
+        return None;
+    }
+    let own = session.with_extension("");
+    let folder = own.join("archive");
+    let is_folder = |path: &Path| path.symlink_metadata().is_ok_and(|meta| meta.is_dir());
+    if !is_folder(&own) || !is_folder(&folder) {
+        return None;
+    }
+    let entries = std::fs::read_dir(&folder).ok()?;
+    let mut parts: Vec<(String, Stamp)> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with("part-") || !name_str.ends_with(".jsonl") {
+            continue;
+        }
+        let Ok(meta) = entry.path().symlink_metadata() else {
+            continue;
+        };
+        if meta.is_file() {
+            parts.push((name_str.to_owned(), Stamp::of(&meta)));
+        }
+    }
+    parts.sort_by(|a, b| a.0.cmp(&b.0));
+
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"herdr-omp-archive-stamp-v1\0");
+    for (name, stamp) in parts {
+        hasher.update(name.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(stamp.len.to_le_bytes());
+        if let Some(modified) = stamp.modified {
+            if let Ok(since) = modified.duration_since(std::time::UNIX_EPOCH) {
+                hasher.update(since.as_secs().to_le_bytes());
+                hasher.update(since.subsec_nanos().to_le_bytes());
+            }
+        }
+        #[cfg(unix)]
+        stamp.identity.update_sha256(&mut hasher);
+    }
+    Some(hasher.finalize().into())
+}
+
 /// Opens part `number` if it is still the file `expected` describes.
 fn open_part(session: &Path, number: u32, expected: Option<Stamp>) -> io::Result<File> {
     // Never `NotFound`: that would read as a session omp has not written yet.

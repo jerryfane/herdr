@@ -107,6 +107,18 @@ struct WatchedEntry {
 }
 
 fn run_watch_worker(rx: mpsc::Receiver<Vec<WatchProbeItem>>, event_tx: AppEventSender) {
+    run_watch_worker_with(rx, event_tx, |item| {
+        read_files_for_kind(&item.kind, None, &item.extra, None, None, Some(1))
+    });
+}
+
+fn run_watch_worker_with<F>(
+    rx: mpsc::Receiver<Vec<WatchProbeItem>>,
+    event_tx: AppEventSender,
+    mut read_item: F,
+) where
+    F: FnMut(&WatchProbeItem) -> Result<AgentFilesPage, AgentFilesError>,
+{
     let mut seen: HashMap<TerminalId, WatchedEntry> = HashMap::new();
     while let Ok(batch) = rx.recv() {
         let mut changed = Vec::new();
@@ -118,7 +130,10 @@ fn run_watch_worker(rx: mpsc::Receiver<Vec<WatchProbeItem>>, event_tx: AppEventS
                 seen.remove(&item.terminal_id);
                 continue;
             };
-            let stamp = FileStamp::of_path(&resolved_path);
+            let stamp = match &item.kind {
+                TranscriptKind::Omp { .. } => FileStamp::of_omp_session(&resolved_path),
+                _ => FileStamp::of_path(&resolved_path),
+            };
             let extra_hash = hash_extra_mentions(&item.extra);
 
             if let Some(prev) = seen.get(&item.terminal_id) {
@@ -131,9 +146,36 @@ fn run_watch_worker(rx: mpsc::Receiver<Vec<WatchProbeItem>>, event_tx: AppEventS
                 }
             }
 
-            let Ok(page) = read_files_for_kind(&item.kind, None, &item.extra, None, None, Some(1))
-            else {
-                continue;
+            let read_result =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read_item(&item)));
+            let page = match read_result {
+                Ok(Ok(page)) => page,
+                Ok(Err(_)) => continue,
+                Err(_) => {
+                    tracing::error!(
+                        pane_id = %item.pane_id,
+                        "agent.files watch panicked while reading conversation; skipping until file changes"
+                    );
+                    match seen.get_mut(&item.terminal_id) {
+                        Some(prev) => {
+                            prev.path = resolved_path;
+                            prev.stamp = stamp;
+                            prev.extra_hash = extra_hash;
+                        }
+                        None => {
+                            seen.insert(
+                                item.terminal_id,
+                                WatchedEntry {
+                                    path: resolved_path,
+                                    stamp,
+                                    extra_hash,
+                                    last_revision: 0,
+                                },
+                            );
+                        }
+                    }
+                    continue;
+                }
             };
 
             match seen.get_mut(&item.terminal_id) {
@@ -222,6 +264,20 @@ fn session_key_for_kind(kind: &TranscriptKind) -> Option<String> {
     }
 }
 
+struct AgentFilesError {
+    code: String,
+    message: String,
+}
+
+impl AgentFilesError {
+    fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+        }
+    }
+}
+
 fn read_files_for_kind(
     kind: &TranscriptKind,
     topic: Option<&str>,
@@ -229,12 +285,12 @@ fn read_files_for_kind(
     guest_root: Option<&std::path::Path>,
     before: Option<&str>,
     limit: Option<u32>,
-) -> Result<AgentFilesPage, Result<(), (String, String)>> {
+) -> Result<AgentFilesPage, AgentFilesError> {
     match kind {
         TranscriptKind::Omp { path } => {
             let extra_for_scope: &[ExtraFileMention] = if topic.is_some() { &[] } else { extra };
             agent_files::list_files_for_omp(path, topic, extra_for_scope, guest_root, before, limit)
-                .map_err(|err| Err((err.code().to_owned(), err.message().to_owned())))
+                .map_err(|err| AgentFilesError::new(err.code(), err.message()))
         }
         TranscriptKind::External {
             format,
@@ -243,10 +299,10 @@ fn read_files_for_kind(
             config_dirs,
         } => {
             if topic.is_some() {
-                return Err(Err((
-                    "topic_not_found".to_owned(),
-                    "topics are not supported for this agent".to_owned(),
-                )));
+                return Err(AgentFilesError::new(
+                    "topic_not_found",
+                    "topics are not supported for this agent",
+                ));
             }
             let Some(path) = crate::agent_transcript::external::resolve_session_path(
                 *format,
@@ -254,10 +310,10 @@ fn read_files_for_kind(
                 reported_session_path.as_deref(),
                 config_dirs,
             ) else {
-                return Err(Err((
-                    "transcript_unsupported".to_owned(),
-                    "the agent has not opened a conversation file".to_owned(),
-                )));
+                return Err(AgentFilesError::new(
+                    "transcript_unsupported",
+                    "the agent has not opened a conversation file",
+                ));
             };
             agent_files::list_files_for_external(
                 *format,
@@ -268,12 +324,12 @@ fn read_files_for_kind(
                 before,
                 limit,
             )
-            .map_err(|err| Err((err.code().to_owned(), err.message().to_owned())))
+            .map_err(|err| AgentFilesError::new(err.code(), err.message()))
         }
-        TranscriptKind::Agy { .. } => Err(Err((
-            "transcript_unsupported".to_owned(),
-            "agent.files supports omp, Claude Code, and Codex conversations".to_owned(),
-        ))),
+        TranscriptKind::Agy { .. } => Err(AgentFilesError::new(
+            "transcript_unsupported",
+            "agent.files supports omp, Claude Code, and Codex conversations",
+        )),
     }
 }
 
@@ -299,8 +355,7 @@ pub(crate) fn agent_files_response(
                 before: page.before,
             },
         ),
-        Err(Err((code, message))) => encode_error(id, &code, message),
-        Err(Ok(())) => encode_error(id, "transcript_unsupported", "agent files unavailable"),
+        Err(err) => encode_error(id, &err.code, err.message),
     }
 }
 
@@ -523,5 +578,98 @@ impl App {
                 data: EventData::AgentFilesChanged { pane_id, revision },
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn watch_worker_survives_panicking_pane_and_delivers_other_panes() {
+        let dir = std::env::temp_dir().join(format!(
+            "herdr-watch-isolation-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bad_path = dir.join("bad.jsonl");
+        let good_path = dir.join("good.jsonl");
+        std::fs::write(&bad_path, b"{}\n").unwrap();
+        std::fs::write(&good_path, b"{}\n").unwrap();
+
+        let (batch_tx, batch_rx) = mpsc::channel();
+        let (event_tx, mut event_rx) = crate::events::app_event_channel(8);
+        let bad_calls = Arc::new(AtomicUsize::new(0));
+        let bad_calls_worker = Arc::clone(&bad_calls);
+        let good_rev = Arc::new(AtomicUsize::new(1));
+        let good_rev_worker = Arc::clone(&good_rev);
+
+        let handle = std::thread::spawn(move || {
+            run_watch_worker_with(batch_rx, event_tx, move |item| {
+                if item.pane_id == "pane-bad" {
+                    bad_calls_worker.fetch_add(1, Ordering::SeqCst);
+                    panic!("simulated bad conversation");
+                }
+                Ok(AgentFilesPage {
+                    files: Vec::new(),
+                    revision: good_rev_worker.load(Ordering::SeqCst) as u64,
+                    before: None,
+                })
+            });
+        });
+
+        let make_batch = || {
+            vec![
+                WatchProbeItem {
+                    terminal_id: TerminalId::from_persisted("t-bad".to_string()),
+                    pane_id: "pane-bad".to_string(),
+                    kind: TranscriptKind::Omp {
+                        path: bad_path.clone(),
+                    },
+                    extra: Vec::new(),
+                },
+                WatchProbeItem {
+                    terminal_id: TerminalId::from_persisted("t-good".to_string()),
+                    pane_id: "pane-good".to_string(),
+                    kind: TranscriptKind::Omp {
+                        path: good_path.clone(),
+                    },
+                    extra: Vec::new(),
+                },
+            ]
+        };
+
+        // First batch: pane-bad panics, pane-good initializes baseline without killing worker.
+        batch_tx.send(make_batch()).unwrap();
+        let ev1 = event_rx.recv().await.expect("first refresh event");
+        assert!(matches!(ev1, AppEvent::AgentFilesRefreshed { changed } if changed.is_empty()));
+        assert_eq!(bad_calls.load(Ordering::SeqCst), 1);
+
+        // Second batch: update good_path so pane-good emits AgentFilesChanged;
+        // pane-bad's file is unchanged so it is NOT retried.
+        good_rev.store(2, Ordering::SeqCst);
+        std::fs::write(&good_path, b"{\"updated\":true}\n").unwrap();
+        batch_tx.send(make_batch()).unwrap();
+        let ev2 = event_rx.recv().await.expect("second refresh event");
+        match ev2 {
+            AppEvent::AgentFilesRefreshed { changed } => {
+                assert_eq!(changed, vec![("pane-good".to_string(), 2)]);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert_eq!(
+            bad_calls.load(Ordering::SeqCst),
+            1,
+            "unchanged panicking pane must not re-panic on every tick"
+        );
+
+        drop(batch_tx);
+        handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

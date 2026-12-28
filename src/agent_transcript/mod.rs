@@ -566,12 +566,15 @@ pub(super) fn resolve_topic_session_path(
     }
 }
 
+pub(super) type AssistantReplies = (String, Vec<(u64, String)>);
+
 /// Narrow seam for `agent_files`: return `(session_id, [(timestamp_ms, reply_text)])`
-/// for every assistant `reply` entry on the active visible branch, oldest first.
-pub(super) fn read_assistant_replies(
-    path: &Path,
-) -> Result<(String, Vec<(u64, String)>), TranscriptError> {
-    match with_index(path, |view| view.assistant_replies()) {
+/// for every assistant `reply` entry on the active visible branch, including
+/// archived parts, oldest first.
+pub(super) fn read_assistant_replies(path: &Path) -> Result<AssistantReplies, TranscriptError> {
+    match with_history(path, &Relays::None, |view, archive| {
+        view.history_assistant_replies(archive)
+    }) {
         Err(TranscriptError::Unavailable(error)) if not_written_yet(path, &error) => Ok((
             file_session_id(path).unwrap_or_default().to_owned(),
             Vec::new(),
@@ -2641,13 +2644,27 @@ impl View<'_> {
         })
     }
 
-    pub(super) fn assistant_replies(
+    fn history_assistant_replies(
         &self,
-    ) -> Result<(String, Vec<(u64, String)>), TranscriptError> {
+        archive: Option<&Archive>,
+    ) -> Result<Reach<AssistantReplies>, TranscriptError> {
+        let Some((from, part)) = self.archived_from() else {
+            return Ok(Reach::Done(self.assistant_replies()?));
+        };
+        let Some(archive) = archive else {
+            return Ok(Reach::Part(part));
+        };
+        self.with_older(archive, from, |view, next| match next {
+            Some(part) => Ok(Reach::Part(part)),
+            None => Ok(Reach::Done(view.assistant_replies()?)),
+        })
+    }
+
+    pub(super) fn assistant_replies(&self) -> Result<AssistantReplies, TranscriptError> {
         let session_id = self.session_id().to_owned();
         let mut out = Vec::new();
         for &record in self.branch {
-            if self.index.record(record).kind != Kind::Assistant {
+            if self.record(record).kind != Kind::Assistant {
                 continue;
             }
             let Some(line) = self.parse::<AssistantLine>(record)? else {

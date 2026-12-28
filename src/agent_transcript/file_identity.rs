@@ -30,6 +30,21 @@ pub(super) struct FileIdentity {
 }
 
 impl FileIdentity {
+    /// Feed platform identity fields into a SHA-256 hasher.
+    pub(super) fn update_sha256(&self, hasher: &mut sha2::Sha256) {
+        use sha2::Digest as _;
+        #[cfg(unix)]
+        {
+            hasher.update(self.dev.to_le_bytes());
+            hasher.update(self.ino.to_le_bytes());
+        }
+        #[cfg(windows)]
+        {
+            hasher.update(self.volume_serial.to_le_bytes());
+            hasher.update(self.file_index.to_le_bytes());
+        }
+    }
+
     /// Extract file identity directly from already-fetched Unix `Metadata`
     /// without issuing an extra `fstat` or opening a file descriptor.
     #[cfg(unix)]
