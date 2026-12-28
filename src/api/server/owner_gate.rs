@@ -17,6 +17,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use super::guest_gate::FS_RANGE_DISPATCH_TIMEOUT;
 use super::remote_gate::{
     self, audit_due, clamp_resize, menu_batch, probe_target, send_menu_keys, Probe, WATCH_INTERVAL,
 };
@@ -47,6 +48,7 @@ const CHAT: &[&str] = &[
     "agent.read",
     "agent.transcript",
     "agent.transcript.image",
+    "agent.files",
     "agent.prompt",
     "agent.answer",
     "agent.answer_form",
@@ -77,6 +79,11 @@ const CHAT: &[&str] = &[
     "prompt_log.mark_read",
     // Allowed because the owner browser is the owner reading gitmoot notes in chat.
     "gitmoot.message.show",
+    "site.list",
+    "site.http",
+    "site.http.stream",
+    "site.ws.open",
+    "site.close",
     "events.subscribe",
 ];
 
@@ -113,6 +120,8 @@ const TERMINAL: &[&str] = &[
     "agent.start",
     "fs.list_dir",
     "fs.read_file",
+    "fs.stat_file",
+    "fs.read_range",
     "pane.split",
     "pane.rename",
     "pane.close",
@@ -132,6 +141,8 @@ const TERMINAL: &[&str] = &[
     "server.update_check",
     "server.update_apply",
     "server.update_status",
+    // Owner-only manual loopback port authorization (never CHAT scope; spec §9.10).
+    "site.open_port",
 ];
 
 /// Event kinds a chat-scope `events.subscribe` may name.
@@ -145,6 +156,8 @@ const CHAT_EVENTS: &[&str] = &[
     "prompt_log.changed",
     "agent.background_work_changed",
     "pane.tool_requested",
+    "site.list_changed",
+    "agent.files_changed",
 ];
 
 /// Capabilities an owner browser's `ping` reports: only what this gate
@@ -184,6 +197,8 @@ const CHAT_CAPABILITIES: &[&str] = &[
     "transcript_compacting",
     "pane_show_tool",
     "gitmoot_message_show",
+    "site_proxy",
+    "agent_files",
 ];
 const TERMINAL_CAPABILITIES: &[&str] = &[
     "pane_input_stream",
@@ -198,6 +213,7 @@ const TERMINAL_CAPABILITIES: &[&str] = &[
     "guest_folder_share",
     "pane_hibernation",
     "fs_read_file",
+    "fs_read_range",
 ];
 
 /// The `agent.read` sources an owner browser may read: never the whole
@@ -344,6 +360,7 @@ fn chat_target(method: &Method) -> Result<Option<&str>, ()> {
         Method::AgentRead(params) => &params.target,
         Method::AgentTranscript(params) => &params.target,
         Method::AgentTranscriptImage(params) => &params.target,
+        Method::AgentFiles(params) => &params.target,
         Method::AgentPrompt(params) => &params.target,
         Method::AgentAnswer(params) => &params.target,
         Method::AgentAnswerForm(params) => &params.target,
@@ -360,6 +377,11 @@ fn chat_target(method: &Method) -> Result<Option<&str>, ()> {
         Method::PaneHistory(params) => &params.pane_id,
         Method::PaneSendKeys(params) => &params.pane_id,
         Method::PaneSetPtySize(params) => params.pane_id.as_deref().ok_or(())?,
+        Method::SiteList(params) => params.target.as_deref().ok_or(())?,
+        Method::SiteHttp(params) => &params.pane_id,
+        Method::SiteHttpStream(params) => &params.pane_id,
+        Method::SiteWsOpen(params) => &params.pane_id,
+        Method::SiteClose(params) => &params.pane_id,
         _ => return Ok(None),
     }))
 }
@@ -377,12 +399,15 @@ fn chat_agent(api_tx: &ApiRequestSender, target: &str) -> Option<Probe> {
 }
 
 /// Chat-scope methods that need the target agent's process running: the pane
-/// methods, which reach the terminal, and the Topics switch, which relaunches
-/// the agent in its pane. Without a running agent the pane is a shell, which
-/// chat scope never touches.
+/// methods, which reach the terminal, `site.*` methods, which proxy loopback
+/// listeners owned by that pane, and the Topics switch, which relaunches the
+/// agent in its pane. Without a running agent the pane is a shell, which chat
+/// scope never touches.
 fn needs_running_agent(method: &Method) -> bool {
+    let name = crate::api::api_method_name(method);
     matches!(method, Method::AgentTopicsSetEnabled(_))
-        || crate::api::api_method_name(method).starts_with("pane.")
+        || name.starts_with("pane.")
+        || name.starts_with("site.")
 }
 
 /// Answers one request. `Ok(true)` when the session must not read another
@@ -574,6 +599,17 @@ fn serve_request(
             {
                 return forbidden(stream);
             }
+            if params
+                .subscriptions
+                .iter()
+                .any(|s| matches!(s, crate::api::schema::Subscription::SiteListChanged { .. }))
+            {
+                super::site_proxy::ensure_site_watcher_started(
+                    api_tx.clone(),
+                    event_hub.clone(),
+                    running.clone(),
+                );
+            }
             super::stream_subscriptions_watched(
                 stream,
                 id,
@@ -692,6 +728,110 @@ fn serve_request(
             write_text_line_allow_disconnect(stream, &response)?;
             Ok(end_session)
         }
+        Method::SiteList(params) => {
+            let response = super::site_proxy::handle_site_list(id, params, api_tx);
+            write_text_line_allow_disconnect(stream, &response)?;
+            Ok(false)
+        }
+        Method::SiteOpenPort(params) => {
+            let response = super::site_proxy::handle_site_open_port(id, params, api_tx, event_hub);
+            write_text_line_allow_disconnect(stream, &response)?;
+            Ok(false)
+        }
+        Method::SiteHttp(params) => {
+            let mut stream_guard = |now: bool| {
+                guard.check(now).map(|_| {
+                    (
+                        "owner_not_granted".to_string(),
+                        "owner browser access ended".to_string(),
+                    )
+                })
+            };
+            let response = super::site_proxy::handle_site_http(
+                id,
+                params,
+                api_tx,
+                running,
+                Some(&mut stream_guard),
+            );
+            write_text_line_allow_disconnect(stream, &response)?;
+            Ok(false)
+        }
+        Method::SiteClose(params) => {
+            let response = super::site_proxy::handle_site_close(id, params, event_hub);
+            write_text_line_allow_disconnect(stream, &response)?;
+            Ok(false)
+        }
+        Method::FsStatFile(mut params) => {
+            params.principal_key = Some(format!("owner:{}", owner.grant_id));
+            let response = super::dispatch_to_app_with_timeout(
+                Request {
+                    id,
+                    method: Method::FsStatFile(params),
+                },
+                api_tx,
+                Some(FS_RANGE_DISPATCH_TIMEOUT),
+            );
+            write_text_line_allow_disconnect(stream, &response)?;
+            Ok(false)
+        }
+        Method::FsReadRange(mut params) => {
+            params.principal_key = Some(format!("owner:{}", owner.grant_id));
+            let response = super::dispatch_to_app_with_timeout(
+                Request {
+                    id,
+                    method: Method::FsReadRange(params),
+                },
+                api_tx,
+                Some(FS_RANGE_DISPATCH_TIMEOUT),
+            );
+            write_text_line_allow_disconnect(stream, &response)?;
+            Ok(false)
+        }
+        Method::SiteHttpStream(params) => {
+            let guard = StreamGuard {
+                agent_terminal: chat_probe
+                    .and_then(|probe| probe.agent)
+                    .map(|agent| agent.terminal_id),
+                ..guard
+            };
+            let mut stream_guard = |now: bool| {
+                guard
+                    .check_code(now)
+                    .map(|code| (code.to_string(), owner_guard_message(code).to_string()))
+            };
+            super::site_proxy::serve_site_http_stream(
+                stream,
+                id,
+                params,
+                api_tx,
+                running,
+                Some(&mut stream_guard),
+            )?;
+            Ok(true)
+        }
+        Method::SiteWsOpen(params) => {
+            let guard = StreamGuard {
+                agent_terminal: chat_probe
+                    .and_then(|probe| probe.agent)
+                    .map(|agent| agent.terminal_id),
+                ..guard
+            };
+            let mut stream_guard = |now: bool| {
+                guard
+                    .check_code(now)
+                    .map(|code| (code.to_string(), owner_guard_message(code).to_string()))
+            };
+            super::site_proxy::serve_site_ws(
+                stream,
+                id,
+                params,
+                api_tx,
+                running,
+                Some(&mut stream_guard),
+            )?;
+            Ok(true)
+        }
         method => pass(stream, id, method, api_tx),
     }
 }
@@ -727,13 +867,19 @@ struct StreamGuard<'a> {
     last_check: Mutex<Instant>,
 }
 
+fn owner_guard_message(code: &str) -> &'static str {
+    match code {
+        "owner_paused" => "agent is not running",
+        "owner_scope_changed" => "owner browser scope changed",
+        _ => "owner browser access ended",
+    }
+}
+
 impl StreamGuard<'_> {
-    /// The line that ends the stream, or `None` while it may go on. `now`:
-    /// check everything at once (before a frame is typed, or the watched
-    /// runtime ended) instead of at most every [`WATCH_INTERVAL`].
-    fn check(&self, now: bool) -> Option<String> {
+    /// The error code that ends the stream, or `None` while it may go on.
+    fn check_code(&self, now: bool) -> Option<&'static str> {
         if self.owner.live().revoked() {
-            return Some(owner_error(&self.id, "owner_not_granted"));
+            return Some("owner_not_granted");
         }
         {
             let mut last_check = self
@@ -746,9 +892,9 @@ impl StreamGuard<'_> {
             *last_check = Instant::now();
         }
         match self.owner.current(now_ms()) {
-            Err(code) => return Some(owner_error(&self.id, code)),
+            Err(code) => return Some(code),
             Ok(scope) if scope != self.scope => {
-                return Some(owner_error(&self.id, "owner_scope_changed"));
+                return Some("owner_scope_changed");
             }
             Ok(_) => {}
         }
@@ -756,7 +902,14 @@ impl StreamGuard<'_> {
         let agent_running = probe_target(self.api_tx, Some(terminal), None).is_ok_and(|probe| {
             probe.running && probe.agent.is_some_and(|agent| agent.machine_id.is_none())
         });
-        (!agent_running).then(|| owner_error(&self.id, "owner_paused"))
+        (!agent_running).then_some("owner_paused")
+    }
+
+    /// The line that ends the stream, or `None` while it may go on. `now`:
+    /// check everything at once (before a frame is typed, or the watched
+    /// runtime ended) instead of at most every [`WATCH_INTERVAL`].
+    fn check(&self, now: bool) -> Option<String> {
+        self.check_code(now).map(|code| owner_error(&self.id, code))
     }
 }
 

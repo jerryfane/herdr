@@ -546,7 +546,7 @@ impl App {
     }
 }
 
-fn notify_omp_relocation(
+pub(super) fn notify_omp_relocation(
     source: &mut TranscriptSource,
     terminal_id: Option<&crate::terminal::TerminalId>,
     event_tx: &crate::events::AppEventSender,

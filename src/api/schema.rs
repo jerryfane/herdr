@@ -22,6 +22,7 @@ pub mod prompt_log;
 pub mod response;
 pub mod server;
 pub mod session;
+pub mod site;
 pub mod tabs;
 pub mod topics;
 pub mod transcript;
@@ -50,6 +51,7 @@ pub use prompt_log::*;
 pub use response::*;
 pub use server::*;
 pub use session::*;
+pub use site::*;
 pub use tabs::*;
 pub use topics::*;
 pub use transcript::*;
@@ -179,6 +181,7 @@ operations::define_operations! {
     AgentRead(AgentReadParams) => "agent.read", false, false;
     AgentTranscript(AgentTranscriptParams) => "agent.transcript", false, false;
     AgentTranscriptImage(AgentTranscriptImageParams) => "agent.transcript.image", false, false;
+    AgentFiles(AgentFilesParams) => "agent.files", false, false;
     AgentExplain(AgentTarget) => "agent.explain", false, false;
     /// How the pane fence treats a pane and, optionally, one path. Local only.
     FenceExplain(FenceExplainParams) => "fence.explain", false, false;
@@ -209,6 +212,8 @@ operations::define_operations! {
     AgentKinds(EmptyParams) => "agent.kinds", false, false;
     FsListDir(FsListDirParams) => "fs.list_dir", false, false;
     FsReadFile(FsReadFileParams) => "fs.read_file", false, false;
+    FsStatFile(FsStatFileParams) => "fs.stat_file", false, false;
+    FsReadRange(FsReadRangeParams) => "fs.read_range", false, false;
     PaneSplit(PaneSplitParams) => "pane.split", true, true;
     PaneSwap(PaneSwapParams) => "pane.swap", true, true;
     PaneMove(PaneMoveParams) => "pane.move", true, false;
@@ -351,6 +356,21 @@ operations::define_operations! {
     /// direct owners and owner browsers; denied to guests, MCP principals, and
     /// federation peers.
     GitmootMessageShow(GitmootMessageShowParams) => "gitmoot.message.show", false, false;
+    /// Local loopback site proxy (`capabilities.site_proxy`, herdr#1056).
+    SiteList(SiteListParams) => "site.list", false, false;
+    /// Owner only: authorize one loopback port for a pane until closed.
+    SiteOpenPort(SiteOpenPortParams) => "site.open_port", false, false;
+    SiteHttp(SiteHttpParams) => "site.http", false, false;
+    #[schemars(skip)]
+    SiteHttpStream(SiteHttpStreamParams) => "site.http.stream", false, false;
+    #[schemars(skip)]
+    SiteWsOpen(SiteWsOpenParams) => "site.ws.open", false, false;
+    SiteClose(SiteCloseParams) => "site.close", false, false;
+    /// Internal only: resolve pane shell PIDs and per-pane site tokens from
+    /// in-memory `AppState` without scanning processes/sockets on the main loop.
+    #[serde(skip)]
+    #[schemars(skip)]
+    SitePaneQuery(SitePaneQueryParams) => "site.pane_query", false, false;
 }
 
 impl Method {

@@ -20,16 +20,24 @@ use crate::api::{ApiRequestSender, EventHub};
 const ALL_PANES_SNAPSHOT_INTERVAL: Duration = Duration::from_secs(1);
 
 /// True for an `events.subscribe` naming an owner-only event stream:
-/// `prompt_log.changed` follows the owner's prompt log, which only the owner
-/// may read (`prompt_log.list`), so fenced and federation callers are refused.
+/// - `prompt_log.changed` follows the owner's prompt log, which only the owner
+///   may read (`prompt_log.list`),
+/// - `site.list_changed` drives local loopback port discovery and announces
+///   local dev sites, which federation peers and fenced callers may not use.
+///
+/// `agent.files_changed` is intentionally NOT owner-only: federation peers
+/// (`Observe`) and fenced agents (`Read`) may already read `agent.transcript`
+/// and `agent.files` for any local agent.
 pub(crate) fn owner_only_subscription(method: &Method) -> bool {
     let Method::EventsSubscribe(params) = method else {
         return false;
     };
-    params
-        .subscriptions
-        .iter()
-        .any(|subscription| matches!(subscription, Subscription::PromptLogChanged {}))
+    params.subscriptions.iter().any(|subscription| {
+        matches!(
+            subscription,
+            Subscription::PromptLogChanged {} | Subscription::SiteListChanged { .. }
+        )
+    })
 }
 
 /// Open `agent.background_work_changed` subscriptions. While any is open the
@@ -293,8 +301,15 @@ fn status_envelope(event: PaneAgentStatusChangedEvent) -> SubscriptionEventEnvel
 pub(super) struct ActiveEventSubscription {
     event_kind: EventKind,
     last_sequence: u64,
+    /// Optional pane filter (used by `site.list_changed`).
+    pane_id_filter: Option<String>,
     /// Held by an `agent.background_work_changed` subscription.
     _interest: Option<BackgroundWorkInterest>,
+    /// Held by a `site.list_changed` subscription so background listener
+    /// scanning runs only while at least one client is watching.
+    _site_interest: Option<crate::api::server::site_proxy::SiteWatchInterest>,
+    /// Held by an `agent.files_changed` subscription.
+    _files_interest: Option<crate::app::AgentFilesInterest>,
 }
 
 pub(super) enum ActiveSubscription {
@@ -319,8 +334,12 @@ impl ActiveSubscription {
             Self::Event(ActiveEventSubscription {
                 event_kind,
                 last_sequence: event_start_sequence,
+                pane_id_filter: None,
                 _interest: (event_kind == EventKind::AgentBackgroundWorkChanged)
                     .then(BackgroundWorkInterest::new),
+                _site_interest: None,
+                _files_interest: (event_kind == EventKind::AgentFilesChanged)
+                    .then(crate::app::AgentFilesInterest::new),
             })
         };
 
@@ -377,6 +396,19 @@ impl ActiveSubscription {
             Subscription::PaneWakeFailed {} => Ok(event_subscription(EventKind::PaneWakeFailed)),
             Subscription::PaneToolRequested {} => {
                 Ok(event_subscription(EventKind::PaneToolRequested))
+            }
+            Subscription::SiteListChanged { pane_id } => Ok(Self::Event(ActiveEventSubscription {
+                event_kind: EventKind::SiteListChanged,
+                last_sequence: event_start_sequence,
+                pane_id_filter: pane_id.clone(),
+                _interest: None,
+                _site_interest: Some(crate::api::server::site_proxy::SiteWatchInterest::new(
+                    pane_id,
+                )),
+                _files_interest: None,
+            })),
+            Subscription::AgentFilesChanged {} => {
+                Ok(event_subscription(EventKind::AgentFilesChanged))
             }
             Subscription::PaneOutputMatched {
                 pane_id,
@@ -566,7 +598,17 @@ impl ActiveEventSubscription {
     fn poll(&mut self, batch: &EventBatch) -> Vec<SubscriptionLine> {
         let lines = events_after(batch, self.last_sequence)
             .iter()
-            .filter(|(_, event)| event.event == self.event_kind)
+            .filter(|(_, event)| {
+                if event.event != self.event_kind {
+                    return false;
+                }
+                if let Some(filter_pane) = &self.pane_id_filter {
+                    if let EventData::SiteListChanged { pane_id, .. } = &event.data {
+                        return pane_id == filter_pane;
+                    }
+                }
+                true
+            })
             .map(|(sequence, event)| {
                 SubscriptionLine::hub(
                     *sequence,
@@ -1746,6 +1788,30 @@ mod tests {
         assert!(
             tick().is_empty(),
             "the snapshot must not repeat a hub event"
+        );
+    }
+
+    #[test]
+    fn attack_owner_only_subscription_blocks_site_list_changed_and_allows_agent_files_changed() {
+        let req = |json: &str| {
+            serde_json::from_str::<Request>(json)
+                .unwrap_or_else(|err| panic!("{json}: {err}"))
+                .method
+        };
+        assert!(owner_only_subscription(&req(
+            r#"{"id":"1","method":"events.subscribe","params":{"subscriptions":[{"type":"site.list_changed"}]}}"#
+        )));
+        assert!(owner_only_subscription(&req(
+            r#"{"id":"2","method":"events.subscribe","params":{"subscriptions":[{"type":"site.list_changed","pane_id":"w1:p1"}]}}"#
+        )));
+        assert!(owner_only_subscription(&req(
+            r#"{"id":"3","method":"events.subscribe","params":{"subscriptions":[{"type":"prompt_log.changed"}]}}"#
+        )));
+        assert!(
+            !owner_only_subscription(&req(
+                r#"{"id":"4","method":"events.subscribe","params":{"subscriptions":[{"type":"agent.files_changed"}]}}"#
+            )),
+            "agent.files_changed matches agent.transcript and stays allowed for federation/fenced callers"
         );
     }
 }

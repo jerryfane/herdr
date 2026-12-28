@@ -315,6 +315,10 @@ pub struct ServerCapabilities {
     /// preview and project-folder browsing).
     #[serde(default)]
     pub fs_read_file: bool,
+    /// Serves `fs.stat_file` and `fs.read_range` to inspect and read regular
+    /// files in bounded pieces without holding whole files in memory.
+    #[serde(default)]
+    pub fs_read_range: bool,
     /// Advertised in guest `ping` replies when guests have access to the full
     /// Chat tools panel (`fs.list_dir`, `fs.read_file`, full transcript
     /// details, subagent/review transcripts, and `agent.transcript.image`
@@ -330,4 +334,13 @@ pub struct ServerCapabilities {
     /// browsers) to read a single gitmoot message by numeric ID.
     #[serde(default)]
     pub gitmoot_message_show: bool,
+    /// Serves `site.list`, `site.open_port`, `site.http`, `site.http.stream`,
+    /// `site.ws.open`, `site.close`, and `site.list_changed` for proxying
+    /// loopback sites owned by local agent panes.
+    #[serde(default)]
+    pub site_proxy: bool,
+    /// Serves `agent.files` and emits `agent.files_changed` for files the agent
+    /// named or sent in its conversation (omp, Claude Code, and Codex).
+    #[serde(default)]
+    pub agent_files: bool,
 }

@@ -1027,6 +1027,16 @@ Use `ttl_ms` for short-lived metadata. It must be between `1` and `86400000` mil
 
 Use `seq` when a hook may send updates out of order. For the same `source`, reports with a sequence number less than or equal to the last accepted sequence are accepted by the API but ignored by the pane state. A pane or workspace accepts sequenced token reports from at most 32 distinct sources during its lifetime; clearing or expiry does not release those source slots.
 
+## Files and local sites of an agent
+
+`agent.files` lists the files an agent named in its replies, newest first, with title, path, type and size. `limit` and `before` page through longer lists. Subscribe to `agent.files_changed` to learn when the list changed.
+
+`fs.stat_file` returns the type, size and `version` of a file. `fs.read_range` reads a piece of it, at most 1 MiB per call, from `offset` with `length`. Pass the `version` you got before: when the file changed in the meantime, the call answers `file_changed` instead of mixing old and new content.
+
+`site.list` lists the web servers on the loopback address that a pane's own processes started. Use `site.http`, `site.http.stream` and `site.ws.open` to reach one of them through herdr, `site.open_port` to add another local port by hand, and `site.close` to drop it. herdr checks on every connection that the port still belongs to the pane. It refuses its own ports, and it reports a redirect to another origin instead of following it. `site.list_changed` tells subscribers when the list changed.
+
+Clients can check the ping capabilities `agent_files`, `fs_read_range` and `site_proxy` before they use these calls.
+
 ## Event subscriptions
 
 Subscribe to events when you need a long-lived stream:

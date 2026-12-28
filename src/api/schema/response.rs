@@ -186,6 +186,21 @@ pub enum ResponseResult {
         size: u64,
         data_base64: String,
     },
+    FileStat {
+        path: String,
+        name: String,
+        mime: String,
+        size: u64,
+        modified_unix_ms: u64,
+        version: String,
+    },
+    FileRange {
+        offset: u64,
+        bytes_base64: String,
+        eof: bool,
+        size: u64,
+        version: String,
+    },
     AgentView {
         active: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -311,6 +326,14 @@ pub enum ResponseResult {
         /// unreadable topic list, a server or peer without relays).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         relay_entries: bool,
+    },
+    /// `agent.files`: files the agent named or sent in this conversation,
+    /// newest first.
+    AgentFiles {
+        files: Vec<super::transcript::AgentFileItem>,
+        revision: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<String>,
     },
     /// `agent.topics.list`: the agent's topics, as Herdr last heard them from
     /// the agent (or, before the agent first answers, as the session file
@@ -883,6 +906,43 @@ pub enum ResponseResult {
         message: String,
         created_at: String,
         kind: String,
+    },
+    /// `site.list`: live loopback sites for a pane (or all local panes).
+    Sites {
+        sites: Vec<super::site::SiteInfo>,
+        revision: u64,
+    },
+    /// `site.open_port`: one owner-authorized loopback port.
+    SiteOpened {
+        site: super::site::SiteInfo,
+        revision: u64,
+    },
+    /// `site.http`: bounded HTTP/1.1 response from a local site.
+    SiteHttp(super::site::SiteHttpResponse),
+    /// `site.http.stream`: initial header ack; followed by NDJSON
+    /// [`super::site::SiteHttpStreamEvent`] lines.
+    SiteHttpStreamOpened {
+        status: u16,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        headers: Vec<super::site::SiteHeader>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        external_redirect: Option<String>,
+    },
+    /// `site.ws.open`: WebSocket handshake ack; followed by bidirectional
+    /// NDJSON [`super::site::SiteWsFrame`] lines.
+    SiteWsOpened {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        protocol: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        headers: Vec<super::site::SiteHeader>,
+    },
+    /// `site.close`: active tunnels closed for one site.
+    SiteClosed {
+        closed_tunnels: u64,
+    },
+    /// Internal only: in-memory pane PIDs and site tokens for off-loop discovery.
+    SitePaneTargets {
+        panes: Vec<super::site::SitePaneTarget>,
     },
 }
 

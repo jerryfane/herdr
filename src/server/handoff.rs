@@ -823,6 +823,61 @@ mod tests {
     }
 
     #[test]
+    fn a_handoff_runtime_written_before_site_token_still_loads() {
+        let state = serde_json::json!({
+            "pane_id": 7,
+            "child_pid": 1234,
+            "rows": 24,
+            "cols": 80,
+            "cell_width_px": 8,
+            "cell_height_px": 16,
+            "keyboard_protocol_flags": 0
+        });
+        let decoded: crate::handoff_runtime::HandoffRuntimeState =
+            serde_json::from_value(state).expect("pre-site_token handoff state must load");
+        assert_eq!(decoded.pane_id, 7);
+        assert_eq!(decoded.site_token, None);
+    }
+
+    #[test]
+    fn an_older_server_imports_a_handoff_runtime_with_site_token() {
+        #[derive(Deserialize)]
+        #[allow(dead_code)] // Only decoding is under test.
+        struct PreSiteTokenRuntimeState {
+            pane_id: u32,
+            child_pid: u32,
+            rows: u16,
+            cols: u16,
+            cell_width_px: u32,
+            cell_height_px: u32,
+            #[serde(default)]
+            keyboard_protocol_flags: u16,
+        }
+
+        let state = crate::handoff_runtime::HandoffRuntimeState {
+            pane_id: 9,
+            child_pid: 4321,
+            rows: 30,
+            cols: 100,
+            cell_width_px: 8,
+            cell_height_px: 16,
+            keyboard_protocol_flags: 0,
+            keyboard_protocol_ansi: None,
+            input_state: None,
+            terminal_title: None,
+            initial_history_ansi: None,
+            agent_state: None,
+            agent_incarnation: None,
+            site_token: Some("tok_new_server_abc".into()),
+        };
+        let encoded = serde_json::to_vec(&state).expect("serialize new handoff state");
+        let older: PreSiteTokenRuntimeState =
+            serde_json::from_slice(&encoded).expect("older server must ignore site_token");
+        assert_eq!(older.pane_id, 9);
+        assert_eq!(older.child_pid, 4321);
+    }
+
+    #[test]
     fn a_manifest_written_before_the_title_field_still_loads() {
         let manifest = manifest_for(
             empty_snapshot(),

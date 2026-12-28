@@ -192,7 +192,7 @@ pub(super) fn handle_local(request: &Request, api_tx: &ApiRequestSender) -> Stri
                             agent: Some(agent),
                             running,
                             ..
-                        }) => crate::guest::create_invite(
+                        }) => crate::guest::create_invite_with_sites(
                             &agent,
                             running,
                             &params.name,
@@ -201,6 +201,7 @@ pub(super) fn handle_local(request: &Request, api_tx: &ApiRequestSender) -> Stri
                             params.machine_label_rev.unwrap_or(0),
                             params.ttl_secs,
                             params.share_gram,
+                            params.share_sites,
                             &crate::guest::InviteRelay::configured(),
                         )
                         .map(|(invite, url, web_url)| {
@@ -225,17 +226,20 @@ pub(super) fn handle_local(request: &Request, api_tx: &ApiRequestSender) -> Stri
                         params.resolve_folder_name,
                     ) {
                         Err(err) => Err(err),
-                        Ok((resolved_folder_id, groups)) => crate::guest::create_folder_invite(
-                            &groups,
-                            &resolved_folder_id,
-                            &params.name,
-                            &params.owner_name,
-                            &params.machine_label,
-                            params.machine_label_rev.unwrap_or(0),
-                            params.ttl_secs,
-                            params.share_gram,
-                            &crate::guest::InviteRelay::configured(),
-                        )
+                        Ok((resolved_folder_id, groups)) => {
+                            crate::guest::create_folder_invite_with_sites(
+                                &groups,
+                                &resolved_folder_id,
+                                &params.name,
+                                &params.owner_name,
+                                &params.machine_label,
+                                params.machine_label_rev.unwrap_or(0),
+                                params.ttl_secs,
+                                params.share_gram,
+                                params.share_sites,
+                                &crate::guest::InviteRelay::configured(),
+                            )
+                        }
                         .map(
                             |(invite, url, web_url)| ResponseResult::GuestInviteCreated {
                                 invite,
@@ -364,6 +368,32 @@ fn update_guest(
     use crate::guest::Relabeled;
 
     let invalid = |message: &str| Err(("invalid_params", message.to_string()));
+    if let Some(share_sites) = params.share_sites {
+        if params.share_gram.is_some() || params.machine_label.is_some() {
+            return invalid("give only one of share_gram, share_sites, or machine_label");
+        }
+        if params.machine_label_rev.is_some() {
+            return invalid("machine_label_rev needs machine_label");
+        }
+        let (Some(guest_id), None) = (&params.guest_id, &params.invite_id) else {
+            return invalid("share_sites needs guest_id and no invite_id");
+        };
+        let updated = crate::guest::store::update_share_sites(
+            &crate::guest::store::guest_dir(),
+            guest_id,
+            share_sites,
+        )
+        .map_err(|err| ("guest_store_error", err.to_string()))?;
+        return match updated {
+            Some(record) => Ok(ResponseResult::GuestUpdated {
+                guest: record.info(),
+            }),
+            None => Err((
+                "guest_not_found",
+                "no active guest with that id".to_string(),
+            )),
+        };
+    }
     match (params.share_gram, &params.machine_label) {
         (Some(_), Some(_)) => invalid("give share_gram or machine_label, not both"),
         (None, None) => invalid("give share_gram or machine_label"),

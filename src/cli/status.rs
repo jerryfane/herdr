@@ -479,9 +479,12 @@ mod tests {
                 transcript_compacting: false,
                 pane_show_tool: false,
                 fs_read_file: false,
+                fs_read_range: false,
                 guest_tools: false,
                 mcp_grants: false,
                 gitmoot_message_show: false,
+                site_proxy: false,
+                agent_files: false,
             }),
         }
     }

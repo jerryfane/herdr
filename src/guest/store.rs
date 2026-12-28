@@ -300,6 +300,9 @@ pub(crate) struct GuestRecord {
     /// The guest sees the agent's Gram from `created_ms` on.
     #[serde(default)]
     pub share_gram: bool,
+    /// The guest may browse the granted agent's local loopback sites (`site.*`).
+    #[serde(default)]
+    pub share_sites: bool,
     /// Names the granted agent had before the owner renamed it, so the
     /// guest's Gram from before a rename stays visible.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -389,6 +392,8 @@ pub(crate) struct InviteRecord {
     pub used_by: Option<String>,
     #[serde(default)]
     pub share_gram: bool,
+    #[serde(default)]
+    pub share_sites: bool,
     /// The sealed copy published on the relay for the short link, deleted on
     /// revoke and once the invite is redeemed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -518,6 +523,7 @@ impl GuestRecord {
             last_seen_ms: self.last_seen_ms,
             revoked: self.revoked,
             share_gram: self.share_gram,
+            share_sites: self.share_sites,
             account_bound: self.account.is_some(),
             person: self.person().to_owned(),
             machine_label: self.machine_label.clone(),
@@ -577,6 +583,7 @@ impl InviteRecord {
             expires_ms: self.expires_ms,
             used_by: self.used_by.clone(),
             share_gram: self.share_gram,
+            share_sites: self.share_sites,
         }
     }
 
@@ -1957,6 +1964,15 @@ pub(crate) fn shares_gram(dir: &Path, guest_id: &str) -> bool {
         .is_some_and(|guest| !guest.revoked && guest.share_gram)
 }
 
+/// Whether an active guest may access the granted agent's local loopback sites.
+/// False for a revoked or unknown guest, or when the store cannot be read.
+pub(crate) fn shares_sites(dir: &Path, guest_id: &str) -> bool {
+    find_guest_by_id(dir, guest_id)
+        .ok()
+        .flatten()
+        .is_some_and(|guest| !guest.revoked && guest.share_sites)
+}
+
 /// The guest was revoked or removed, or the owner removed the device with
 /// `fingerprint` from its account-bound share (or the store cannot be read).
 pub(crate) fn is_revoked(dir: &Path, guest_id: &str, fingerprint: &str) -> bool {
@@ -1999,6 +2015,7 @@ pub(crate) fn create_invite(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn create_invite_with_incarnation(
     dir: &Path,
@@ -2010,6 +2027,35 @@ pub(crate) fn create_invite_with_incarnation(
     machine_label_rev: u64,
     ttl_secs: u64,
     share_gram: bool,
+    now: u64,
+) -> io::Result<NewInvite> {
+    create_invite_with_incarnation_and_sites(
+        dir,
+        name,
+        grant,
+        folder_incarnation,
+        owner_name,
+        machine_label,
+        machine_label_rev,
+        ttl_secs,
+        share_gram,
+        false,
+        now,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn create_invite_with_incarnation_and_sites(
+    dir: &Path,
+    name: &str,
+    grant: GuestGrantInfo,
+    folder_incarnation: Option<String>,
+    owner_name: &str,
+    machine_label: &str,
+    machine_label_rev: u64,
+    ttl_secs: u64,
+    share_gram: bool,
+    share_sites: bool,
     now: u64,
 ) -> io::Result<NewInvite> {
     let secret_bytes = random_bytes::<32>()?;
@@ -2025,6 +2071,7 @@ pub(crate) fn create_invite_with_incarnation(
         expires_ms: now.saturating_add(ttl_secs.saturating_mul(1000)),
         used_by: None,
         share_gram,
+        share_sites,
         short: None,
         terminal_sessions: Vec::new(),
         folder_incarnation,
@@ -2058,6 +2105,27 @@ pub(crate) fn update_share_gram(
         };
         let changed = guest.share_gram != share_gram;
         guest.share_gram = share_gram;
+        Ok((Some(guest.clone()), changed))
+    })
+}
+
+/// Turn local site sharing on or off for an active guest.
+pub(crate) fn update_share_sites(
+    dir: &Path,
+    guest_id: &str,
+    share_sites: bool,
+) -> io::Result<Option<GuestRecord>> {
+    update_partitions(dir, None, |store, folder| {
+        folder.require_unless(store.guests.iter().any(|guest| guest.guest_id == guest_id))?;
+        let Some(guest) = store
+            .guests
+            .iter_mut()
+            .find(|guest| guest.guest_id == guest_id && !guest.revoked)
+        else {
+            return Ok((None, false));
+        };
+        let changed = guest.share_sites != share_sites;
+        guest.share_sites = share_sites;
         Ok((Some(guest.clone()), changed))
     })
 }
@@ -2405,6 +2473,7 @@ pub(crate) fn admit_in_with_folder_check(
             revoked: false,
             revoked_ms: None,
             share_gram: invite.share_gram,
+            share_sites: invite.share_sites,
             former_names: Vec::new(),
             former_terminals: Vec::new(),
             terminal_sessions: invite.terminal_sessions.clone(),
@@ -3989,6 +4058,7 @@ pub(crate) mod tests {
             expires_ms: 61_000,
             used_by: None,
             share_gram: false,
+            share_sites: false,
             short: None,
             terminal_sessions: Vec::new(),
             folder_incarnation: None,
@@ -4550,6 +4620,92 @@ pub(crate) mod tests {
             .find(|record| record.guest_id == guest.guest_id)
             .unwrap();
         assert!(!stored.share_gram, "guests.json keeps Gram off");
+    }
+
+    #[test]
+    fn invite_share_sites_round_trips_and_defaults_off() {
+        // Deserializing GuestInviteCreateParams without share_sites defaults to false.
+        let omitted: crate::api::schema::GuestInviteCreateParams = serde_json::from_value(json!({
+            "target": "agent-a",
+            "name": "Alice",
+            "owner_name": "Owner",
+            "machine_label": "Mac",
+        }))
+        .unwrap();
+        assert!(!omitted.share_sites);
+
+        let dir = TempDir::new("invite-share-sites");
+        let now = at(2_000);
+
+        // Invite without share_sites gives no site access after acceptance.
+        let inv_off = create_invite_with_incarnation_and_sites(
+            &dir.0,
+            "NoSites",
+            grant(),
+            None,
+            "Owner",
+            "Mac",
+            1,
+            60,
+            false,
+            omitted.share_sites,
+            now,
+        )
+        .unwrap();
+        assert!(!inv_off.record.share_sites);
+        let redeem_off = json!({
+            "v": 1,
+            "invite_id": inv_off.record.invite_id,
+            "secret": inv_off.secret,
+            "device": "Laptop",
+        });
+        let AdmitOutcome::Accepted { guest: g_off, .. } = admit_in(
+            &dir.0,
+            &[0x31u8; 32],
+            &redeem_off,
+            &AccountHello::Absent,
+            now + 5,
+        )
+        .unwrap() else {
+            panic!("expected acceptance");
+        };
+        assert!(!g_off.share_sites);
+        assert!(!shares_sites(&dir.0, &g_off.guest_id));
+
+        // Invite with share_sites: true persists on invite and grants site access.
+        let inv_on = create_invite_with_incarnation_and_sites(
+            &dir.0,
+            "WithSites",
+            grant(),
+            None,
+            "Owner",
+            "Mac",
+            1,
+            60,
+            false,
+            true,
+            now + 10,
+        )
+        .unwrap();
+        assert!(inv_on.record.share_sites);
+        let redeem_on = json!({
+            "v": 1,
+            "invite_id": inv_on.record.invite_id,
+            "secret": inv_on.secret,
+            "device": "Phone",
+        });
+        let AdmitOutcome::Accepted { guest: g_on, .. } = admit_in(
+            &dir.0,
+            &[0x32u8; 32],
+            &redeem_on,
+            &AccountHello::Absent,
+            now + 15,
+        )
+        .unwrap() else {
+            panic!("expected acceptance");
+        };
+        assert!(g_on.share_sites);
+        assert!(shares_sites(&dir.0, &g_on.guest_id));
     }
 
     #[test]

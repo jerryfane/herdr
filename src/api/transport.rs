@@ -36,6 +36,16 @@ pub(crate) enum ApiStreamRead {
     Closed,
 }
 
+/// Result of a single non-blocking [`ApiStream::poll_write`].
+pub(crate) enum ApiStreamWrite {
+    /// `n` bytes were accepted by the underlying transport.
+    Written(usize),
+    /// The transport send buffer is currently full; try again later.
+    Pending,
+    /// The peer closed the connection.
+    Closed,
+}
+
 impl Read for ApiStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
@@ -212,6 +222,39 @@ impl ApiStream {
         }
     }
 
+    /// Attempt one non-blocking write. The caller must have enabled polling /
+    /// non-blocking mode first.
+    pub(crate) fn poll_write(&mut self, buf: &[u8]) -> io::Result<ApiStreamWrite> {
+        if buf.is_empty() {
+            return Ok(ApiStreamWrite::Written(0));
+        }
+        match self {
+            #[cfg(unix)]
+            ApiStream::Local(stream) => poll_write_generic(stream, buf),
+            #[cfg(windows)]
+            ApiStream::Local(stream) => {
+                // Windows named pipes do not toggle non-blocking writes; bound
+                // each step to a 64 KiB chunk with a short deadline so callers
+                // can interleave reads and enforce stall timeouts.
+                let chunk = &buf[..buf.len().min(64 * 1024)];
+                match write_local_stream_all_with_deadline(
+                    stream,
+                    chunk,
+                    Instant::now() + Duration::from_millis(50),
+                    None,
+                ) {
+                    Ok(()) => Ok(ApiStreamWrite::Written(chunk.len())),
+                    Err(err) if err.kind() == io::ErrorKind::TimedOut => {
+                        Ok(ApiStreamWrite::Pending)
+                    }
+                    Err(err) if is_connection_closed_error(&err) => Ok(ApiStreamWrite::Closed),
+                    Err(err) => Err(err),
+                }
+            }
+            ApiStream::Tcp(stream) => poll_write_generic(stream, buf),
+        }
+    }
+
     /// Write every byte of `bytes`, enforcing an absolute wall-clock `deadline`
     /// and optional `running` shutdown flag on every transport (including
     /// Windows named pipes, where `set_polling` is a no-op).
@@ -277,6 +320,25 @@ fn write_tcp_all_with_deadline(
         }
     }
     Ok(())
+}
+
+/// Map a single non-blocking `write` into an [`ApiStreamWrite`]. The stream must
+/// already be non-blocking.
+fn poll_write_generic<W: Write>(writer: &mut W, buf: &[u8]) -> io::Result<ApiStreamWrite> {
+    match writer.write(buf) {
+        Ok(0) => Ok(ApiStreamWrite::Closed),
+        Ok(written) => Ok(ApiStreamWrite::Written(written)),
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            ) =>
+        {
+            Ok(ApiStreamWrite::Pending)
+        }
+        Err(err) if is_connection_closed_error(&err) => Ok(ApiStreamWrite::Closed),
+        Err(err) => Err(err),
+    }
 }
 
 /// Map a single non-blocking `read` into an [`ApiStreamRead`]. The stream must

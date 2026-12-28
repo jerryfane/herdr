@@ -107,6 +107,7 @@ const TABLE: &[(&str, &str)] = &[
     ("agent.read", "chat"),
     ("agent.transcript", "chat"),
     ("agent.transcript.image", "chat"),
+    ("agent.files", "chat"),
     ("agent.explain", "-"),
     ("fence.explain", "-"),
     ("agent.send_keys", "terminal"),
@@ -136,6 +137,8 @@ const TABLE: &[(&str, &str)] = &[
     ("agent.kinds", "terminal"),
     ("fs.list_dir", "terminal"),
     ("fs.read_file", "terminal"),
+    ("fs.stat_file", "terminal"),
+    ("fs.read_range", "terminal"),
     ("pane.split", "terminal"),
     ("pane.swap", "-"),
     ("pane.move", "-"),
@@ -224,6 +227,13 @@ const TABLE: &[(&str, &str)] = &[
     ("agent.topics.organise", "chat"),
     ("prompt_log.list", "chat"),
     ("prompt_log.mark_read", "chat"),
+    ("site.list", "chat"),
+    ("site.http", "chat"),
+    ("site.http.stream", "chat"),
+    ("site.ws.open", "chat"),
+    ("site.close", "chat"),
+    ("site.open_port", "terminal"),
+    ("site.pane_query", "-"),
 ];
 
 #[test]
@@ -1448,4 +1458,131 @@ fn owner_browser_gram_post_blocks_relayed_reply_and_disables_gitmoot_for_local_r
         }
         other => panic!("expected Local route, got {other:?}"),
     }
+}
+
+#[test]
+fn attack_chat_owner_site_methods_denied_when_agent_exited() {
+    let harness = start("owner-site-exited");
+    // Agent exits -> pane is now a plain shell.
+    harness.with_granted_terminal(|terminal| {
+        terminal.set_detected_state(None, crate::detect::AgentState::Idle);
+    });
+    let pane_id = harness.pane_ids[0].clone();
+    let requests = [
+        json!({"id": "sl", "method": "site.list", "params": {"target": pane_id}}),
+        json!({"id": "sh", "method": "site.http", "params": {"pane_id": pane_id, "site_id": "site_x", "method": "GET", "path": "/"}}),
+        json!({"id": "sc", "method": "site.close", "params": {"pane_id": pane_id, "site_id": "site_x"}}),
+        json!({"id": "ss", "method": "site.http.stream", "params": {"pane_id": pane_id, "site_id": "site_x", "method": "GET", "path": "/"}}),
+        json!({"id": "sw", "method": "site.ws.open", "params": {"pane_id": pane_id, "site_id": "site_x", "path": "/ws"}}),
+    ];
+    let replies = codes(&harness, OwnerScope::Chat, &requests);
+    assert_eq!(
+        replies,
+        vec![
+            "owner_forbidden",
+            "owner_forbidden",
+            "owner_forbidden",
+            "owner_forbidden",
+            "owner_forbidden"
+        ],
+        "CHAT scope must refuse all site.* methods after agent exit: {replies:?}"
+    );
+}
+
+#[test]
+fn attack_chat_owner_site_http_stream_closes_when_agent_exits() {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let harness = start("owner-site-stream-exit");
+    let pane_id = harness.pane_ids[0].clone();
+
+    // Real local HTTP streaming server on 127.0.0.1.
+    let listener = crate::api::server::site_proxy::test_site_listener();
+    let port = listener.local_addr().unwrap().port();
+    let stop_site = Arc::new(AtomicBool::new(false));
+    let stop_site_bg = Arc::clone(&stop_site);
+    let site_thread = std::thread::spawn(move || {
+        if let Ok((mut conn, _)) = listener.accept() {
+            let mut req_buf = [0u8; 1024];
+            let _ = conn.set_read_timeout(Some(Duration::from_millis(500)));
+            let _ = std::io::Read::read(&mut conn, &mut req_buf);
+            let _ = conn.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n\r\ndata: hello\n\n",
+            );
+            let _ = conn.flush();
+            while !stop_site_bg.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(80));
+                if conn.write_all(b"data: tick\n\n").is_err() || conn.flush().is_err() {
+                    break;
+                }
+            }
+        }
+    });
+
+    let open_resp: Value =
+        serde_json::from_str(&crate::api::server::site_proxy::handle_site_open_port(
+            "open-port".into(),
+            crate::api::schema::SiteOpenPortParams {
+                pane_id: pane_id.clone(),
+                port,
+            },
+            &harness.api_tx,
+            &harness.event_hub,
+        ))
+        .unwrap();
+    let site_id = open_resp["result"]["site"]["id"]
+        .as_str()
+        .expect("site_id")
+        .to_string();
+
+    let (mut reader, handle) = open(
+        &harness,
+        owner(&harness, OwnerScope::Chat),
+        json!({
+            "id": "ss1",
+            "method": "site.http.stream",
+            "params": {
+                "pane_id": pane_id,
+                "site_id": site_id,
+                "method": "GET",
+                "path": "/events"
+            }
+        }),
+    );
+    reader
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let ack = read_reply(&mut reader).unwrap();
+    assert_eq!(ack["result"]["type"], "site_http_stream_opened", "{ack}");
+
+    // Agent exits while the SSE stream is open.
+    harness.with_granted_terminal(|terminal| {
+        terminal.set_detected_state(None, crate::detect::AgentState::Idle);
+    });
+
+    // Stream must terminate promptly with `owner_paused`.
+    let mut terminal_error = None;
+    for _ in 0..30 {
+        let Some(frame) = read_reply(&mut reader) else {
+            break;
+        };
+        if frame.get("type").and_then(Value::as_str) == Some("error") {
+            terminal_error = Some(frame);
+            break;
+        }
+    }
+    let err = terminal_error.expect("site.http.stream must emit terminal error after agent exit");
+    assert_eq!(err["error"]["code"], "owner_paused", "{err}");
+
+    stop_site.store(true, Ordering::Release);
+    let _ = crate::api::server::site_proxy::handle_site_close(
+        "close-port".into(),
+        crate::api::schema::SiteCloseParams { pane_id, site_id },
+        &harness.event_hub,
+    );
+    drop(reader);
+    handle.join().unwrap();
+    let _ = site_thread.join();
 }
