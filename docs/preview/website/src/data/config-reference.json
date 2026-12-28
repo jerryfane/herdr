@@ -1459,6 +1459,12 @@
           "type": "integer",
           "default": "300000",
           "description": "Milliseconds a restored agent keeps re-checking a saved directory that is missing at restore, such as a mount that is not up yet, before failing the pane. Checks back off from 1 second to 30 seconds; the agent starts as soon as the directory appears, and other panes restore without waiting. Unarchive waits the same way. 0 fails at once."
+        },
+        {
+          "key": "session.agent_reply_hint",
+          "type": "boolean",
+          "default": "true",
+          "description": "Tells supported agents at the start of a session how their replies are shown: plain words first, charts and checklists where they help. Sessions outside Herdr and one-off runs are left alone. Applies to new panes after a config reload."
         }
       ]
     },

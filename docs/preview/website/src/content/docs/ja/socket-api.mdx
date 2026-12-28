@@ -123,7 +123,7 @@ Federation のコーディネーターでは、`workspace.list` はまずロー�
 
 `agent.topics.set_enabled`(`{ target, enabled }`、オーナーのみ)は omp エージェントごとの Topics スイッチで、`agent_topics_switch` を広告するサーバー(`[topics] omp_binary` を設定)で使えます。`agent.restart` と同じく同じセッションを再開し名前を保ったまま、topics ビルド(`[topics] omp_config` があれば `--config` 付き)または通常の `omp` でエージェントを再起動します。選択はエージェントと一緒に保存され、以後の再起動・復元・アーカイブ解除でも維持されます。戻り値は `{ agent, changed, topics_enabled }` で、すでにその状態なら `changed` は false になり再起動しません。エラー: `topics_build_missing`、`not_omp`、および `agent.restart` のエラー。`agent.list` と `agent.get` は omp エージェントに `topics_enabled` を返します。
 
-`when_idle: true`(`agent_topics_switch_when_idle` を広告するサーバー)を付けると、実行中のターンを切りません。アイドルのエージェントは上記のとおりすぐ切り替えます。`working` または `blocked` のエージェント、`agent.prompt` の送信中のエージェント、またはターン開始後に入力があったエージェントでは選択を保存して `{ agent, changed: true, topics_enabled, scheduled: true }` を返します。このときの `topics_enabled` はエージェントがいま動かしているビルドです。サーバーは `idle` へ移ってから 1.5 秒間入力がなければ、アプリが接続していなくても、要求されたビルドでエージェントを再起動します。ターン中やその間にペインへ入った入力(プロンプト、キー入力、ペースト、マウス報告。API からでも接続中のアプリからでも)は通常どおり届き、切り替えは次に `idle` へ移るときまで延びます。そのため、コンポーザーに未送信のテキストが残っている間、保留中の切り替えは待ちます。待っている間 `agent.list` と `agent.get` は `topics_switch_pending: true` を返し、予約・取り消し・即時切り替えによる置き換え・適用のたびに `pane.updated` が発生します。保留中の切り替えはライブアップデート、再起動、アーカイブの後も残ります。新しい呼び出しは保留中の切り替えを置き換え、いま動いている状態を要求する呼び出しはそれを取り消します(`changed: false`、`scheduled: false`)。アイドルにならないエージェントは切り替わらず、タイムアウトはありません。それより前の再起動(`agent.restart`、復元、アーカイブ解除)は保留中の選択を適用し、`agent.restart` は切り替え後のエージェントを返します。ホームは capability を広告するピアにだけ `when_idle` を転送し、それ以外は `topics_unsupported` で拒否します。
+`when_idle: true`(`agent_topics_switch_when_idle` を広告するサーバー)を付けると、実行中のターンを切りません。アイドルのエージェントは上記のとおりすぐ切り替えます。`working` または `blocked` のエージェント、`agent.prompt` の送信中のエージェント、ターン開始後に入力があったエージェント、またはトピックが実行中か実行中の可能性があるエージェントでは選択を保存して `{ agent, changed: true, topics_enabled, scheduled: true }` を返します。このときの `topics_enabled` はエージェントがいま動かしているビルドです。サーバーは `idle` へ移ってから 1.5 秒間入力がなければ、アプリが接続していなくても、要求されたビルドでエージェントを再起動します。ターン中やその間にペインへ入った入力(プロンプト、キー入力、ペースト、マウス報告。API からでも接続中のアプリからでも)は通常どおり届き、切り替えは次に `idle` へ移るときまで延びます。そのため、コンポーザーに未送信のテキストが残っている間、保留中の切り替えは待ちます。待っている間 `agent.list` と `agent.get` は `topics_switch_pending: true` を返し、予約・取り消し・即時切り替えによる置き換え・適用のたびに `pane.updated` が発生します。保留中の切り替えはライブアップデート、再起動、アーカイブの後も残ります。新しい呼び出しは保留中の切り替えを置き換え、いま動いている状態を要求する呼び出しはそれを取り消します(`changed: false`、`scheduled: false`)。アイドルにならないエージェントは切り替わらず、タイムアウトはありません。サーバーがエージェントの現在のトピックを把握していないときはエージェントに問い合わせ(失敗時は 2 秒後と 5 秒後に再試行)、切り替えはその回答を待ちます。回答が得られなければ、実行中と最後に分かっているトピックがない限り切り替えます。それより前の再起動(`agent.restart`、復元、アーカイブ解除)は保留中の選択を適用し、`agent.restart` は切り替え後のエージェントを返します。ホームは capability を広告するピアにだけ `when_idle` を転送し、それ以外は `topics_unsupported` で拒否します。
 
 `agent.topics.accept_suggestion`(`{ target, suggestion_id }`)は omp エージェントが提案したトピックを開始し、`agent.topics.dismiss_suggestion`(`{ target, suggestion_id }`)は提案を却下し、`agent.topics.organise`(`{ target }`)はエージェントに提案を探させます。`agent_topic_suggestions` を広告するサーバーで使えます。拒否されたときはエージェントのコードをそのまま返します: `suggestion_not_found`、`already_accepted`、`invalid_message_ids`、`organise_running`、`topics_disabled`、またはエージェントが選んだメッセージを切り詰めてもトピックのモデルに収まらないときの `seed_too_large`。この場合トピックは開始されず提案は開いたままなので、Accept をやり直せます。それ以外の拒否は `topic_rejected`、提案に対応しない omp のエージェントは `topics_unsupported` を返します。受け入れたトピックが最初のターンの前に終了した場合、`agent.topics.changed` が `reason: "start_failed"` と `topic_id`、`suggestion_id`(開いたまま)、`code`(`seed_too_large`)を報告します。
 
@@ -729,6 +729,16 @@ workspace の get/list 応答は結果の `tokens` マップを公開し、ス�
 短寿命のメタデータには `ttl_ms` を使ってください。`1` から `86400000` ミリ秒の間でなければなりません。置き換え・クリア・ペインまたはワークスペースのクローズまで残るべきメタデータでは省略します。表示フィールドは従来どおりソース単位で失効し、呼び出しで更新した各トークンには個別の期限が設定されます。トークンメタデータはサーバー再起動後に復元されません。
 
 フックが順不同で更新を送る可能性がある場合は `seq` を使ってください。同じ `source` について、最後に受理されたシーケンス以下のシーケンス番号を持つ報告は、API には受理されますがペイン状態には無視されます。ペインまたはワークスペースが存続する間、シーケンス付きトークン報告を送れる異なるソースは最大 32 個です。クリアや失効でもそのソース枠は解放されません。
+
+## エージェントのファイルとローカルサイト
+
+`agent.files` は、エージェントが返信で挙げたファイルを新しい順に、タイトル、パス、種類、サイズとともに返します。長い一覧は `limit` と `before` でページ送りできます。一覧の変化を知るには `agent.files_changed` を購読します。
+
+`fs.stat_file` はファイルの種類、サイズ、`version` を返します。`fs.read_range` はファイルの一部を `offset` から `length` だけ読み取ります。1 回の呼び出しは最大 1 MiB です。先に受け取った `version` を渡してください。その間にファイルが変わっていた場合、古い内容と新しい内容を混ぜずに `file_changed` を返します。
+
+`site.list` は、ペイン自身のプロセスがループバックアドレスで起動した Web サーバーの一覧を返します。herdr を通じてアクセスするには `site.http`、`site.http.stream`、`site.ws.open` を使います。`site.open_port` は別のローカルポートを手動で追加し、`site.close` はサイトを一覧から外します。herdr は接続のたびに、そのポートがまだペインのものかを確認します。herdr 自身のポートは拒否し、別オリジンへのリダイレクトはたどらずに報告します。一覧が変わると `site.list_changed` が購読者に通知されます。
+
+これらの呼び出しを使う前に、クライアントは ping の capabilities にある `agent_files`、`fs_read_range`、`site_proxy` を確認できます。
 
 ## イベント購読
 
