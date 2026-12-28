@@ -4,8 +4,8 @@ use crate::api::schema::{
 };
 
 const HELP: &str = "Usage:
-  herdr guest invite <agent> --name <name> [--owner-name NAME] [--machine-label LABEL] [--ttl SECS] [--share-gram] [--machine ALIAS]
-  herdr guest invite --folder <id-or-name> --name <name> [--owner-name NAME] [--machine-label LABEL] [--ttl SECS] [--share-gram] [--machine ALIAS]
+  herdr guest invite <agent> --name <name> [--owner-name NAME] [--machine-label LABEL] [--ttl SECS] [--share-gram] [--share-sites] [--machine ALIAS]
+  herdr guest invite --folder <id-or-name> --name <name> [--owner-name NAME] [--machine-label LABEL] [--ttl SECS] [--share-gram] [--share-sites] [--machine ALIAS]
   herdr guest list [--machine ALIAS]
   herdr guest share-gram <guest-id> on|off [--machine ALIAS]
   herdr guest relabel <label> [--guest ID | --invite ID] [--machine ALIAS]
@@ -32,7 +32,7 @@ connect, and a pending invite keeps showing the old name until it is accepted.
 --machine runs the command on that saved SSH machine.";
 
 /// Options that take no value.
-const FLAGS: &[&str] = &["share-gram"];
+const FLAGS: &[&str] = &["share-gram", "share-sites"];
 
 pub(super) fn run_guest_command(args: &[String]) -> std::io::Result<i32> {
     let result = match args.first().map(String::as_str) {
@@ -129,6 +129,7 @@ fn invite_params(args: &[String]) -> Result<GuestInviteCreateParams, String> {
             "machine-label",
             "ttl",
             "share-gram",
+            "share-sites",
             "machine",
         ],
     )?;
@@ -476,5 +477,44 @@ mod tests {
                 .is_ok(),
             "spec must accept positional AGENT with --name"
         );
+    }
+
+    #[test]
+    fn invite_parses_share_sites_flag_and_defaults_off() {
+        let default_params = invite_params(&args(&["llm-opt", "--name", "alice"])).unwrap();
+        assert!(!default_params.share_sites);
+
+        let enabled =
+            invite_params(&args(&["llm-opt", "--name", "alice", "--share-sites"])).unwrap();
+        assert!(enabled.share_sites);
+
+        let folder_enabled = invite_params(&args(&[
+            "--folder",
+            "Reviews",
+            "--name",
+            "bob",
+            "--share-sites",
+        ]))
+        .unwrap();
+        assert!(folder_enabled.share_sites);
+
+        let matches = crate::cli::spec::command()
+            .try_get_matches_from([
+                "herdr",
+                "guest",
+                "invite",
+                "llm-opt",
+                "--name",
+                "alice",
+                "--share-sites",
+            ])
+            .expect("spec must accept --share-sites");
+        let ("guest", guest_matches) = matches.subcommand().unwrap() else {
+            panic!("expected guest subcommand");
+        };
+        let ("invite", invite_matches) = guest_matches.subcommand().unwrap() else {
+            panic!("expected invite subcommand");
+        };
+        assert!(invite_matches.get_flag("share-sites"));
     }
 }

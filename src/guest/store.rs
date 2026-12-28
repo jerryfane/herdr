@@ -2015,6 +2015,7 @@ pub(crate) fn create_invite(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn create_invite_with_incarnation(
     dir: &Path,
@@ -2026,6 +2027,35 @@ pub(crate) fn create_invite_with_incarnation(
     machine_label_rev: u64,
     ttl_secs: u64,
     share_gram: bool,
+    now: u64,
+) -> io::Result<NewInvite> {
+    create_invite_with_incarnation_and_sites(
+        dir,
+        name,
+        grant,
+        folder_incarnation,
+        owner_name,
+        machine_label,
+        machine_label_rev,
+        ttl_secs,
+        share_gram,
+        false,
+        now,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn create_invite_with_incarnation_and_sites(
+    dir: &Path,
+    name: &str,
+    grant: GuestGrantInfo,
+    folder_incarnation: Option<String>,
+    owner_name: &str,
+    machine_label: &str,
+    machine_label_rev: u64,
+    ttl_secs: u64,
+    share_gram: bool,
+    share_sites: bool,
     now: u64,
 ) -> io::Result<NewInvite> {
     let secret_bytes = random_bytes::<32>()?;
@@ -2041,7 +2071,7 @@ pub(crate) fn create_invite_with_incarnation(
         expires_ms: now.saturating_add(ttl_secs.saturating_mul(1000)),
         used_by: None,
         share_gram,
-        share_sites: false,
+        share_sites,
         short: None,
         terminal_sessions: Vec::new(),
         folder_incarnation,
@@ -4590,6 +4620,92 @@ pub(crate) mod tests {
             .find(|record| record.guest_id == guest.guest_id)
             .unwrap();
         assert!(!stored.share_gram, "guests.json keeps Gram off");
+    }
+
+    #[test]
+    fn invite_share_sites_round_trips_and_defaults_off() {
+        // Deserializing GuestInviteCreateParams without share_sites defaults to false.
+        let omitted: crate::api::schema::GuestInviteCreateParams = serde_json::from_value(json!({
+            "target": "agent-a",
+            "name": "Alice",
+            "owner_name": "Owner",
+            "machine_label": "Mac",
+        }))
+        .unwrap();
+        assert!(!omitted.share_sites);
+
+        let dir = TempDir::new("invite-share-sites");
+        let now = at(2_000);
+
+        // Invite without share_sites gives no site access after acceptance.
+        let inv_off = create_invite_with_incarnation_and_sites(
+            &dir.0,
+            "NoSites",
+            grant(),
+            None,
+            "Owner",
+            "Mac",
+            1,
+            60,
+            false,
+            omitted.share_sites,
+            now,
+        )
+        .unwrap();
+        assert!(!inv_off.record.share_sites);
+        let redeem_off = json!({
+            "v": 1,
+            "invite_id": inv_off.record.invite_id,
+            "secret": inv_off.secret,
+            "device": "Laptop",
+        });
+        let AdmitOutcome::Accepted { guest: g_off, .. } = admit_in(
+            &dir.0,
+            &[0x31u8; 32],
+            &redeem_off,
+            &AccountHello::Absent,
+            now + 5,
+        )
+        .unwrap() else {
+            panic!("expected acceptance");
+        };
+        assert!(!g_off.share_sites);
+        assert!(!shares_sites(&dir.0, &g_off.guest_id));
+
+        // Invite with share_sites: true persists on invite and grants site access.
+        let inv_on = create_invite_with_incarnation_and_sites(
+            &dir.0,
+            "WithSites",
+            grant(),
+            None,
+            "Owner",
+            "Mac",
+            1,
+            60,
+            false,
+            true,
+            now + 10,
+        )
+        .unwrap();
+        assert!(inv_on.record.share_sites);
+        let redeem_on = json!({
+            "v": 1,
+            "invite_id": inv_on.record.invite_id,
+            "secret": inv_on.secret,
+            "device": "Phone",
+        });
+        let AdmitOutcome::Accepted { guest: g_on, .. } = admit_in(
+            &dir.0,
+            &[0x32u8; 32],
+            &redeem_on,
+            &AccountHello::Absent,
+            now + 15,
+        )
+        .unwrap() else {
+            panic!("expected acceptance");
+        };
+        assert!(g_on.share_sites);
+        assert!(shares_sites(&dir.0, &g_on.guest_id));
     }
 
     #[test]

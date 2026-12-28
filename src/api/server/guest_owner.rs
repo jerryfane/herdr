@@ -192,7 +192,7 @@ pub(super) fn handle_local(request: &Request, api_tx: &ApiRequestSender) -> Stri
                             agent: Some(agent),
                             running,
                             ..
-                        }) => crate::guest::create_invite(
+                        }) => crate::guest::create_invite_with_sites(
                             &agent,
                             running,
                             &params.name,
@@ -201,6 +201,7 @@ pub(super) fn handle_local(request: &Request, api_tx: &ApiRequestSender) -> Stri
                             params.machine_label_rev.unwrap_or(0),
                             params.ttl_secs,
                             params.share_gram,
+                            params.share_sites,
                             &crate::guest::InviteRelay::configured(),
                         )
                         .map(|(invite, url, web_url)| {
@@ -225,17 +226,20 @@ pub(super) fn handle_local(request: &Request, api_tx: &ApiRequestSender) -> Stri
                         params.resolve_folder_name,
                     ) {
                         Err(err) => Err(err),
-                        Ok((resolved_folder_id, groups)) => crate::guest::create_folder_invite(
-                            &groups,
-                            &resolved_folder_id,
-                            &params.name,
-                            &params.owner_name,
-                            &params.machine_label,
-                            params.machine_label_rev.unwrap_or(0),
-                            params.ttl_secs,
-                            params.share_gram,
-                            &crate::guest::InviteRelay::configured(),
-                        )
+                        Ok((resolved_folder_id, groups)) => {
+                            crate::guest::create_folder_invite_with_sites(
+                                &groups,
+                                &resolved_folder_id,
+                                &params.name,
+                                &params.owner_name,
+                                &params.machine_label,
+                                params.machine_label_rev.unwrap_or(0),
+                                params.ttl_secs,
+                                params.share_gram,
+                                params.share_sites,
+                                &crate::guest::InviteRelay::configured(),
+                            )
+                        }
                         .map(
                             |(invite, url, web_url)| ResponseResult::GuestInviteCreated {
                                 invite,
