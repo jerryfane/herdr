@@ -360,6 +360,7 @@ fn guest_command() -> Command {
                 .arg(option("machine-label", "LABEL"))
                 .arg(option("ttl", "SECS").help("Invite lifetime (default 86400)"))
                 .arg(flag("share-gram").help("Also share the agent's or folder's Gram"))
+                .arg(flag("share-sites").help("Also share the agent's or folder's local sites"))
                 .arg(machine()),
         )
         .subcommand(

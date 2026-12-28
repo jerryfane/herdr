@@ -166,6 +166,10 @@ impl GuestPrincipal {
         store::shares_gram(&self.dir, &self.guest_id)
     }
 
+    pub(crate) fn shares_sites(&self) -> bool {
+        store::shares_sites(&self.dir, &self.guest_id)
+    }
+
     /// `<name> (via HerdrUp): `, prefixed to every prompt.
     pub(crate) fn label(&self) -> String {
         store::guest_label(&self.name)
@@ -1071,6 +1075,7 @@ fn validate_invite_params(
 }
 
 /// `guest.invite.create` after the app resolved `agent` and its live check.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn create_invite(
     agent: &AgentInfo,
@@ -1081,6 +1086,33 @@ pub(crate) fn create_invite(
     machine_label_rev: u64,
     ttl_secs: Option<u64>,
     share_gram: bool,
+    relay: &InviteRelay,
+) -> Result<(GuestInviteInfo, String, String), OwnerError> {
+    create_invite_with_sites(
+        agent,
+        running,
+        name,
+        owner_name,
+        machine_label,
+        machine_label_rev,
+        ttl_secs,
+        share_gram,
+        false,
+        relay,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn create_invite_with_sites(
+    agent: &AgentInfo,
+    running: bool,
+    name: &str,
+    owner_name: &str,
+    machine_label: &str,
+    machine_label_rev: u64,
+    ttl_secs: Option<u64>,
+    share_gram: bool,
+    share_sites: bool,
     relay: &InviteRelay,
 ) -> Result<(GuestInviteInfo, String, String), OwnerError> {
     let ttl_secs = validate_invite_params(name, owner_name, machine_label, ttl_secs)?;
@@ -1094,6 +1126,7 @@ pub(crate) fn create_invite(
         machine_label_rev,
         ttl_secs,
         share_gram,
+        share_sites,
         relay,
         None,
     )
@@ -1102,6 +1135,7 @@ pub(crate) fn create_invite(
 /// `guest.invite.create` for a dynamic owner folder (`folder_id`). Validates
 /// `folder_id` exists in live `groups` (default session only) and binds the
 /// invite to the folder's server-maintained incarnation token.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn create_folder_invite(
     groups: &AgentGroupsSnapshot,
@@ -1112,6 +1146,33 @@ pub(crate) fn create_folder_invite(
     machine_label_rev: u64,
     ttl_secs: Option<u64>,
     share_gram: bool,
+    relay: &InviteRelay,
+) -> Result<(GuestInviteInfo, String, String), OwnerError> {
+    create_folder_invite_with_sites(
+        groups,
+        folder_id,
+        name,
+        owner_name,
+        machine_label,
+        machine_label_rev,
+        ttl_secs,
+        share_gram,
+        false,
+        relay,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn create_folder_invite_with_sites(
+    groups: &AgentGroupsSnapshot,
+    folder_id: &str,
+    name: &str,
+    owner_name: &str,
+    machine_label: &str,
+    machine_label_rev: u64,
+    ttl_secs: Option<u64>,
+    share_gram: bool,
+    share_sites: bool,
     relay: &InviteRelay,
 ) -> Result<(GuestInviteInfo, String, String), OwnerError> {
     let ttl_secs = validate_invite_params(name, owner_name, machine_label, ttl_secs)?;
@@ -1142,6 +1203,7 @@ pub(crate) fn create_folder_invite(
         machine_label_rev,
         ttl_secs,
         share_gram,
+        share_sites,
         relay,
         Some(groups),
     )
@@ -1157,12 +1219,13 @@ fn create_invite_with_grant(
     machine_label_rev: u64,
     ttl_secs: u64,
     share_gram: bool,
+    share_sites: bool,
     relay: &InviteRelay,
     groups: Option<&AgentGroupsSnapshot>,
 ) -> Result<(GuestInviteInfo, String, String), OwnerError> {
     let dir = store::guest_dir();
     let (host, node_secret) = store::load_host(&dir).map_err(io_error)?;
-    let invite = store::create_invite_with_incarnation(
+    let invite = store::create_invite_with_incarnation_and_sites(
         &dir,
         name,
         grant,
@@ -1172,6 +1235,7 @@ fn create_invite_with_grant(
         machine_label_rev,
         ttl_secs,
         share_gram,
+        share_sites,
         store::now_ms(),
     )
     .map_err(io_error)?;

@@ -61,6 +61,7 @@ mod owner_gate;
 mod pair_keys;
 #[cfg(unix)]
 mod remote_gate;
+pub(crate) mod site_proxy;
 #[cfg(unix)]
 pub(crate) use guest_gate::{serve_guest_stream, serve_mcp_stream};
 #[cfg(unix)]
@@ -423,6 +424,21 @@ pub(crate) fn advertise_topics_switch(
     })
 }
 
+pub(crate) fn capabilities_for_caller(
+    mut capabilities: Option<ServerCapabilities>,
+    is_federation: bool,
+    is_fenced: bool,
+) -> Option<ServerCapabilities> {
+    if is_federation || is_fenced {
+        if let Some(caps) = capabilities.as_mut() {
+            // `site.*` and `site.list_changed` are never served to federation
+            // peers or fenced callers (SITE-API.md §1).
+            caps.site_proxy = false;
+        }
+    }
+    capabilities
+}
+
 pub(crate) fn default_capabilities() -> Option<ServerCapabilities> {
     Some(ServerCapabilities {
         live_handoff: crate::platform::capabilities().live_handoff,
@@ -503,12 +519,15 @@ pub(crate) fn default_capabilities() -> Option<ServerCapabilities> {
         transcript_compacting: true,
         pane_show_tool: true,
         fs_read_file: true,
+        fs_read_range: true,
         guest_tools: false,
         #[cfg(unix)]
         mcp_grants: crate::guest::session_serves_guests(crate::session::active_name().as_deref()),
         #[cfg(not(unix))]
         mcp_grants: false,
         gitmoot_message_show: true,
+        site_proxy: true,
+        agent_files: true,
     })
 }
 
@@ -2057,11 +2076,13 @@ fn handle_principal_connection_with_input(
     // owner connections are checked, and only while a fence can exist: with the
     // fence off and no fenced pane alive this costs one atomic load.
     let mut fenced_stream_namespace = None;
+    let mut caller_fenced = false;
     if matches!(principal, ConnectionPrincipal::Owner) && crate::fence::api_gate_active() {
         let peer = match &stream {
             ApiStream::Local(local) => crate::platform::local_stream_fence_peer(local),
             ApiStream::Tcp(_) => crate::platform::FencePeer::Unfenced,
         };
+        caller_fenced = matches!(peer, crate::platform::FencePeer::Fenced { .. });
         match fence_gate(&mut request, peer, federation_peers) {
             FenceGate::Pass => {}
             FenceGate::Stream(mount_namespace) => fenced_stream_namespace = Some(mount_namespace),
@@ -2273,7 +2294,71 @@ fn handle_principal_connection_with_input(
             }
             result
         }
+        Method::SiteHttpStream(params) => {
+            let result = site_proxy::serve_site_http_stream(
+                &mut stream,
+                request_id.clone(),
+                params,
+                api_tx,
+                running,
+                None,
+            );
+            match &result {
+                Ok(()) => crate::logging::api_request_completed(
+                    &request_id,
+                    method,
+                    "stream_closed",
+                    changes_ui,
+                ),
+                Err(err) => {
+                    crate::logging::api_request_failed(&request_id, method, &err.to_string())
+                }
+            }
+            result
+        }
+        Method::SiteWsOpen(params) => {
+            let result = site_proxy::serve_site_ws(
+                &mut stream,
+                request_id.clone(),
+                params,
+                api_tx,
+                running,
+                None,
+            );
+            match &result {
+                Ok(()) => crate::logging::api_request_completed(
+                    &request_id,
+                    method,
+                    "stream_closed",
+                    changes_ui,
+                ),
+                Err(err) => {
+                    crate::logging::api_request_failed(&request_id, method, &err.to_string())
+                }
+            }
+            result
+        }
+        Method::SiteOpenPort(params) => {
+            let response =
+                site_proxy::handle_site_open_port(request_id.clone(), params, api_tx, event_hub);
+            write_text_line(&mut stream, &response)
+        }
+        Method::SiteClose(params) => {
+            let response = site_proxy::handle_site_close(request_id.clone(), params, event_hub);
+            write_text_line(&mut stream, &response)
+        }
         Method::EventsSubscribe(params) => {
+            if params
+                .subscriptions
+                .iter()
+                .any(|s| matches!(s, crate::api::schema::Subscription::SiteListChanged { .. }))
+            {
+                site_proxy::ensure_site_watcher_started(
+                    api_tx.clone(),
+                    event_hub.clone(),
+                    running.clone(),
+                );
+            }
             let result = stream_subscriptions(
                 stream,
                 request_id.clone(),
@@ -2372,7 +2457,7 @@ fn handle_principal_connection_with_input(
                     method: method_body,
                 },
                 api_tx,
-                capabilities,
+                capabilities_for_caller(capabilities, federation.is_some(), caller_fenced),
                 server_stop,
                 stop_caller,
                 Some(response_write_rx),
@@ -2436,6 +2521,7 @@ fn routable_target_mut(method: &mut Method) -> Option<&mut String> {
         Method::AgentRead(params) => Some(&mut params.target),
         Method::AgentTranscript(params) => Some(&mut params.target),
         Method::AgentTranscriptImage(params) => Some(&mut params.target),
+        Method::AgentFiles(params) => Some(&mut params.target),
         // A remote agent's topics are served by its own Herdr, which reaches
         // the agent's control socket locally; the socket never crosses machines.
         Method::AgentTopicsList(params) => Some(&mut params.target),
@@ -3398,6 +3484,29 @@ fn handle_request_with_input_guarded(
         };
     }
 
+    if let Method::SiteList(params) = request.method {
+        return site_proxy::handle_site_list(request.id, params, api_tx);
+    }
+
+    if let Method::SiteHttp(params) = request.method {
+        let running = AtomicBool::new(true);
+        let mut stop_guard = |_: bool| {
+            server_stop.is_some_and(ServerStop::is_requested).then(|| {
+                (
+                    "site_closed".to_string(),
+                    "server shutting down".to_string(),
+                )
+            })
+        };
+        return site_proxy::handle_site_http(
+            request.id,
+            params,
+            api_tx,
+            &running,
+            Some(&mut stop_guard),
+        );
+    }
+
     if matches!(&request.method, Method::ClientShellSurfaceSet(_)) {
         return error_response_json(
             request.id,
@@ -3863,7 +3972,7 @@ fn stream_subscriptions_watched_filtered(
     heartbeat_interval: Duration,
     mut watch: Option<&mut dyn FnMut() -> Option<String>>,
     mut event_filter: Option<
-        &mut dyn FnMut(&crate::api::schema::SubscriptionStreamPayload) -> bool,
+        &mut dyn FnMut(&mut crate::api::schema::SubscriptionStreamPayload) -> bool,
     >,
 ) -> std::io::Result<()> {
     let events_v2 = params.events_v2;
@@ -3966,9 +4075,9 @@ fn stream_subscriptions_watched_filtered(
             }
             wrote = true;
         }
-        for (_, line) in lines.drain(..) {
+        for (_, mut line) in lines.drain(..) {
             if let Some(filter) = event_filter.as_deref_mut() {
-                if !filter(&line.payload) {
+                if !filter(&mut line.payload) {
                     continue;
                 }
             }
@@ -5007,9 +5116,12 @@ mod tests {
                 transcript_compacting: false,
                 pane_show_tool: false,
                 fs_read_file: false,
+                fs_read_range: false,
                 guest_tools: false,
                 mcp_grants: false,
                 gitmoot_message_show: false,
+                site_proxy: false,
+                agent_files: false,
             }),
             None,
             None,
@@ -6636,6 +6748,7 @@ mod federation_tests {
             ("agent.read", AllowedAt(Observe)),
             ("agent.transcript", AllowedAt(Observe)),
             ("agent.transcript.image", AllowedAt(Observe)),
+            ("agent.files", AllowedAt(Observe)),
             ("agent.topics.list", AllowedAt(Observe)),
             ("agent.topics.new", AllowedAt(Interact)),
             ("agent.topics.send", AllowedAt(Interact)),
@@ -6670,6 +6783,15 @@ mod federation_tests {
             ("agent.kinds", AllowedAt(Observe)),
             ("fs.list_dir", Denied),
             ("fs.read_file", Denied),
+            ("fs.stat_file", Denied),
+            ("fs.read_range", Denied),
+            ("site.list", Denied),
+            ("site.open_port", Denied),
+            ("site.http", Denied),
+            ("site.http.stream", Denied),
+            ("site.ws.open", Denied),
+            ("site.close", Denied),
+            ("site.pane_query", Denied),
             ("agent.prompt", AllowedAt(Interact)),
             ("agent.prompt_pinned", AllowedAt(Interact)),
             ("agent.wait", AllowedAt(Observe)),
@@ -7009,6 +7131,7 @@ mod federation_tests {
                 machine_label_rev: None,
                 ttl_secs: None,
                 share_gram: true,
+                share_sites: false,
                 machine: None,
             }),
             Method::GuestList(GuestListParams::default()),
@@ -12593,5 +12716,100 @@ mod federation_tests {
         manager.join_all();
         peer.shutdown();
         let _ = std::fs::remove_file(&token_path);
+    }
+
+    #[test]
+    fn attack_fenced_caller_ping_hides_site_proxy() {
+        let owner_caps =
+            capabilities_for_caller(default_capabilities(), false, false).expect("capabilities");
+        assert!(owner_caps.site_proxy);
+
+        let fenced_caps =
+            capabilities_for_caller(default_capabilities(), false, true).expect("capabilities");
+        assert!(
+            !fenced_caps.site_proxy,
+            "fenced caller ping must advertise site_proxy: false"
+        );
+
+        let fed_caps =
+            capabilities_for_caller(default_capabilities(), true, false).expect("capabilities");
+        assert!(
+            !fed_caps.site_proxy,
+            "federation peer ping must advertise site_proxy: false"
+        );
+    }
+
+    #[test]
+    fn attack_federation_peer_denied_site_list_changed_and_ping_hides_site_proxy() {
+        let (api_tx, _api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let event_hub = EventHub::default();
+        let running = Arc::new(AtomicBool::new(true));
+
+        let send_fed = |request_json: &str| -> serde_json::Value {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let api_tx = api_tx.clone();
+            let event_hub = event_hub.clone();
+            let running = Arc::clone(&running);
+            let server = std::thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                let peer = PeerContext {
+                    alias: "remote".into(),
+                    tier: crate::config::CapabilityTier::Admin,
+                    expected_node_id: None,
+                };
+                let _ = handle_connection_with_stop(
+                    ApiStream::Tcp(stream),
+                    &api_tx,
+                    &event_hub,
+                    &running,
+                    default_capabilities(),
+                    None,
+                    Some(peer),
+                    &HashMap::new(),
+                    #[cfg(unix)]
+                    None,
+                );
+            });
+            let mut client = std::net::TcpStream::connect(addr).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            std::io::Write::write_all(&mut client, request_json.as_bytes()).unwrap();
+            std::io::Write::write_all(&mut client, b"\n").unwrap();
+            std::io::Write::flush(&mut client).unwrap();
+            let mut line = String::new();
+            let mut reader = std::io::BufReader::new(client);
+            reader.read_line(&mut line).unwrap();
+            drop(reader);
+            server.join().unwrap();
+            serde_json::from_str(&line).unwrap_or_else(|err| panic!("{line:?}: {err}"))
+        };
+
+        // 1. Federation ping must advertise site_proxy: false.
+        let pong = send_fed(r#"{"id":"p1","method":"ping","params":{}}"#);
+        assert_eq!(pong["result"]["type"], "pong", "{pong}");
+        assert_eq!(
+            pong["result"]["capabilities"]["site_proxy"], false,
+            "federation peer must not see site_proxy: true: {pong}"
+        );
+
+        // 2. Federation peer cannot subscribe to site.list_changed (even at Admin tier).
+        let sub_site = send_fed(
+            r#"{"id":"s1","method":"events.subscribe","params":{"subscriptions":[{"type":"site.list_changed"}]}}"#,
+        );
+        assert_eq!(
+            sub_site["error"]["code"], "forbidden",
+            "federation peer must be denied site.list_changed: {sub_site}"
+        );
+
+        // 3. Federation peer CAN subscribe to agent.files_changed (matches agent.transcript).
+        let sub_files = send_fed(
+            r#"{"id":"s2","method":"events.subscribe","params":{"subscriptions":[{"type":"agent.files_changed"}]}}"#,
+        );
+        assert_eq!(
+            sub_files["result"]["type"], "subscription_started",
+            "federation peer should be allowed agent.files_changed: {sub_files}"
+        );
     }
 }

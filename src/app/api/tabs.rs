@@ -229,11 +229,6 @@ impl App {
         };
         let closes_workspace = ws.tabs.len() <= 1;
         let terminal_ids = self.state.terminal_ids_for_tab(ws_idx, tab_idx);
-        let pane_ids = ws
-            .tabs
-            .get(tab_idx)
-            .map(|tab| tab.layout.pane_ids())
-            .unwrap_or_default();
 
         if closes_workspace {
             if let Err(response) = self.require_restored_group_close_ready(
@@ -252,7 +247,6 @@ impl App {
             let workspace = self.workspace_info(ws_idx);
             self.state.selected = ws_idx;
             self.state.close_selected_workspace();
-            self.state.remove_plugin_pane_records(pane_ids);
             self.shutdown_detached_terminal_runtimes();
             self.emit_event(EventEnvelope {
                 event: EventKind::TabClosed,
@@ -271,6 +265,7 @@ impl App {
             return encode_success(id, ResponseResult::Ok {});
         }
 
+        let removed_panes = self.state.removed_panes_for_tab(ws_idx, tab_idx);
         let Some(ws) = self.state.workspaces.get_mut(ws_idx) else {
             return tab_not_found(id, &target.tab_id);
         };
@@ -281,7 +276,7 @@ impl App {
                 format!("tab {} could not be closed", target.tab_id),
             );
         }
-        self.state.remove_plugin_pane_records(pane_ids);
+        self.state.cleanup_removed_panes(removed_panes);
         self.state.remove_unattached_terminal_ids(terminal_ids);
         self.shutdown_detached_terminal_runtimes();
         self.schedule_session_save();

@@ -720,6 +720,16 @@ workspace 的 get/list 响应会公开生成的 `tokens` 映射,空间侧边栏�
 
 钩子可能乱序发送更新时,使用 `seq`。对同一 `source`,序号小于等于最后接受序号的上报会被 API 接受,但被窗格状态忽略。每个窗格或工作区在其生命周期内最多接受来自 32 个不同来源的带序号令牌上报;清除或过期不会释放这些来源名额。
 
+## 智能体的文件和本地站点
+
+`agent.files` 列出智能体在回复中提到的文件，最新的在前，包含标题、路径、类型和大小。较长的列表可用 `limit` 和 `before` 分页。订阅 `agent.files_changed` 即可得知列表何时发生变化。
+
+`fs.stat_file` 返回文件的类型、大小和 `version`。`fs.read_range` 从 `offset` 开始读取 `length` 字节，每次调用最多 1 MiB。请传入之前得到的 `version`：如果文件在此期间发生变化，调用会返回 `file_changed`，而不会混合新旧内容。
+
+`site.list` 列出窗格自身进程在回环地址上启动的 Web 服务器。使用 `site.http`、`site.http.stream` 和 `site.ws.open` 可通过 herdr 访问它们；`site.open_port` 手动添加另一个本地端口，`site.close` 将站点从列表中移除。herdr 在每次连接时都会检查该端口是否仍属于该窗格。它拒绝自己的端口；对于指向其他源的重定向，只报告而不跟随。列表变化时，`site.list_changed` 会通知订阅者。
+
+客户端在使用这些调用之前，可以检查 ping 的 capabilities 中的 `agent_files`、`fs_read_range` 和 `site_proxy`。
+
 ## 事件订阅
 
 需要长期数据流时订阅事件:

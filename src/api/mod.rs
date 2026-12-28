@@ -30,6 +30,7 @@ mod wait;
 pub use event_hub::EventHub;
 #[cfg(all(test, unix))]
 pub(crate) use server::prefix_remote_agent;
+pub(crate) use server::site_proxy::global_registry as site_registry;
 pub use server::ServerHandle;
 pub(crate) use server::FEDERATION_MAX_RESPONSE_BYTES;
 pub(crate) use server::{api_method_name, start_server_with_stop_control};

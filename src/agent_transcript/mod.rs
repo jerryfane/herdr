@@ -7,6 +7,7 @@
 //! one small record per entry so a page reads only the lines it renders. What
 //! omp moved out of the file continues it at its top (see `archive`).
 
+pub(crate) mod agent_files;
 pub(crate) mod agy;
 mod archive;
 pub(crate) mod ask_form;
@@ -518,6 +519,345 @@ pub(crate) fn contains_reply_image(
             }
         }
     }
+}
+
+/// Resolve `path` (or its `topic` child session) to the session JSONL file.
+pub(super) fn resolve_topic_session_path(
+    path: &Path,
+    topic: Option<&str>,
+) -> Result<PathBuf, TranscriptError> {
+    match topic {
+        Some(id) => topics::topic_session(path, id).ok_or(TranscriptError::TopicNotFound),
+        None => Ok(path.to_path_buf()),
+    }
+}
+
+/// Identifies a previously scanned live branch prefix across calls to
+/// `agent.files`, keyed by both the `SessionIndex` generation and the entry
+/// IDs at the prefix boundaries so file rewrites, compaction, rewinds, or
+/// index evictions can never alias record numbers onto unrelated entries.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(super) struct LiveBranchPrefix {
+    pub(super) generation: u64,
+    pub(super) scanned_len: usize,
+    pub(super) first_id: String,
+    pub(super) tip_id: String,
+}
+
+impl LiveBranchPrefix {
+    fn matches(&self, index: &SessionIndex, live_branch: &[u32]) -> bool {
+        if self.generation == 0 || self.generation != index.generation {
+            return false;
+        }
+        if self.scanned_len > live_branch.len() {
+            return false;
+        }
+        if self.scanned_len == 0 {
+            return true;
+        }
+        index.record(live_branch[0]).id.as_ref() == self.first_id
+            && index.record(live_branch[self.scanned_len - 1]).id.as_ref() == self.tip_id
+    }
+
+    fn of(index: &SessionIndex, live_branch: &[u32]) -> Self {
+        match (live_branch.first(), live_branch.last()) {
+            (Some(&first), Some(&tip)) => Self {
+                generation: index.generation,
+                scanned_len: live_branch.len(),
+                first_id: index.record(first).id.to_string(),
+                tip_id: index.record(tip).id.to_string(),
+            },
+            _ => Self {
+                generation: index.generation,
+                scanned_len: 0,
+                first_id: String::new(),
+                tip_id: String::new(),
+            },
+        }
+    }
+}
+
+/// Incremental delta returned by [`read_omp_assistant_replies_incremental`].
+pub(super) struct OmpAssistantDelta {
+    pub(super) session_id: String,
+    pub(super) live_prefix: LiveBranchPrefix,
+    pub(super) live_reset: bool,
+    pub(super) new_live_replies: Vec<(u64, String)>,
+    /// Key identifying the archived history prefix (`from` entry id), if any.
+    pub(super) archive_anchor: Option<String>,
+    /// Populated only when `archive_anchor` changed relative to `cached_archive_anchor`.
+    pub(super) archived_replies: Option<Vec<(u64, String)>>,
+}
+
+/// Read an assistant reply line directly from an already-open `File` at
+/// `(offset, len)` outside any `SessionIndex` lock.
+fn read_assistant_reply_at(
+    file: &mut File,
+    offset: u64,
+    len: u32,
+) -> Result<Option<(u64, String)>, TranscriptError> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    #[cfg(test)]
+    RECORD_READS.set(RECORD_READS.get() + 1);
+    let mut bytes = vec![0u8; len as usize];
+    file.seek(SeekFrom::Start(offset))?;
+    file.read_exact(&mut bytes)?;
+    Ok(parse_assistant_reply_bytes(&bytes))
+}
+
+fn parse_assistant_reply_bytes(bytes: &[u8]) -> Option<(u64, String)> {
+    let line: AssistantLine = serde_json::from_slice(bytes).ok()?;
+    let reply = assistant_reply_text(&line.message)?;
+    let ts_ms = normalize::ts_ms(line.message.timestamp, line.timestamp.as_deref());
+    Some((ts_ms, reply))
+}
+
+/// Narrow incremental seam for `agent_files`: snapshots only the newly appended
+/// live assistant record byte ranges under a brief `SessionIndex` lock, then
+/// reads and parses those records (and any uncached archive history) outside
+/// the session index lock.
+pub(super) fn read_omp_assistant_replies_incremental(
+    path: &Path,
+    prior_live_prefix: &LiveBranchPrefix,
+    cached_archive_anchor: Option<&str>,
+) -> Result<OmpAssistantDelta, TranscriptError> {
+    read_omp_assistant_replies_incremental_with_hook(
+        path,
+        prior_live_prefix,
+        cached_archive_anchor,
+        &mut || {},
+    )
+}
+
+pub(super) fn read_omp_assistant_replies_incremental_with_hook(
+    path: &Path,
+    prior_live_prefix: &LiveBranchPrefix,
+    cached_archive_anchor: Option<&str>,
+    before_archive_second_lock: &mut dyn FnMut(),
+) -> Result<OmpAssistantDelta, TranscriptError> {
+    struct LiveSnapshot {
+        session_id: String,
+        index_generation: u64,
+        live_prefix: LiveBranchPrefix,
+        live_reset: bool,
+        new_ranges: Vec<(u64, u32)>,
+        archived_from: Option<(u32, String)>,
+        had_any_entries: bool,
+    }
+
+    enum ArchiveAttempt {
+        Replies(Vec<(u64, String)>),
+        Mismatch,
+    }
+
+    for attempt in 0..2 {
+        let effective_prior = if attempt == 0 {
+            prior_live_prefix
+        } else {
+            &LiveBranchPrefix::default()
+        };
+        let effective_archive_anchor = if attempt == 0 {
+            cached_archive_anchor
+        } else {
+            None
+        };
+
+        let (mut file, snap) = {
+            let index_arc = cached_index(path);
+            let mut index = index_arc
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let file = match index.refresh() {
+                Ok(file) => file,
+                Err(error) => {
+                    *index = SessionIndex::new(path);
+                    if error.kind() == std::io::ErrorKind::NotFound
+                        && omp_path::is_session_known_to_have_content(path)
+                    {
+                        return Err(TranscriptError::SessionNotFound);
+                    }
+                    if not_written_yet(path, &error) {
+                        return Ok(OmpAssistantDelta {
+                            session_id: file_session_id(path).unwrap_or_default().to_owned(),
+                            live_prefix: LiveBranchPrefix::default(),
+                            live_reset: true,
+                            new_live_replies: Vec::new(),
+                            archive_anchor: None,
+                            archived_replies: None,
+                        });
+                    }
+                    return Err(error.into());
+                }
+            };
+
+            let branch = index.branch();
+            let archived_from = index
+                .segments
+                .iter()
+                .flat_map(|segment| segment.links.iter().map(|(id, _)| (id, segment.part)))
+                .filter_map(|(id, part)| {
+                    let rec = index.find(id)?;
+                    let pos = branch.iter().position(|&r| r == rec)?;
+                    Some((pos, part, rec))
+                })
+                .max_by_key(|&(pos, part, _)| (pos, std::cmp::Reverse(part)))
+                .and_then(|(pos, part, rec)| {
+                    archive::has_part(index.path(), part).then(|| {
+                        let from_id = index.record(rec).id.to_string();
+                        (pos, part, from_id)
+                    })
+                });
+
+            let live_start = archived_from.as_ref().map_or(0, |(pos, _, _)| *pos);
+            let live_branch = &branch[live_start..];
+            let live_reset = !effective_prior.matches(&index, live_branch);
+            let scan_from = if live_reset {
+                0
+            } else {
+                effective_prior.scanned_len
+            };
+            let mut new_ranges = Vec::new();
+            for &rec_id in &live_branch[scan_from..] {
+                let rec = index.record(rec_id);
+                if rec.kind == Kind::Assistant {
+                    new_ranges.push((rec.offset, rec.len));
+                }
+            }
+
+            let session_id = index
+                .session_id
+                .as_deref()
+                .or_else(|| file_session_id(path))
+                .unwrap_or_default()
+                .to_owned();
+            let snap = LiveSnapshot {
+                session_id,
+                index_generation: index.generation,
+                live_prefix: LiveBranchPrefix::of(&index, live_branch),
+                live_reset,
+                new_ranges,
+                archived_from: archived_from.map(|(_, part, id)| (part, id)),
+                had_any_entries: !branch.is_empty(),
+            };
+            (file, snap)
+        };
+        // `SessionIndex` lock is now released; all disk reads and JSON parsing happen below.
+
+        let mut new_live_replies = Vec::with_capacity(snap.new_ranges.len());
+        for (offset, len) in snap.new_ranges {
+            if let Some(reply) = read_assistant_reply_at(&mut file, offset, len)? {
+                new_live_replies.push(reply);
+            }
+        }
+
+        let archive_anchor = snap.archived_from.as_ref().map(|(_, id)| id.clone());
+        let archived_replies = if let Some((first_part, ref anchor_id)) = snap.archived_from {
+            if effective_archive_anchor == Some(anchor_id.as_str()) {
+                None
+            } else {
+                before_archive_second_lock();
+                let outcome = archive::with_archive(
+                    path,
+                    |archive| -> Result<ArchiveAttempt, TranscriptError> {
+                        let mut part = first_part;
+                        let (history_records, mut archive_live_file) = loop {
+                            archive.load(part);
+                            let step = {
+                                let index_arc = cached_index(path);
+                                let mut index = index_arc
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                let archive_live_file = match index.refresh() {
+                                    Ok(f) => f,
+                                    Err(error) => {
+                                        *index = SessionIndex::new(path);
+                                        return Err(error.into());
+                                    }
+                                };
+                                if index.generation != snap.index_generation {
+                                    return Ok(ArchiveAttempt::Mismatch);
+                                }
+                                let Some(current_from_rec) = index.find(anchor_id) else {
+                                    return Ok(ArchiveAttempt::Mismatch);
+                                };
+                                let history = archive.history(&index, current_from_rec);
+                                let mut recs = Vec::new();
+                                if history.next.is_none() {
+                                    for &number in &history.branch {
+                                        if number & ARCHIVED != 0 {
+                                            let rec = archive.record(number);
+                                            if rec.kind == Kind::Assistant {
+                                                recs.push((true, number, rec.offset, rec.len));
+                                            }
+                                        } else {
+                                            let rec = index.record(number);
+                                            if rec.kind == Kind::Assistant {
+                                                recs.push((false, number, rec.offset, rec.len));
+                                            }
+                                        }
+                                    }
+                                }
+                                (history.next, recs, archive_live_file)
+                            };
+                            match step.0 {
+                                Some(next_part) => part = next_part,
+                                None => break (step.1, step.2),
+                            }
+                        };
+                        // Read archived and non-archived history records outside the `SessionIndex` lock,
+                        // using the `archive_live_file` handle from the same refresh as the offsets.
+                        let reader = archive::Reader::new(archive);
+                        let mut out = Vec::with_capacity(history_records.len());
+                        for (is_archived, number, offset, len) in history_records {
+                            if is_archived {
+                                #[cfg(test)]
+                                RECORD_READS.set(RECORD_READS.get() + 1);
+                                let bytes = reader.read(number)?;
+                                if let Some(reply) = parse_assistant_reply_bytes(&bytes) {
+                                    out.push(reply);
+                                }
+                            } else if let Some(reply) =
+                                read_assistant_reply_at(&mut archive_live_file, offset, len)?
+                            {
+                                out.push(reply);
+                            }
+                        }
+                        Ok(ArchiveAttempt::Replies(out))
+                    },
+                )?;
+                match outcome {
+                    ArchiveAttempt::Replies(replies) => Some(replies),
+                    ArchiveAttempt::Mismatch => {
+                        if attempt == 0 {
+                            continue;
+                        }
+                        return Err(TranscriptError::Unavailable(std::io::Error::other(
+                            "omp session changed during archive read",
+                        )));
+                    }
+                }
+            }
+        } else {
+            None
+        };
+
+        if snap.had_any_entries {
+            omp_path::remember_session_had_content(path);
+        }
+
+        return Ok(OmpAssistantDelta {
+            session_id: snap.session_id,
+            live_prefix: snap.live_prefix,
+            live_reset: snap.live_reset,
+            new_live_replies,
+            archive_anchor,
+            archived_replies,
+        });
+    }
+
+    Err(TranscriptError::Unavailable(std::io::Error::other(
+        "omp session changed during archive read",
+    )))
 }
 
 /// [`read_page`] without recording the page's background work.

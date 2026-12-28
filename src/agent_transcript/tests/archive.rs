@@ -529,3 +529,127 @@ fn first_page_into_a_huge_part() {
         before = read.before;
     }
 }
+
+#[test]
+fn agent_files_keeps_archived_files_pages_and_caches_unchanged_history() {
+    let dir = std::env::temp_dir().join(format!(
+        "herdr-archive-agent-files-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let early_png = dir.join("plot.png");
+    let early_pdf = dir.join("brief.pdf");
+    let recent_csv = dir.join("summary.csv");
+    std::fs::write(&early_png, b"\x89PNG\r\n\x1a\npng").unwrap();
+    std::fs::write(&early_pdf, b"%PDF-1.4\npdf").unwrap();
+    std::fs::write(&recent_csv, b"a,b\n1,2\n").unwrap();
+
+    let mut session = Fixture::new("archive-agent-files");
+    session.user("turn 1");
+    session.assistant_at(
+        vec![text(&format!("Early chart: {}", early_png.display()))],
+        "stop",
+        1_000,
+    );
+    session.user("turn 2");
+    session.assistant_at(
+        vec![text(&format!("Early brief: {}", early_pdf.display()))],
+        "stop",
+        2_000,
+    );
+    let kept = session.user("turn 3");
+    session.assistant_at(
+        vec![text(&format!("Recent data: {}", recent_csv.display()))],
+        "stop",
+        3_000,
+    );
+
+    // Before archiving: all 3 files present.
+    let before_archive = crate::agent_transcript::agent_files::list_files_for_omp(
+        &session.path,
+        None,
+        &[],
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(before_archive.files.len(), 3);
+
+    // Archive everything before `kept` into part-0001.jsonl.
+    archive_before(&session, 1, &kept, &[], &[]);
+
+    // After archiving: all 3 files must STILL be present, newest first.
+    let after_archive = crate::agent_transcript::agent_files::list_files_for_omp(
+        &session.path,
+        None,
+        &[],
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let paths: Vec<&str> = after_archive
+        .files
+        .iter()
+        .map(|f| f.path.as_str())
+        .collect();
+    assert_eq!(
+        paths,
+        vec![
+            recent_csv.to_string_lossy().as_ref(),
+            early_pdf.to_string_lossy().as_ref(),
+            early_png.to_string_lossy().as_ref(),
+        ],
+        "archived files must remain in agent.files"
+    );
+
+    // Unchanged long history must not be re-read on subsequent calls.
+    let reads_before = crate::agent_transcript::agent_files::transcript_read_count_for_test();
+    let cached = crate::agent_transcript::agent_files::list_files_for_omp(
+        &session.path,
+        None,
+        &[],
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        crate::agent_transcript::agent_files::transcript_read_count_for_test(),
+        reads_before,
+        "unchanged archived history must hit cache with zero transcript reads"
+    );
+    assert_eq!(cached, after_archive);
+
+    // Paging reaches into archived files cleanly.
+    let p1 = crate::agent_transcript::agent_files::list_files_for_omp(
+        &session.path,
+        None,
+        &[],
+        None,
+        None,
+        Some(2),
+    )
+    .unwrap();
+    assert_eq!(p1.files.len(), 2);
+    assert!(p1.before.is_some());
+    let p2 = crate::agent_transcript::agent_files::list_files_for_omp(
+        &session.path,
+        None,
+        &[],
+        None,
+        p1.before.as_deref(),
+        Some(2),
+    )
+    .unwrap();
+    assert_eq!(p2.files.len(), 1);
+    assert_eq!(p2.files[0].path, early_png.to_string_lossy());
+    assert!(p2.before.is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

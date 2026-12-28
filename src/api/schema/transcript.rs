@@ -86,6 +86,54 @@ pub struct AgentTranscriptImageParams {
     pub guest: bool,
 }
 
+/// `agent.files` — list files the agent named or sent in this conversation,
+/// newest first. Advertised via `capabilities.agent_files`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct AgentFilesParams {
+    pub target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic: Option<String>,
+    /// Set by the guest gate, never on the wire: restricts returned items to
+    /// existing regular files openable under this canonical project root.
+    #[serde(skip)]
+    pub guest_root: Option<std::path::PathBuf>,
+}
+
+/// Coarse file category for `agent.files` items.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentFileKind {
+    Image,
+    Pdf,
+    Sheet,
+    Document,
+    Slides,
+    Audio,
+    Video,
+    Page,
+    Text,
+    Archive,
+    Other,
+}
+
+/// One file the agent named or sent in a conversation (`agent.files`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct AgentFileItem {
+    pub id: String,
+    pub title: String,
+    pub path: String,
+    pub kind: AgentFileKind,
+    pub mime: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    pub named_unix_ms: u64,
+    pub exists: bool,
+}
+
 /// Which way a `relay` entry went: into the topic whose page shows it, or
 /// from a topic into the Inbox.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]

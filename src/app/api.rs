@@ -1,10 +1,12 @@
 use std::time::{Duration, Instant};
 
 pub(crate) mod accounts;
+pub(crate) mod agent_files;
 mod agent_view;
 pub(super) mod agents;
 mod env;
 mod fence;
+pub(crate) mod fs;
 mod gram;
 pub(crate) mod gram_notify;
 #[cfg(unix)]
@@ -84,6 +86,10 @@ impl App {
                 // Background work is API-only and never dirties a TUI render.
                 false
             }
+            AppEvent::AgentFilesRefreshed { changed } => {
+                self.handle_agent_files_refreshed(changed);
+                false
+            }
             AppEvent::UsageRefreshed { account_id, usage } => {
                 self.handle_usage_refreshed(account_id, usage);
                 // Live usage is surfaced only through the `accounts.list` API,
@@ -116,6 +122,8 @@ impl App {
                 if let Some(terminal) = self.state.terminals.get_mut(&terminal_id) {
                     if terminal.update_relocated_omp_session_path(&old_path, &new_path) {
                         self.state.session_dirty = true;
+                        self.agent_files
+                            .relocate_omp_session(&terminal_id, &old_path, &new_path);
                     }
                 }
                 // Only the remembered session path changes; nothing on screen does.
@@ -512,6 +520,11 @@ impl App {
 
         if let AppEvent::AgentBackgroundWorkRefreshed { results } = ev {
             self.handle_agent_background_work_refreshed(results);
+            return Vec::new();
+        }
+
+        if let AppEvent::AgentFilesRefreshed { changed } = ev {
+            self.handle_agent_files_refreshed(changed);
             return Vec::new();
         }
 
@@ -2132,6 +2145,13 @@ impl App {
             Method::AgentKinds(_) => return self.handle_agent_kinds(request.id),
             Method::FsListDir(params) => return self.handle_fs_list_dir(request.id, params),
             Method::FsReadFile(params) => return self.handle_fs_read_file(request.id, params),
+            Method::FsStatFile(_) | Method::FsReadRange(_) => {
+                return responses::encode_error(
+                    request.id,
+                    "invalid_request",
+                    "fs.stat_file and fs.read_range are handled asynchronously by the app runtime",
+                );
+            }
             Method::AgentPrompt(_) | Method::AgentPromptPinned(_) => {
                 return responses::encode_error(
                     request.id,
@@ -2144,6 +2164,13 @@ impl App {
                     request.id,
                     "invalid_request",
                     "agent.transcript is handled asynchronously by the app runtime",
+                );
+            }
+            Method::AgentFiles(_) => {
+                return responses::encode_error(
+                    request.id,
+                    "invalid_request",
+                    "agent.files is handled asynchronously by the app runtime",
                 );
             }
             Method::AgentWait(_) => {
@@ -2344,6 +2371,21 @@ impl App {
             Method::PaneShowTool(params) => {
                 return self.handle_pane_show_tool(request.id, params);
             }
+            Method::SiteList(_)
+            | Method::SiteOpenPort(_)
+            | Method::SiteHttp(_)
+            | Method::SiteHttpStream(_)
+            | Method::SiteWsOpen(_)
+            | Method::SiteClose(_) => {
+                return responses::encode_error(
+                    request.id,
+                    "site_proxy_unavailable",
+                    "site proxy requests are served by the API server",
+                );
+            }
+            Method::SitePaneQuery(params) => {
+                return self.handle_site_pane_query(request.id, params);
+            }
             Method::IntegrationList(_) => {
                 return self.handle_integration_list(request.id);
             }
@@ -2484,45 +2526,9 @@ impl App {
         const DEFAULT_MAX_BYTES: u64 = 2 * 1024 * 1024;
         const HARD_MAX_BYTES: u64 = 10 * 1024 * 1024;
 
-        let raw = params.path.trim();
-        if raw.is_empty() || raw.contains('\0') {
-            return responses::encode_error(id, "invalid_params", "path must be non-empty");
-        }
-
-        let resolved = if !std::path::Path::new(raw).is_absolute()
-            && !raw.starts_with('~')
-            && params.target.is_some()
-        {
-            let target = params.target.as_deref().unwrap_or_default();
-            let resolved_target = match self.resolve_agent_target(target) {
-                Ok(resolved) => resolved,
-                Err(err) => {
-                    let body = self.agent_target_error_body(err);
-                    return responses::encode_error(id, &body.code, body.message);
-                }
-            };
-            let cwd = self
-                .lookup_runtime(resolved_target.ws_idx, resolved_target.pane_id)
-                .and_then(|(rt, _)| rt.cwd())
-                .or_else(|| {
-                    self.state
-                        .workspaces
-                        .get(resolved_target.ws_idx)
-                        .and_then(|ws| ws.terminal_id(resolved_target.pane_id))
-                        .and_then(|tid| self.state.terminals.get(tid))
-                        .filter(|t| !t.cwd.as_os_str().is_empty())
-                        .map(|t| t.cwd.clone())
-                });
-            let Some(cwd) = cwd else {
-                return responses::encode_error(
-                    id,
-                    "invalid_params",
-                    "target agent has no working directory",
-                );
-            };
-            cwd.join(raw)
-        } else {
-            resolve_list_dir_path(Some(raw))
+        let resolved = match self.resolve_fs_request_path(&params.path, params.target.as_deref()) {
+            Ok(path) => path,
+            Err(body) => return responses::encode_error(id, &body.code, body.message),
         };
 
         let canonical = match std::fs::canonicalize(&resolved) {

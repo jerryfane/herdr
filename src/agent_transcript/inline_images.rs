@@ -126,17 +126,7 @@ pub(crate) fn extract_local_image_paths(markdown: &str) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut i = 0;
 
-    // Active fenced code block state: (fence_char, fence_len).
-    let mut fence: Option<(u8, usize)> = None;
-    // Whether the previous line left a paragraph open. An indented line then
-    // goes on with it; otherwise it is indented code (CommonMark §4.4).
-    let mut in_paragraph = false;
-    // The quotes and list items around the previous line. The paragraph and the
-    // fenced block are in the innermost one.
-    let mut open = Containers::default();
-    // Whether the innermost one is an item without any content so far. A blank
-    // line ends it (CommonMark §5.2).
-    let mut empty_item = false;
+    let mut blocks = Blocks::default();
     // Where the block of text that is being read ends: a paragraph, a heading or
     // an HTML block. A code span, a picture or a comment never leaves it, so all
     // of the state below is about that block.
@@ -151,51 +141,12 @@ pub(crate) fn extract_local_image_paths(markdown: &str) -> Vec<PathBuf> {
 
     while i < len {
         if i == text_end {
-            let line_end = next_line_end(bytes, i);
-            let (mut line, depth) = Line::enter(strip_trailing_cr(&bytes[i..line_end]), &open);
-            let inside = depth == open.depth();
-            let after_paragraph = std::mem::take(&mut in_paragraph) && inside;
-            let after_empty_item = std::mem::take(&mut empty_item) && inside;
-            // A fenced block ends with the quote or item around it.
-            if !inside {
-                open.close_to(depth);
-                fence = None;
-            }
-            let mut html = None;
-            let mut has_text = false;
-            if line.text.is_empty() {
-                if after_empty_item {
-                    open.items.pop();
-                }
-            } else if let Some((fch, flen)) = fence {
-                if !line.is_code() && is_closing_fence(line.text, fch, flen) {
-                    fence = None;
-                }
-            } else if !(line.is_code() || after_paragraph && is_setext_underline(line.text)) {
-                let is_break = line.open_containers(&mut open);
-                if line.text.is_empty() {
-                    empty_item = open.innermost_is_item();
-                } else if !is_break && !line.is_code() {
-                    fence = opening_fence(line.text);
-                    has_text = fence.is_none();
-                    html = HtmlBlock::start(line.text);
-                    in_paragraph = has_text && html.is_none() && !is_heading_or_break(line.text);
-                }
-            }
-            if !has_text {
-                i = advance_past_newline(bytes, line_end);
-                text_end = i;
+            let kind = blocks.enter(bytes, i, &mut text_end);
+            if kind == BlockKind::NoText {
+                i = text_end;
                 continue;
             }
-            in_html = html.is_some();
-            text_end = find_text_end(bytes, line_end, |next| {
-                let (next, depth) = Line::enter(next, &open);
-                let inside = depth == open.depth();
-                match &mut html {
-                    Some(html) => inside && html.goes_on(next.text),
-                    None => in_paragraph && next.continues_paragraph(inside),
-                }
-            });
+            in_html = kind == BlockKind::Html;
             missing_tick_runs = 0;
             missing_long_ticks.clear();
             missing_comment_end = false;
@@ -604,7 +555,7 @@ fn hex_lower(bytes: &[u8]) -> String {
     out
 }
 
-fn starts_with_ascii_case_insensitive(s: &str, prefix: &str) -> bool {
+pub(super) fn starts_with_ascii_case_insensitive(s: &str, prefix: &str) -> bool {
     s.len() >= prefix.len() && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
 }
 
@@ -617,7 +568,7 @@ fn contains_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> bool {
         .any(|w| w.eq_ignore_ascii_case(needle))
 }
 
-fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+pub(super) fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || haystack.len() < needle.len() {
         return None;
     }
@@ -661,7 +612,7 @@ fn is_closing_fence(text: &[u8], fence_ch: u8, min_len: usize) -> bool {
     count >= min_len && text[count..].iter().all(|&b| b == b' ' || b == b'\t')
 }
 
-fn count_byte_run(bytes: &[u8], start: usize, needle: u8) -> usize {
+pub(super) fn count_byte_run(bytes: &[u8], start: usize, needle: u8) -> usize {
     let mut n = 0;
     while start + n < bytes.len() && bytes[start + n] == needle {
         n += 1;
@@ -727,6 +678,96 @@ impl Containers {
         self.items
             .last()
             .is_some_and(|item| item.quotes == self.quotes)
+    }
+}
+
+/// What the lines that [`Blocks::enter`] went over hold.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum BlockKind {
+    /// A paragraph or a heading.
+    Markdown,
+    /// Tags and comments, but no Markdown (CommonMark §4.6).
+    Html,
+    /// Code, a blank line or only markers.
+    NoText,
+}
+
+/// The Markdown blocks around the current line, followed block by block.
+#[derive(Default)]
+pub(super) struct Blocks {
+    /// The open fenced code block: its character and length.
+    fence: Option<(u8, usize)>,
+    /// Whether the previous line left a paragraph open. An indented line then
+    /// goes on with it; otherwise it is indented code (CommonMark §4.4).
+    in_paragraph: bool,
+    /// The quotes and list items around the previous line. The paragraph and
+    /// the fenced block are in the innermost one.
+    open: Containers,
+    /// Whether the innermost one is an item without any content so far. A blank
+    /// line ends it (CommonMark §5.2).
+    empty_item: bool,
+}
+
+impl Blocks {
+    /// Moves on over the block of text whose first line starts at `start`, or
+    /// over that one line if it holds no text. Sets `end` to where the next
+    /// block starts.
+    pub(super) fn enter(&mut self, bytes: &[u8], start: usize, end: &mut usize) -> BlockKind {
+        let line_end = next_line_end(bytes, start);
+        *end = advance_past_newline(bytes, line_end);
+        let line = strip_trailing_cr(&bytes[start..line_end]);
+        let (mut line, depth) = Line::enter(line, &self.open);
+        let inside = depth == self.open.depth();
+        let after_paragraph = std::mem::take(&mut self.in_paragraph) && inside;
+        let after_empty_item = std::mem::take(&mut self.empty_item) && inside;
+        // A fenced block ends with the quote or item around it.
+        if !inside {
+            self.open.close_to(depth);
+            self.fence = None;
+        }
+        if line.text.is_empty() {
+            if after_empty_item {
+                self.open.items.pop();
+            }
+            return BlockKind::NoText;
+        }
+        if let Some((fch, flen)) = self.fence {
+            if !line.is_code() && is_closing_fence(line.text, fch, flen) {
+                self.fence = None;
+            }
+            return BlockKind::NoText;
+        }
+        if line.is_code() || after_paragraph && is_setext_underline(line.text) {
+            return BlockKind::NoText;
+        }
+        let is_break = line.open_containers(&mut self.open);
+        if line.text.is_empty() {
+            self.empty_item = self.open.innermost_is_item();
+            return BlockKind::NoText;
+        }
+        if is_break || line.is_code() {
+            return BlockKind::NoText;
+        }
+        self.fence = opening_fence(line.text);
+        if self.fence.is_some() {
+            return BlockKind::NoText;
+        }
+        let mut html = HtmlBlock::start(line.text);
+        let kind = if html.is_some() {
+            BlockKind::Html
+        } else {
+            BlockKind::Markdown
+        };
+        self.in_paragraph = html.is_none() && !is_heading_or_break(line.text);
+        *end = find_text_end(bytes, line_end, |next| {
+            let (next, depth) = Line::enter(next, &self.open);
+            let inside = depth == self.open.depth();
+            match &mut html {
+                Some(html) => inside && html.goes_on(next.text),
+                None => self.in_paragraph && next.continues_paragraph(inside),
+            }
+        });
+        kind
     }
 }
 
@@ -1025,7 +1066,11 @@ fn find_text_end(bytes: &[u8], mut end: usize, mut goes_on: impl FnMut(&[u8]) ->
 
 /// The end of the next run of exactly `target_len` backticks. `bytes` ends with
 /// the paragraph.
-fn find_closing_backtick_run(bytes: &[u8], mut i: usize, target_len: usize) -> Option<usize> {
+pub(super) fn find_closing_backtick_run(
+    bytes: &[u8],
+    mut i: usize,
+    target_len: usize,
+) -> Option<usize> {
     while i < bytes.len() {
         if bytes[i] != b'`' {
             i += 1;
@@ -1040,7 +1085,7 @@ fn find_closing_backtick_run(bytes: &[u8], mut i: usize, target_len: usize) -> O
     None
 }
 
-fn is_escaped(bytes: &[u8], pos: usize) -> bool {
+pub(super) fn is_escaped(bytes: &[u8], pos: usize) -> bool {
     let mut backslashes = 0usize;
     let mut idx = pos;
     while idx > 0 && bytes[idx - 1] == b'\\' {

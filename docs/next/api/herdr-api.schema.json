@@ -1285,6 +1285,52 @@
                 "requested_at_ms"
               ],
               "type": "object"
+            },
+            {
+              "description": "The list of local loopback sites for `pane_id` changed\n(`site.list_changed`).",
+              "properties": {
+                "pane_id": {
+                  "type": "string"
+                },
+                "revision": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": {
+                  "const": "site_list_changed",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "pane_id",
+                "revision"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "The list of files the agent in `pane_id` named or sent changed\n(`agent.files_changed`).",
+              "properties": {
+                "pane_id": {
+                  "type": "string"
+                },
+                "revision": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": {
+                  "const": "agent_files_changed",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "pane_id",
+                "revision"
+              ],
+              "type": "object"
             }
           ]
         },
@@ -1323,7 +1369,9 @@
             "pane_hibernated",
             "pane_woke",
             "pane_wake_failed",
-            "pane_tool_requested"
+            "pane_tool_requested",
+            "site_list_changed",
+            "agent_files_changed"
           ],
           "type": "string"
         },
@@ -1734,7 +1782,8 @@
             "preview",
             "terminal",
             "files",
-            "prompts"
+            "prompts",
+            "browser"
           ],
           "type": "string"
         },
@@ -2274,6 +2323,38 @@
           "required": [
             "target",
             "ask_id"
+          ],
+          "type": "object"
+        },
+        "AgentFilesParams": {
+          "description": "`agent.files` — list files the agent named or sent in this conversation,\nnewest first. Advertised via `capabilities.agent_files`.",
+          "properties": {
+            "before": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "limit": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "target": {
+              "type": "string"
+            },
+            "topic": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "target"
           ],
           "type": "object"
         },
@@ -3855,6 +3936,67 @@
           ],
           "type": "object"
         },
+        "FsReadRangeParams": {
+          "description": "Parameters for `fs.read_range` — read one bounded byte slice of a regular\nfile (read-only), without loading the whole file into memory.",
+          "properties": {
+            "length": {
+              "description": "Maximum bytes to read in this piece. Clamped by the server to 1 MiB.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "offset": {
+              "description": "Byte offset to start reading from. Offsets at or past EOF return an\nempty piece with `eof: true`.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "path": {
+              "description": "Path to read (absolute, or relative to `target`'s working directory).",
+              "type": "string"
+            },
+            "target": {
+              "description": "Optional agent/pane target. Resolves relative paths against that agent's\nworking directory; for guests, scopes access to that granted agent's\nproject folder (required for folder grants; optional for single-agent\ngrants, where it must match the granted agent if supplied).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "version": {
+              "description": "Optional opaque version token returned by `fs.stat_file` or an earlier\n`fs.read_range` call. When supplied and different from the opened file's\ncurrent version, the server fails with `file_changed`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "path",
+            "offset",
+            "length"
+          ],
+          "type": "object"
+        },
+        "FsStatFileParams": {
+          "description": "Parameters for `fs.stat_file` — inspect metadata, detected MIME type, and\nan opaque version token for one regular file (read-only), without loading\nthe file into memory.",
+          "properties": {
+            "path": {
+              "description": "Path to inspect (absolute, or relative to `target`'s working directory).",
+              "type": "string"
+            },
+            "target": {
+              "description": "Optional agent/pane target. Resolves relative paths against that agent's\nworking directory; for guests, scopes access to that granted agent's\nproject folder (required for folder grants; optional for single-agent\ngrants, where it must match the granted agent if supplied).",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "path"
+          ],
+          "type": "object"
+        },
         "GitmootMessageShowParams": {
           "description": "Parameters for `gitmoot.message.show`.",
           "properties": {
@@ -4555,6 +4697,11 @@
               "description": "Share the agent's Gram with the guest: every Gram the agent sends from\nthe moment the guest accepts, with its files and push notifications.\nDefault: false.",
               "type": "boolean"
             },
+            "share_sites": {
+              "default": false,
+              "description": "Allow the guest to browse local loopback sites owned by the granted\nagent (`site.*` and `browser` tool requests). Default: false.",
+              "type": "boolean"
+            },
             "target": {
               "description": "Agent pane id or agent name. The agent must be named, running and have a\nstable harness session. Mutually exclusive with `folder_id`.",
               "type": [
@@ -4690,6 +4837,13 @@
             },
             "share_gram": {
               "description": "Share the agent's Gram with this guest (see `guest.invite.create`).",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "share_sites": {
+              "description": "Allow this guest to access the granted agent's local loopback sites.",
               "type": [
                 "boolean",
                 "null"
@@ -6675,7 +6829,8 @@
             "preview",
             "terminal",
             "files",
-            "prompts"
+            "prompts",
+            "browser"
           ],
           "type": "string"
         },
@@ -7345,6 +7500,113 @@
           ],
           "type": "object"
         },
+        "SiteCloseParams": {
+          "description": "`site.close`: terminate active HTTP/WebSocket tunnels for `site_id` (and\nrevoke an `owner_port` entry if applicable).",
+          "properties": {
+            "pane_id": {
+              "type": "string"
+            },
+            "site_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "pane_id",
+            "site_id"
+          ],
+          "type": "object"
+        },
+        "SiteHeader": {
+          "description": "One HTTP header name/value pair.",
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "value": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "name",
+            "value"
+          ],
+          "type": "object"
+        },
+        "SiteHttpParams": {
+          "description": "`site.http`: one bounded HTTP/1.1 request proxied to a local site.\nFor responses larger than 1 MiB, SSE event streams, or user downloads, use\n`site.http.stream`.",
+          "properties": {
+            "body_base64": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "headers": {
+              "items": {
+                "$ref": "#/schemas/request/$defs/SiteHeader"
+              },
+              "type": "array"
+            },
+            "max_body_bytes": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "method": {
+              "type": "string"
+            },
+            "pane_id": {
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            },
+            "site_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "pane_id",
+            "site_id",
+            "method",
+            "path"
+          ],
+          "type": "object"
+        },
+        "SiteListParams": {
+          "description": "`site.list`: list live loopback sites owned by the target pane (or all local\npanes when `target` is omitted).",
+          "properties": {
+            "target": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
+        "SiteOpenPortParams": {
+          "description": "`site.open_port`: owner-only manual authorization of one loopback port for a\npane (for example a Docker-published port) until `site.close` or pane close.\nNever callable by guests, agents, or federation peers, and refuses herdr's\nown listening ports.",
+          "properties": {
+            "pane_id": {
+              "type": "string"
+            },
+            "port": {
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "pane_id",
+            "port"
+          ],
+          "type": "object"
+        },
         "SplitDirection": {
           "enum": [
             "right",
@@ -7825,6 +8087,38 @@
               "properties": {
                 "type": {
                   "const": "pane.tool_requested",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "The list of local loopback sites for a pane changed (servers advertising\n`site_proxy`). Omitting `pane_id` watches all local panes.",
+              "properties": {
+                "pane_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "type": {
+                  "const": "site.list_changed",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "The list of files an agent named or sent in its conversation changed\n(servers advertising `agent_files`).",
+              "properties": {
+                "type": {
+                  "const": "agent.files_changed",
                   "type": "string"
                 }
               },
@@ -9528,6 +9822,22 @@
         {
           "properties": {
             "method": {
+              "const": "agent.files",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/AgentFilesParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
               "const": "agent.explain",
               "type": "string"
             },
@@ -9982,6 +10292,38 @@
             },
             "params": {
               "$ref": "#/schemas/request/$defs/FsReadFileParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "fs.stat_file",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/FsStatFileParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "fs.read_range",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/FsReadRangeParams"
             }
           },
           "required": [
@@ -11274,6 +11616,72 @@
             },
             "params": {
               "$ref": "#/schemas/request/$defs/GitmootMessageShowParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Local loopback site proxy (`capabilities.site_proxy`, herdr#1056).",
+          "properties": {
+            "method": {
+              "const": "site.list",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/SiteListParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Owner only: authorize one loopback port for a pane until closed.",
+          "properties": {
+            "method": {
+              "const": "site.open_port",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/SiteOpenPortParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "site.http",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/SiteHttpParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "site.close",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/SiteCloseParams"
             }
           },
           "required": [
@@ -13382,6 +13790,52 @@
                 "requested_at_ms"
               ],
               "type": "object"
+            },
+            {
+              "description": "The list of local loopback sites for `pane_id` changed\n(`site.list_changed`).",
+              "properties": {
+                "pane_id": {
+                  "type": "string"
+                },
+                "revision": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": {
+                  "const": "site_list_changed",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "pane_id",
+                "revision"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "The list of files the agent in `pane_id` named or sent changed\n(`agent.files_changed`).",
+              "properties": {
+                "pane_id": {
+                  "type": "string"
+                },
+                "revision": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": {
+                  "const": "agent_files_changed",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "pane_id",
+                "revision"
+              ],
+              "type": "object"
             }
           ]
         },
@@ -13435,7 +13889,9 @@
             "pane_hibernated",
             "pane_woke",
             "pane_wake_failed",
-            "pane_tool_requested"
+            "pane_tool_requested",
+            "site_list_changed",
+            "agent_files_changed"
           ],
           "type": "string"
         },
@@ -14022,7 +14478,8 @@
             "preview",
             "terminal",
             "files",
-            "prompts"
+            "prompts",
+            "browser"
           ],
           "type": "string"
         },
@@ -14715,6 +15172,69 @@
             "ci_checks"
           ],
           "type": "object"
+        },
+        "AgentFileItem": {
+          "description": "One file the agent named or sent in a conversation (`agent.files`).",
+          "properties": {
+            "exists": {
+              "type": "boolean"
+            },
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "$ref": "#/schemas/success_response/$defs/AgentFileKind"
+            },
+            "mime": {
+              "type": "string"
+            },
+            "named_unix_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "path": {
+              "type": "string"
+            },
+            "size": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "title": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "title",
+            "path",
+            "kind",
+            "mime",
+            "named_unix_ms",
+            "exists"
+          ],
+          "type": "object"
+        },
+        "AgentFileKind": {
+          "description": "Coarse file category for `agent.files` items.",
+          "enum": [
+            "image",
+            "pdf",
+            "sheet",
+            "document",
+            "slides",
+            "audio",
+            "video",
+            "page",
+            "text",
+            "archive",
+            "other"
+          ],
+          "type": "string"
         },
         "AgentGroupFolder": {
           "description": "One of the owner's agent folders. Members are agent names, so a folder\nkeeps its agents across restarts and follows `agent.rename`.",
@@ -17167,6 +17687,52 @@
                 "requested_at_ms"
               ],
               "type": "object"
+            },
+            {
+              "description": "The list of local loopback sites for `pane_id` changed\n(`site.list_changed`).",
+              "properties": {
+                "pane_id": {
+                  "type": "string"
+                },
+                "revision": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": {
+                  "const": "site_list_changed",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "pane_id",
+                "revision"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "The list of files the agent in `pane_id` named or sent changed\n(`agent.files_changed`).",
+              "properties": {
+                "pane_id": {
+                  "type": "string"
+                },
+                "revision": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": {
+                  "const": "agent_files_changed",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "pane_id",
+                "revision"
+              ],
+              "type": "object"
             }
           ]
         },
@@ -17220,7 +17786,9 @@
             "pane_hibernated",
             "pane_woke",
             "pane_wake_failed",
-            "pane_tool_requested"
+            "pane_tool_requested",
+            "site_list_changed",
+            "agent_files_changed"
           ],
           "type": "string"
         },
@@ -18163,6 +18731,11 @@
               "default": false,
               "description": "The guest sees the agent's Gram: every Gram the agent sent from\n`created_ms` on, with its files and push notifications.",
               "type": "boolean"
+            },
+            "share_sites": {
+              "default": false,
+              "description": "The guest may browse the granted agent's local loopback sites.",
+              "type": "boolean"
             }
           },
           "required": [
@@ -18213,6 +18786,11 @@
             "share_gram": {
               "default": false,
               "description": "The guest will see the agent's Gram (see `guest.invite.create`).",
+              "type": "boolean"
+            },
+            "share_sites": {
+              "default": false,
+              "description": "The guest may browse the granted agent's local loopback sites.",
               "type": "boolean"
             },
             "used_by": {
@@ -19688,7 +20266,8 @@
             "preview",
             "terminal",
             "files",
-            "prompts"
+            "prompts",
+            "browser"
           ],
           "type": "string"
         },
@@ -21283,6 +21862,82 @@
             },
             {
               "properties": {
+                "mime": {
+                  "type": "string"
+                },
+                "modified_unix_ms": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "path": {
+                  "type": "string"
+                },
+                "size": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": {
+                  "const": "file_stat",
+                  "type": "string"
+                },
+                "version": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "path",
+                "name",
+                "mime",
+                "size",
+                "modified_unix_ms",
+                "version"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "bytes_base64": {
+                  "type": "string"
+                },
+                "eof": {
+                  "type": "boolean"
+                },
+                "offset": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "size": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": {
+                  "const": "file_range",
+                  "type": "string"
+                },
+                "version": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "offset",
+                "bytes_base64",
+                "eof",
+                "size",
+                "version"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
                 "active": {
                   "type": "boolean"
                 },
@@ -21781,6 +22436,38 @@
                 "session_id",
                 "entries",
                 "after"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "`agent.files`: files the agent named or sent in this conversation,\nnewest first.",
+              "properties": {
+                "before": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "files": {
+                  "items": {
+                    "$ref": "#/schemas/success_response/$defs/AgentFileItem"
+                  },
+                  "type": "array"
+                },
+                "revision": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": {
+                  "const": "agent_files",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "files",
+                "revision"
               ],
               "type": "object"
             },
@@ -23883,6 +24570,165 @@
                 "kind"
               ],
               "type": "object"
+            },
+            {
+              "description": "`site.list`: live loopback sites for a pane (or all local panes).",
+              "properties": {
+                "revision": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "sites": {
+                  "items": {
+                    "$ref": "#/schemas/success_response/$defs/SiteInfo"
+                  },
+                  "type": "array"
+                },
+                "type": {
+                  "const": "sites",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "sites",
+                "revision"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "`site.open_port`: one owner-authorized loopback port.",
+              "properties": {
+                "revision": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "site": {
+                  "$ref": "#/schemas/success_response/$defs/SiteInfo"
+                },
+                "type": {
+                  "const": "site_opened",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "site",
+                "revision"
+              ],
+              "type": "object"
+            },
+            {
+              "$ref": "#/schemas/success_response/$defs/SiteHttpResponse",
+              "description": "`site.http`: bounded HTTP/1.1 response from a local site.",
+              "properties": {
+                "type": {
+                  "const": "site_http",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "`site.http.stream`: initial header ack; followed by NDJSON\n[`super::site::SiteHttpStreamEvent`] lines.",
+              "properties": {
+                "external_redirect": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "headers": {
+                  "items": {
+                    "$ref": "#/schemas/success_response/$defs/SiteHeader"
+                  },
+                  "type": "array"
+                },
+                "status": {
+                  "format": "uint16",
+                  "maximum": 65535,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": {
+                  "const": "site_http_stream_opened",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "status"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "`site.ws.open`: WebSocket handshake ack; followed by bidirectional\nNDJSON [`super::site::SiteWsFrame`] lines.",
+              "properties": {
+                "headers": {
+                  "items": {
+                    "$ref": "#/schemas/success_response/$defs/SiteHeader"
+                  },
+                  "type": "array"
+                },
+                "protocol": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "type": {
+                  "const": "site_ws_opened",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "`site.close`: active tunnels closed for one site.",
+              "properties": {
+                "closed_tunnels": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": {
+                  "const": "site_closed",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "closed_tunnels"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "Internal only: in-memory pane PIDs and site tokens for off-loop discovery.",
+              "properties": {
+                "panes": {
+                  "items": {
+                    "$ref": "#/schemas/success_response/$defs/SitePaneTarget"
+                  },
+                  "type": "array"
+                },
+                "type": {
+                  "const": "site_pane_targets",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "panes"
+              ],
+              "type": "object"
             }
           ]
         },
@@ -23910,6 +24756,11 @@
             "agent_background_work": {
               "default": false,
               "description": "`AgentInfo.background_work` counts the work an omp or agy agent still\nruns (subagents, gitmoot reviews, CI checks), and the\n`agent.background_work_changed` event reports its changes. Without it\nclients show nothing.",
+              "type": "boolean"
+            },
+            "agent_files": {
+              "default": false,
+              "description": "Serves `agent.files` and emits `agent.files_changed` for files the agent\nnamed or sent in its conversation (omp, Claude Code, and Codex).",
               "type": "boolean"
             },
             "agent_forget": {
@@ -24025,6 +24876,11 @@
             "fs_read_file": {
               "default": false,
               "description": "Serves `fs.read_file` to read one bounded regular file (for chat file\npreview and project-folder browsing).",
+              "type": "boolean"
+            },
+            "fs_read_range": {
+              "default": false,
+              "description": "Serves `fs.stat_file` and `fs.read_range` to inspect and read regular\nfiles in bounded pieces without holding whole files in memory.",
               "type": "boolean"
             },
             "gitmoot_message_show": {
@@ -24143,6 +24999,11 @@
             "server_update": {
               "default": false,
               "description": "Serves `server.update_check`, `server.update_apply` and\n`server.update_status`: the owner's in-app update to a signed preview build.",
+              "type": "boolean"
+            },
+            "site_proxy": {
+              "default": false,
+              "description": "Serves `site.list`, `site.open_port`, `site.http`, `site.http.stream`,\n`site.ws.open`, `site.close`, and `site.list_changed` for proxying\nloopback sites owned by local agent panes.",
               "type": "boolean"
             },
             "ssh_agent_registration": {
@@ -24280,6 +25141,166 @@
             "agents"
           ],
           "type": "object"
+        },
+        "SiteHeader": {
+          "description": "One HTTP header name/value pair.",
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "value": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "name",
+            "value"
+          ],
+          "type": "object"
+        },
+        "SiteHttpResponse": {
+          "description": "Response payload for `site.http`.",
+          "properties": {
+            "body_base64": {
+              "default": "",
+              "type": "string"
+            },
+            "external_redirect": {
+              "description": "Present when upstream returned a 3xx `Location` pointing to a different\norigin; herdr does not follow or proxy it.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "headers": {
+              "items": {
+                "$ref": "#/schemas/success_response/$defs/SiteHeader"
+              },
+              "type": "array"
+            },
+            "status": {
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "truncated": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "status"
+          ],
+          "type": "object"
+        },
+        "SiteInfo": {
+          "description": "One local loopback site exposed for a pane (`site.list` / `site.open_port`).",
+          "properties": {
+            "host_label": {
+              "type": "string"
+            },
+            "id": {
+              "description": "Opaque server-assigned identifier bound to `(pane_id, pid, start_time, ip, port)`\n(or `(pane_id, port)` for an owner-opened port). Clients never supply a host/port\nto proxy requests.",
+              "type": "string"
+            },
+            "pane_id": {
+              "type": "string"
+            },
+            "pid": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "port": {
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "process": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "scheme": {
+              "$ref": "#/schemas/success_response/$defs/SiteScheme"
+            },
+            "source": {
+              "$ref": "#/schemas/success_response/$defs/SiteSource",
+              "default": "process_tree"
+            },
+            "started_unix_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "id",
+            "pane_id",
+            "port",
+            "scheme",
+            "host_label",
+            "started_unix_ms"
+          ],
+          "type": "object"
+        },
+        "SitePaneTarget": {
+          "description": "Internal only: in-memory identity of one local pane for off-loop site\ndiscovery and verification.",
+          "properties": {
+            "pane_id": {
+              "type": "string"
+            },
+            "shell_pid": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "site_token": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "pane_id"
+          ],
+          "type": "object"
+        },
+        "SiteScheme": {
+          "description": "Scheme spoken by a discovered or owner-opened local site.",
+          "enum": [
+            "http"
+          ],
+          "type": "string"
+        },
+        "SiteSource": {
+          "description": "How the server authorized a local loopback listener for a pane.",
+          "oneOf": [
+            {
+              "const": "process_tree",
+              "description": "Listening socket owned by a live PID in the pane's process tree.",
+              "type": "string"
+            },
+            {
+              "const": "pane_env",
+              "description": "Listening socket owned by a same-user process whose environment carries\nthis pane's `HERDR_PANE_ID`.",
+              "type": "string"
+            },
+            {
+              "const": "owner_port",
+              "description": "Explicitly authorized by the owner via `site.open_port` until closed.",
+              "type": "string"
+            }
+          ]
         },
         "SplitDirection": {
           "enum": [

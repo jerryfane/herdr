@@ -1,7 +1,27 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-use super::{ClipboardImage, ForegroundJob, Signal};
+use super::{ClipboardImage, ForegroundJob, LoopbackListener, PaneSiteQuery, Signal};
+
+pub(crate) fn discover_panes_loopback_listeners(
+    queries: &[PaneSiteQuery<'_>],
+) -> Vec<Vec<LoopbackListener>> {
+    vec![Vec::new(); queries.len()]
+}
+
+pub(crate) fn verify_loopback_listener(
+    _query: &PaneSiteQuery<'_>,
+    _pid: u32,
+    _start_time_token: u64,
+    _addr: std::net::IpAddr,
+    _port: u16,
+) -> bool {
+    false
+}
+
+pub(crate) fn own_listening_ports() -> std::collections::HashSet<u16> {
+    std::collections::HashSet::new()
+}
 
 #[cfg(unix)]
 pub(crate) use super::unix_common::set_default_plugin_pane_pwd;

@@ -146,6 +146,7 @@ pub(crate) fn federation_method_policy(method_wire_name: &str) -> FederationMeth
         | "agent.read"
         | "agent.transcript"
         | "agent.transcript.image"
+        | "agent.files"
         | "agent.topics.list"
         | "agent.explain"
         | "agent.avatar.get"
@@ -347,6 +348,22 @@ mod tests {
         let policy = federation_method_policy("gitmoot.message.show");
         assert_eq!(policy.access, FederationAccess::Denied);
         assert!(!policy.outbound_routable);
+    }
+
+    #[test]
+    fn site_methods_are_denied_to_every_peer() {
+        for method in [
+            "site.list",
+            "site.open_port",
+            "site.http",
+            "site.http.stream",
+            "site.ws.open",
+            "site.close",
+        ] {
+            let policy = federation_method_policy(method);
+            assert_eq!(policy.access, FederationAccess::Denied, "{method}");
+            assert!(!policy.outbound_routable, "{method}");
+        }
     }
 
     #[test]

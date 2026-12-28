@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::api::transport::ApiStreamRead;
 use crate::api::ApiStream;
 use crate::ipc::is_connection_closed_error;
 
@@ -92,9 +93,53 @@ pub(super) fn end_channel_reads(stream: &mut ApiStream, mode: ChannelReadMode) {
     }
 }
 
+/// Non-blocking result of polling a newline-delimited frame from [`LineReader::poll_line`].
+pub(super) enum LinePoll {
+    Line(String),
+    Pending,
+    Closed,
+}
+
 impl LineReader {
     pub(super) fn new() -> Self {
         Self::with_chunk_size(BODY_READ_CHUNK_BYTES)
+    }
+
+    /// Non-blocking single-step poll for one complete newline-delimited line.
+    /// The caller must have enabled polling / non-blocking mode on `stream`.
+    pub(super) fn poll_line(
+        &mut self,
+        stream: &mut ApiStream,
+        max_bytes: usize,
+        label: &str,
+    ) -> std::io::Result<LinePoll> {
+        if let Some(line) = take_line(&mut self.pending)? {
+            return match oversize_or_line(line, max_bytes, label)? {
+                Some(line) => Ok(LinePoll::Line(line)),
+                None => Ok(LinePoll::Pending),
+            };
+        }
+        loop {
+            match stream.poll_read(&mut self.scratch)? {
+                ApiStreamRead::Data(n) => {
+                    self.pending.extend_from_slice(&self.scratch[..n]);
+                    if let Some(line) = take_line(&mut self.pending)? {
+                        return match oversize_or_line(line, max_bytes, label)? {
+                            Some(line) => Ok(LinePoll::Line(line)),
+                            None => Ok(LinePoll::Pending),
+                        };
+                    }
+                    if self.pending.len() > max_bytes {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("{label} is too large"),
+                        ));
+                    }
+                }
+                ApiStreamRead::Pending => return Ok(LinePoll::Pending),
+                ApiStreamRead::Closed => return Ok(LinePoll::Closed),
+            }
+        }
     }
 
     pub(super) fn with_chunk_size(chunk_bytes: usize) -> Self {

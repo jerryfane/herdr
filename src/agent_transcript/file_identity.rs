@@ -30,6 +30,15 @@ pub(super) struct FileIdentity {
 }
 
 impl FileIdentity {
+    /// Feed device and inode into a SHA-256 hasher. Unix only: its one caller,
+    /// the archive stamp, has no file identity on other platforms.
+    #[cfg(unix)]
+    pub(super) fn update_sha256(&self, hasher: &mut sha2::Sha256) {
+        use sha2::Digest as _;
+        hasher.update(self.dev.to_le_bytes());
+        hasher.update(self.ino.to_le_bytes());
+    }
+
     /// Extract file identity directly from already-fetched Unix `Metadata`
     /// without issuing an extra `fstat` or opening a file descriptor.
     #[cfg(unix)]
