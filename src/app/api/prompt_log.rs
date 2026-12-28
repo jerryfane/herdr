@@ -485,7 +485,7 @@ mod tests {
 
     #[test]
     fn owner_prompts_are_found_after_the_omp_session_file_moved() {
-        let mut session = crate::agent_transcript::tests::Fixture::new("prompt-log-moved");
+        let mut session = crate::agent_transcript::tests::Fixture::in_agent_dir("prompt-log-moved");
         session.user("hello");
         let old_path = session.path.clone();
         let new_dir = old_path
