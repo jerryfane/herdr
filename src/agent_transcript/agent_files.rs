@@ -21,8 +21,8 @@ use crate::api::schema::{AgentFileItem, AgentFileKind};
 use super::external::ExternalFormat;
 use super::file_identity::{ctime_of_metadata, FileIdentity, UnixTimestamp};
 use super::inline_images::{
-    count_byte_run, find_closing_backtick_run, find_subslice, is_escaped,
-    normalize_local_image_path, starts_with_ascii_case_insensitive, BlockKind, Blocks,
+    count_byte_run, find_closing_backtick_run, is_escaped, normalize_local_image_path,
+    starts_with_ascii_case_insensitive, BlockKind, Blocks,
 };
 use super::TranscriptError;
 
@@ -773,7 +773,6 @@ pub(crate) fn extract_reply_file_mentions(markdown: &str) -> Vec<ExtractedMentio
     let mut in_html = false;
     let mut missing_tick_runs: u64 = 0;
     let mut missing_long_ticks: Vec<usize> = Vec::new();
-    let mut missing_comment_end = false;
 
     while i < len {
         if i == text_end {
@@ -785,10 +784,13 @@ pub(crate) fn extract_reply_file_mentions(markdown: &str) -> Vec<ExtractedMentio
             in_html = kind == BlockKind::Html;
             missing_tick_runs = 0;
             missing_long_ticks.clear();
-            missing_comment_end = false;
         }
 
         let text = &markdown[..text_end];
+        if let Some(next) = blocks.skip_html_text(text.as_bytes(), i, in_html, true) {
+            i = next;
+            continue;
+        }
         match bytes[i] {
             b'`' if !in_html => {
                 let run_len = count_byte_run(bytes, i, b'`');
@@ -840,23 +842,6 @@ pub(crate) fn extract_reply_file_mentions(markdown: &str) -> Vec<ExtractedMentio
                 i += 1;
             }
             b'<' if in_html || !is_escaped(bytes, i) => {
-                if bytes[i..].starts_with(b"<!--") {
-                    if !missing_comment_end {
-                        // `<!-->` is a whole comment.
-                        if let Some(rel) = find_subslice(&text.as_bytes()[i + 2..], b"-->") {
-                            i = i + 2 + rel + 3;
-                            continue;
-                        }
-                        if in_html {
-                            // The rest of the HTML block is in the comment.
-                            i = text_end;
-                            continue;
-                        }
-                        missing_comment_end = true;
-                    }
-                    i += 4;
-                    continue;
-                }
                 if let Some((raw_dest, raw_alt, next)) = parse_html_file_tag(text, i) {
                     if let Some(path) = normalize_link_dest(&raw_dest, true) {
                         let title = raw_alt.and_then(|alt| clean_label_title(&alt, &path));
@@ -2049,6 +2034,10 @@ mod tests {
         assert_eq!(
             paths("Text <!-- open\n\n[report](/w/report.pdf)"),
             ["/w/report.pdf"]
+        );
+        assert_eq!(
+            paths("<div>\n<!--\n\n<img src='/w/no.png'> -->\n<script> /w/no.txt </script><a href='/w/yes.pdf'>ok</a>"),
+            ["/w/yes.pdf"]
         );
         assert_eq!(
             paths("<!-- [no](/w/no.md)\n\n[no](/w/no2.md) -->\n[yes](/w/yes.md)"),
