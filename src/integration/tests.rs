@@ -1223,6 +1223,206 @@ fn claude_uninstall_keeps_a_script_that_another_home_runs() {
     let _ = fs::remove_dir_all(base);
 }
 
+/// An agent whose config homes can share the hook script through a symlink.
+#[cfg(unix)]
+struct ScriptSharing {
+    target: crate::api::schema::IntegrationTarget,
+    home_env: &'static str,
+    config: &'static str,
+    script: &'static str,
+    /// What is a symlink in the home: the folder of the script or the script.
+    link: &'static str,
+}
+
+#[cfg(unix)]
+const CLAUDE_SHARING: ScriptSharing = ScriptSharing {
+    target: crate::api::schema::IntegrationTarget::Claude,
+    home_env: CLAUDE_CONFIG_DIR_ENV_VAR,
+    config: "settings.json",
+    script: "hooks/herdr-agent-state.sh",
+    link: "hooks",
+};
+
+#[cfg(unix)]
+const CODEX_SHARING: ScriptSharing = ScriptSharing {
+    target: crate::api::schema::IntegrationTarget::Codex,
+    home_env: CODEX_HOME_ENV_VAR,
+    config: "hooks.json",
+    script: "herdr-agent-state.sh",
+    link: "herdr-agent-state.sh",
+};
+
+#[cfg(unix)]
+impl ScriptSharing {
+    /// Makes `homes`, with the script of each in `owner`. Every config file has
+    /// a hook of the user; it is one file for all homes when `share_config`.
+    fn create(&self, base: &Path, homes: &[&Path], owner: &Path, share_config: bool) {
+        let own = json!({"hooks": {"SessionStart": [
+            {"hooks": [{"type": "command", "command": "echo mine"}]}
+        ]}})
+        .to_string();
+        if self.link == self.script {
+            fs::create_dir_all(owner).unwrap();
+        } else {
+            fs::create_dir_all(owner.join(self.link)).unwrap();
+        }
+        if share_config {
+            share_config_file(base, homes, self.config);
+            fs::write(base.join(self.config), &own).unwrap();
+        }
+        for home in homes {
+            fs::create_dir_all(home).unwrap();
+            if !share_config {
+                fs::write(home.join(self.config), &own).unwrap();
+            }
+            if *home != owner {
+                std::os::unix::fs::symlink(owner.join(self.link), home.join(self.link)).unwrap();
+            }
+        }
+    }
+
+    fn install(&self, home: &Path) {
+        std::env::set_var(self.home_env, home);
+        install_target(self.target).unwrap();
+    }
+
+    fn uninstall(&self, home: &Path) -> String {
+        std::env::set_var(self.home_env, home);
+        uninstall_target(self.target).unwrap().join("\n")
+    }
+
+    /// The commands that run in `home` when its hook is `hook_home`'s.
+    fn check_commands(&self, home: &Path, hook_home: Option<&Path>) {
+        let mut expected = vec!["echo mine".to_string()];
+        if let Some(hook_home) = hook_home {
+            let script = hook_home.join(self.script);
+            assert!(script.is_file(), "{} is gone", script.display());
+            expected.push(hook_command(&script, Some("session")));
+        }
+        assert_eq!(session_start_commands(&home.join(self.config)), expected);
+    }
+
+    /// Two homes share the script. Each leaves first once, and the script lies
+    /// in the first home or outside both.
+    fn check_the_last_uninstall_removes_the_script(&self, share_config: bool) {
+        for (stays, leaves) in [(0, 1), (1, 0)] {
+            for in_first_home in [true, false] {
+                let base = unique_base();
+                let homes = [base.join("it's home 1"), base.join("it's home 2")];
+                let owner = if in_first_home {
+                    homes[0].clone()
+                } else {
+                    base.join("shared")
+                };
+                self.create(&base, &[&homes[0], &homes[1]], &owner, share_config);
+                self.install(&homes[0]);
+                self.install(&homes[1]);
+                let (stays, leaves) = (&homes[stays], &homes[leaves]);
+
+                // The second uninstall finds nothing of its own left to remove.
+                for _ in 0..2 {
+                    let messages = self.uninstall(leaves);
+                    self.check_commands(stays, Some(stays));
+                    self.check_commands(leaves, share_config.then_some(stays.as_path()));
+                    assert!(
+                        messages.contains(": another config home uses it"),
+                        "{messages}"
+                    );
+                }
+
+                for _ in 0..2 {
+                    self.uninstall(stays);
+                    self.check_commands(stays, None);
+                    self.check_commands(leaves, None);
+                    assert!(!owner.join(self.script).exists());
+                }
+
+                clear_integration_path_env();
+                let _ = fs::remove_dir_all(base);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn claude_uninstall_keeps_a_shared_script_that_other_settings_run() {
+    let _lock = integration_env_lock();
+    CLAUDE_SHARING.check_the_last_uninstall_removes_the_script(false);
+}
+
+#[cfg(unix)]
+#[test]
+fn codex_uninstall_keeps_a_shared_script_that_other_settings_run() {
+    let _lock = integration_env_lock();
+    CODEX_SHARING.check_the_last_uninstall_removes_the_script(false);
+}
+
+#[cfg(unix)]
+#[test]
+fn claude_uninstall_from_all_homes_that_share_everything_leaves_no_hook() {
+    let _lock = integration_env_lock();
+    CLAUDE_SHARING.check_the_last_uninstall_removes_the_script(true);
+}
+
+#[cfg(unix)]
+#[test]
+fn codex_uninstall_from_all_homes_that_share_everything_leaves_no_hook() {
+    let _lock = integration_env_lock();
+    CODEX_SHARING.check_the_last_uninstall_removes_the_script(true);
+}
+
+/// Older versions did not list the homes that share a script.
+#[cfg(unix)]
+#[test]
+fn claude_uninstall_keeps_a_shared_script_with_an_unlisted_home() {
+    let _lock = integration_env_lock();
+    let base = unique_base();
+    let [older, leaves] = ["older", "leaves"].map(|name| base.join(name));
+    let owner = base.join("shared");
+    CLAUDE_SHARING.create(&base, &[&older, &leaves], &owner, false);
+    CLAUDE_SHARING.install(&older);
+    fs::write(
+        owner.join(CLAUDE_SHARING.script),
+        rendered_claude_hook_asset(),
+    )
+    .unwrap();
+    CLAUDE_SHARING.install(&leaves);
+
+    let messages = CLAUDE_SHARING.uninstall(&leaves);
+    CLAUDE_SHARING.check_commands(&older, Some(&older));
+    CLAUDE_SHARING.check_commands(&leaves, None);
+    assert!(messages.contains("another one may use it"), "{messages}");
+
+    clear_integration_path_env();
+    let _ = fs::remove_dir_all(base);
+}
+
+/// Two homes that share the script wait for the hook that a third one has.
+#[cfg(unix)]
+#[test]
+fn claude_uninstall_keeps_a_shared_script_for_a_home_that_waits_for_the_hook() {
+    let _lock = integration_env_lock();
+    let base = unique_base();
+    let [leaves, waits, active] = ["leaves", "waits", "active"].map(|name| base.join(name));
+    CLAUDE_SHARING.create(&base, &[&leaves, &waits, &active], &leaves, true);
+    fs::remove_file(active.join("hooks")).unwrap();
+    for home in [&leaves, &waits, &active] {
+        CLAUDE_SHARING.install(home);
+    }
+
+    CLAUDE_SHARING.uninstall(&leaves);
+    CLAUDE_SHARING.check_commands(&active, Some(&active));
+    CLAUDE_SHARING.uninstall(&active);
+    CLAUDE_SHARING.check_commands(&waits, Some(&waits));
+    CLAUDE_SHARING.uninstall(&waits);
+    CLAUDE_SHARING.check_commands(&waits, None);
+    assert!(!leaves.join(CLAUDE_SHARING.script).exists());
+
+    clear_integration_path_env();
+    let _ = fs::remove_dir_all(base);
+}
+
 // The Windows CI job runs only tests with `windows_` in the name.
 #[test]
 fn a_hook_command_names_its_script_on_windows_and_unix() {
