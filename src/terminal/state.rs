@@ -2409,7 +2409,9 @@ impl TerminalState {
         }
         if let Some((old_paths, adopted_path)) = &self.relocated_omp_session_alias {
             let incoming = std::path::Path::new(&session_ref.value);
-            if old_paths.iter().any(|old| old == incoming) {
+            if old_paths.iter().any(|old| old == incoming)
+                && !std::fs::metadata(incoming).is_ok_and(|meta| meta.is_file())
+            {
                 if let Some(adopted_ref) = adopted_path
                     .to_str()
                     .and_then(crate::agent_resume::AgentSessionRef::path)
@@ -2489,10 +2491,14 @@ impl TerminalState {
         if changed {
             match &mut self.relocated_omp_session_alias {
                 Some((old_paths, adopted)) if adopted == old_path => {
-                    if !old_paths.iter().any(|p| p == old_path) {
-                        old_paths.push(old_path.to_path_buf());
+                    if old_paths.iter().any(|p| p == new_path) {
+                        self.relocated_omp_session_alias = None;
+                    } else {
+                        if !old_paths.iter().any(|p| p == old_path) {
+                            old_paths.push(old_path.to_path_buf());
+                        }
+                        *adopted = new_path.to_path_buf();
                     }
-                    *adopted = new_path.to_path_buf();
                 }
                 slot => {
                     *slot = Some((vec![old_path.to_path_buf()], new_path.to_path_buf()));
