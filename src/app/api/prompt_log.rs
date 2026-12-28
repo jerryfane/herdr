@@ -276,12 +276,12 @@ impl App {
             }
             lookup.attempts = lookup.attempts.saturating_add(1);
             lookup.next_attempt = now + TEXT_LOOKUP_RETRY;
-            let source = lookup.source.clone();
+            let mut source = lookup.source.clone();
             let after_unix_ms = lookup.after_unix_ms;
             let event_tx = self.event_tx.clone();
             let thread_entry_id = entry_id.clone();
             let spawned = crate::thread_spawn::spawn_named("herdr-prompt-log-text", move || {
-                let page = read_owner_prompts(&source, after_unix_ms);
+                let page = read_owner_prompts(&mut source, after_unix_ms);
                 let resolved = AppEvent::PromptLogTextResolved {
                     entry_id: thread_entry_id,
                     page,
@@ -367,7 +367,11 @@ impl App {
 
 /// Read the newest transcript entries on a worker thread and keep the owner
 /// prompts stamped at or after `after_unix_ms`.
-fn read_owner_prompts(source: &TranscriptSource, after_unix_ms: u64) -> Option<PromptLogTextPage> {
+fn read_owner_prompts(
+    source: &mut TranscriptSource,
+    after_unix_ms: u64,
+) -> Option<PromptLogTextPage> {
+    source.follow_moved_omp_file();
     let request = PageRequest {
         limit: Some(TEXT_LOOKUP_PAGE_ENTRIES),
         brokered_prompts: source.brokered_prompts.clone(),
@@ -477,6 +481,31 @@ mod tests {
         app.state.workspaces = vec![workspace];
         app.state.ensure_test_terminals();
         (app, event_hub)
+    }
+
+    #[test]
+    fn owner_prompts_are_found_after_the_omp_session_file_moved() {
+        let mut session = crate::agent_transcript::tests::Fixture::in_agent_dir("prompt-log-moved");
+        session.user("hello");
+        let old_path = session.path.clone();
+        let new_dir = old_path
+            .parent()
+            .and_then(std::path::Path::parent)
+            .unwrap()
+            .join("--tmp-prompt-log-moved--");
+        std::fs::create_dir_all(&new_dir).unwrap();
+        std::fs::rename(&old_path, new_dir.join(old_path.file_name().unwrap())).unwrap();
+
+        let mut source = TranscriptSource {
+            kind: TranscriptKind::Omp { path: old_path },
+            agent: "omp".into(),
+            pane_id: "w1:p1".into(),
+            brokered_prompts: Vec::new(),
+            compacting: None,
+        };
+        let page = read_owner_prompts(&mut source, 0).expect("moved chat is read");
+        assert_eq!(page.prompts.len(), 1);
+        assert_eq!(page.prompts[0].1, "hello");
     }
 
     fn prompt_log_events(event_hub: &crate::api::EventHub) -> Vec<u64> {

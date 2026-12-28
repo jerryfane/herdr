@@ -827,7 +827,9 @@ enum SessionStore {
 
 fn session_store(agent: &AgentInfo) -> Option<SessionStore> {
     if let Some(path) = omp_session_path(agent) {
-        return Some(SessionStore::Omp(path));
+        return Some(SessionStore::Omp(
+            crate::agent_transcript::omp_path::resolve_omp_session_path_or_original(&path),
+        ));
     }
     agy_session_db(agent).map(SessionStore::Agy)
 }
