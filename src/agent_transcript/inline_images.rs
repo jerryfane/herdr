@@ -1627,6 +1627,11 @@ Must ignore everything below:
                 format!("{}>", "<img src=".repeat(22_500)),
                 vec![],
             ),
+            (
+                "nested_list_markers",
+                format!("{}![a](/tmp/a.png)", "- ".repeat(100_000)),
+                vec![PathBuf::from("/tmp/a.png")],
+            ),
         ];
         for (name, input, expected) in cases {
             assert!(input.len() >= 198_000, "{name} len={}", input.len());
