@@ -22,7 +22,7 @@ use super::external::ExternalFormat;
 use super::file_identity::{ctime_of_metadata, FileIdentity, UnixTimestamp};
 use super::inline_images::{
     count_byte_run, find_closing_backtick_run, is_escaped, normalize_local_image_path,
-    starts_with_ascii_case_insensitive, BlockKind, Blocks,
+    starts_with_ascii_case_insensitive, uri_autolink, BlockKind, Blocks,
 };
 use super::TranscriptError;
 
@@ -1127,24 +1127,14 @@ fn parse_markdown_link_or_image(
     Some((label, dest.to_owned(), k + 1))
 }
 
-/// Parse `<img src="...">` or `<a href="...">` starting at `<`.
+/// Parse a URI autolink, `<img src="...">` or `<a href="...">` starting at `<`.
 fn parse_html_file_tag(markdown: &str, start: usize) -> Option<(Option<ExtractedMention>, usize)> {
     let bytes = markdown.as_bytes();
     let rest = &bytes[start..];
-    if rest
-        .get(..8)
-        .is_some_and(|s| s.eq_ignore_ascii_case(b"<file://"))
-    {
-        let end = 1 + rest[1..]
-            .iter()
-            .take(MAX_DEST_LEN + 1)
-            .position(|&b| b.is_ascii_whitespace() || matches!(b, b'<' | b'>'))?;
-        if rest[end] != b'>' {
-            return None;
-        }
-        let mention = normalize_link_dest(&markdown[start + 1..start + end], true)
+    if let Some(len) = uri_autolink(rest) {
+        let mention = normalize_link_dest(&markdown[start + 1..start + len - 1], true)
             .map(|path| ExtractedMention { path, title: None });
-        return Some((mention, start + end + 1));
+        return Some((mention, start + len));
     }
     let (attr_name, tag_prefix_len) = if rest.len() > 5
         && rest[..4].eq_ignore_ascii_case(b"<img")
@@ -2035,8 +2025,23 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// The same block rules as for pictures: an HTML block has tags but no
-    /// Markdown, and nothing in one block hides or joins text of the next.
+    #[test]
+    fn literal_openers_do_not_hide_files() {
+        for text in [
+            "<https://example.test/Rubik's_Cube> has [report](/tmp/report.pdf) and <https://example.test/Rubik's_Cube>",
+            "Runs when i <n, output /tmp/report.pdf -> done",
+            "Set the page <title> from config.\n\nSee [report](/tmp/report.pdf)",
+            "Removed the <?php opener.\n\nSee [report](/tmp/report.pdf)",
+            "Removed the <script> tag. See [report](/tmp/report.pdf)",
+            "Removed <![CDATA[ here. See [report](/tmp/report.pdf)",
+            "Ignore <?php /tmp/no.pdf ?> but show [report](/tmp/report.pdf)",
+        ] {
+            let mentions = extract_reply_file_mentions(text);
+            let paths: Vec<_> = mentions.iter().map(|m| m.path.as_path()).collect();
+            assert_eq!(paths, [Path::new("/tmp/report.pdf")], "{text}");
+        }
+    }
+
     #[test]
     fn file_autolinks_are_not_tags_and_attributes_are_not_mentions() {
         let mentions = extract_reply_file_mentions(
@@ -2049,6 +2054,8 @@ mod tests {
         );
     }
 
+    /// The same block rules as for pictures: an HTML block has tags but no
+    /// Markdown, and nothing in one block hides or joins text of the next.
     #[test]
     fn mentions_follow_html_blocks() {
         let paths = |reply: &str| -> Vec<String> {

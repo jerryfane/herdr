@@ -3793,12 +3793,22 @@ mod tests {
             hides(r#"| Password | "mock1\|mock2" | ready |"#, &[r"mock1\|mock2"]),
             hides("API key (new): https://example.test/shortdemo", &["https://example.test/shortdemo"]),
             hides("pwd=hunter2", &["hunter2"]),
+            hides("db_pwd=/mock/secret", &["/mock/secret"]),
+            hides("pwd=/mockSecret345", &["/mockSecret345"]),
+            hides("https://example.test/?pwd=/mock/secret&other=value", &["/mock/secret"]),
+            hides(r#"pwd: "/mock/secret""#, &["/mock/secret"]),
+            hides("password=/mock/secret", &["/mock/secret"]),
+            hides(&format!(r#"curl -H "Authorization: Digest username=\"mock\", realm=\"Internal, response=ordinary\", response=\"{commit}\"" https://example.test/"#), &[&commit]),
+            hides(&format!(r#"Authorization: Digest realm=\"a\\\", response=fake\", response=\"{commit}\""#), &[&commit]),
             hides(r#"Authorization: Digest realm="mock", response="abc-def-123""#, &["abc-def-123"]),
             hides(&format!(r#"Authorization: Digest realm="Internal, response=ordinary", response="{commit}""#), &[&commit]),
             hides(&format!(r#"Authorization: Digest realm="a\", response=fake", opaque=a==, Response = "{commit}""#), &[&commit]),
         ];
         let kept = [
             // Reasons behind a label.
+            "command failed, pwd: /home/mock/project".to_owned(),
+            "Build failed (PWD=/home/mock/project)".to_owned(),
+            r"Build failed (PWD=C:\mock\project)".to_owned(),
             "401 invalid x-api-key".to_owned(),
             "Failed to refresh token: 401 Unauthorized: Your refresh token has already been used"
                 .to_owned(),

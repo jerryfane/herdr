@@ -132,24 +132,29 @@ static SCHEME_RE: LazyLock<Regex> = LazyLock::new(|| {
 /// Digest authenticates with the response parameter, not the first word of the header.
 fn digest_response(params: &str) -> Option<usize> {
     let mut field = 0;
-    let mut quoted = false;
-    let mut escaped = false;
+    let mut quote_level = None;
+    let mut slashes = 0;
     for (i, b) in params.bytes().enumerate() {
-        if escaped {
-            escaped = false;
-        } else if quoted && b == b'\\' {
-            escaped = true;
-        } else if b == b'"' {
-            quoted = !quoted;
-        } else if !quoted && b == b',' {
+        if b == b'\\' {
+            slashes += 1;
+            continue;
+        }
+        if b == b'"' {
+            match quote_level {
+                None => quote_level = Some(slashes),
+                Some(level) if closes_quote(slashes, level) => quote_level = None,
+                _ => {}
+            }
+        } else if quote_level.is_none() && b == b',' {
             field = i + 1;
-        } else if !quoted && b == b'=' {
+        } else if quote_level.is_none() && b == b'=' {
             if field <= i && params[field..i].trim().eq_ignore_ascii_case("response") {
                 return Some(params.len() - params[i + 1..].trim_start().len());
             }
             // Only the first '=' in a parameter separates its name from its value.
             field = params.len();
         }
+        slashes = 0;
     }
     None
 }
@@ -341,6 +346,26 @@ fn hide_labelled(text: Cow<'_, str>) -> Cow<'_, str> {
         if !explicit && (in_judged || (!scheme && LINK_RE.is_match(found))) {
             return None;
         }
+        // PWD can also name a working directory in diagnostics. Don't
+        // exempt query parameters, quoted credentials or compound names.
+        if same_line
+            && !value.has_scheme
+            && value.quote.is_none()
+            && label
+                .name("name")
+                .is_some_and(|name| name.as_str().eq_ignore_ascii_case("pwd"))
+            && text[..label.get_match().start()]
+                .chars()
+                .next_back()
+                .is_none_or(|c| c.is_whitespace() || c == '(')
+            && !found.contains(['=', '&', '?'])
+            && (found
+                .strip_prefix('/')
+                .is_some_and(|path| path.contains('/') || !mixes_letters_and_digits(path))
+                || matches!(found.as_bytes(), [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic()))
+        {
+            return None;
+        }
         let reason = is("failed") && same_line && (more_words || !mixes_letters_and_digits(found));
         if is_secret(label, found, &value, explicit, reason, rest) {
             return Some((found.len(), "[redacted]".into()));
@@ -527,6 +552,10 @@ fn value_behind(text: &str, label: &Captures, copied: usize) -> Option<Value> {
     }
 }
 
+fn closes_quote(backslashes: usize, level: usize) -> bool {
+    backslashes < level || backslashes % (2 * (level + 1)) == level
+}
+
 /// The length of a text in quotes up to its closing quote or the end of the line. `level`
 /// backslashes stand in front of the opening quote, so in front of the closing one too;
 /// a quote with another number of them belongs to the text.
@@ -543,9 +572,7 @@ fn quoted_len(content: &str, quote: u8, level: usize, csv: bool) -> usize {
                 // Both copies of an escaped JSON quote belong to the CSV field.
                 continue;
             }
-            _ if byte == quote
-                && (backslashes < level || backslashes % (2 * (level + 1)) == level) =>
-            {
+            _ if byte == quote && closes_quote(backslashes, level) => {
                 return at - backslashes.min(level);
             }
             _ => backslashes = 0,

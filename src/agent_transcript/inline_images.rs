@@ -695,7 +695,8 @@ pub(super) struct Blocks {
     empty_item: bool,
     /// Raw HTML can outlive a blank line that ends a Markdown HTML block.
     html_text: Option<HtmlText>,
-    missing_comment_end: bool,
+    /// Don't rescan the paragraph for a delimiter known to be absent.
+    missing_ends: [bool; 3 + RAW_TEXT_TAGS.len()],
 }
 
 impl Blocks {
@@ -705,7 +706,7 @@ impl Blocks {
     pub(super) fn enter(&mut self, bytes: &[u8], start: usize, end: &mut usize) -> BlockKind {
         let line_end = next_line_end(bytes, start);
         *end = advance_past_newline(bytes, line_end);
-        self.missing_comment_end = false;
+        self.missing_ends.fill(false);
         let line = &bytes[start..line_end];
         let (mut line, depth) = Line::enter(line, &self.open);
         let inside = depth == self.open.depth();
@@ -769,8 +770,29 @@ impl Blocks {
         kind
     }
 
+    fn skip_raw_text(
+        &mut self,
+        text: &[u8],
+        start: usize,
+        in_html: bool,
+        open: HtmlText,
+        index: usize,
+    ) -> usize {
+        if !self.missing_ends[index] {
+            if let Some(len) = open.end(&text[start..]) {
+                return start + len;
+            }
+            if in_html {
+                self.html_text = Some(open);
+                return text.len();
+            }
+            self.missing_ends[index] = true;
+        }
+        start
+    }
+
     /// Skip non-element HTML text in both picture and file extraction. Only
-    /// raw HTML can open a comment that continues beyond this paragraph.
+    /// raw HTML blocks can open a span that continues beyond this paragraph.
     pub(super) fn skip_html_text(
         &mut self,
         text: &[u8],
@@ -792,65 +814,72 @@ impl Blocks {
         }
         let rest = &text[i..];
         if rest.starts_with(b"<!--") {
-            if !self.missing_comment_end {
-                // `<!-->` is a whole comment.
-                if let Some(rel) = find_subslice(&rest[2..], b"-->") {
-                    return Some(i + 2 + rel + 3);
-                }
-                if in_html {
-                    self.html_text = Some(HtmlText::Delimited(b"-->"));
-                    return Some(text.len());
-                }
-                self.missing_comment_end = true;
-            }
-            return Some(i + 4);
+            // `<!-->` is a whole comment.
+            return Some(self.skip_raw_text(text, i + 2, in_html, HtmlText::Delimited(b"-->"), 0));
         }
-        if rest.starts_with(b"<?") || rest.starts_with(b"<![CDATA[") {
-            let (start, end): (_, &[u8]) = if rest[1] == b'?' {
-                (2, b"?>")
-            } else {
-                (9, b"]]>")
-            };
-            self.html_text = Some(HtmlText::Delimited(end));
-            return Some(i + start);
+        if rest.starts_with(b"<?") {
+            return Some(self.skip_raw_text(text, i + 2, in_html, HtmlText::Delimited(b"?>"), 1));
         }
-        // The file extractor consumes local URI autolinks, not tags named "file:".
-        if include_links
-            && rest
-                .get(..8)
-                .is_some_and(|s| s.eq_ignore_ascii_case(b"<file://"))
-        {
-            return None;
+        if rest.starts_with(b"<![CDATA[") {
+            return Some(self.skip_raw_text(text, i + 9, in_html, HtmlText::Delimited(b"]]>"), 2));
         }
         if !rest.get(1).is_some_and(u8::is_ascii_alphabetic) {
             return None;
         }
-        let name_end = 1 + rest[1..]
+        // The file extractor handles autolink destinations itself.
+        if !include_links && !in_html {
+            if let Some(len) = uri_autolink(rest) {
+                return Some(i + len);
+            }
+        }
+        let len = HTML_TAG_RE
+            .find(&rest[..rest.len().min(MAX_HTML_TAG_BYTES)])?
+            .end();
+        let name_end = 1 + rest[1..len]
             .iter()
-            .position(|b| b.is_ascii_whitespace() || matches!(b, b'/' | b'>' | b'<'))?;
+            .position(|b| b.is_ascii_whitespace() || matches!(b, b'/' | b'>'))?;
         let name = &rest[1..name_end];
         if name.eq_ignore_ascii_case(b"img") || (include_links && name.eq_ignore_ascii_case(b"a")) {
             return None;
         }
-        let len = tag_end(rest, name_end)?;
-        // Unlike <pre>, these elements hold text, not child tags.
-        const RAW: &[&[u8]] = &[
-            b"script",
-            b"style",
-            b"textarea",
-            b"title",
-            b"iframe",
-            b"xmp",
-            b"noembed",
-            b"noframes",
-        ];
-        if rest[name_end] != b'/' {
-            if let Some(&tag) = RAW.iter().find(|tag| name.eq_ignore_ascii_case(tag)) {
-                self.html_text = Some(HtmlText::Element(tag));
+        if !rest[..len].ends_with(b"/>") {
+            if let Some((index, &tag)) = RAW_TEXT_TAGS
+                .iter()
+                .enumerate()
+                .find(|(_, tag)| name.eq_ignore_ascii_case(tag))
+            {
+                return Some(self.skip_raw_text(
+                    text,
+                    i + len,
+                    in_html,
+                    HtmlText::Element(tag),
+                    3 + index,
+                ));
             }
         }
         Some(i + len)
     }
+}
+
+// Unlike <pre>, these elements hold text, not child tags.
+const RAW_TEXT_TAGS: &[&[u8]] = &[
+    b"script",
+    b"style",
+    b"textarea",
+    b"title",
+    b"iframe",
+    b"xmp",
+    b"noembed",
+    b"noframes",
+];
+
+/// CommonMark URI autolinks can contain quotes, but not spaces or angle brackets.
+pub(super) fn uri_autolink(rest: &[u8]) -> Option<usize> {
+    static URI: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?-u)^<[a-zA-Z][a-zA-Z0-9+.-]{1,31}:[^\x00-\x20<>]*>")
+            .expect("static URI autolink regex is valid")
+    });
+    URI.find(rest).map(|link| link.end())
 }
 
 enum HtmlText {
@@ -1096,19 +1125,18 @@ static HTML_BLOCK_TAG_RE: LazyLock<Regex> = LazyLock::new(|| {
     .expect("static HTML block tag regex is valid")
 });
 
-/// A line with one whole tag of any other name and nothing else, which starts
-/// an HTML block except right after paragraph text (start condition 7).
-static HTML_TAG_LINE_RE: LazyLock<Regex> = LazyLock::new(|| {
+/// A complete tag, shared by inline parsing and HTML block start condition 7.
+static HTML_TAG_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r#"(?xi-u)^<(?:
-            /[a-z][a-z0-9-]*[\x20\t]*
+            /[a-z][a-z0-9-]*[\x20\t\r\n]*
             |[a-z][a-z0-9-]*
-             (?:[\x20\t]+[a-z_:][a-z0-9_.:-]*
-                (?:[\x20\t]*=[\x20\t]*(?:[^\x20\t"'=<>`]+|'[^']*'|"[^"]*"))?)*
-             [\x20\t]*/?
-        )>[\x20\t]*$"#,
+             (?:[\x20\t\r\n]+[a-z_:][a-z0-9_.:-]*
+                (?:[\x20\t\r\n]*=[\x20\t\r\n]*(?:[^\x20\t\r\n"'=<>`]+|'[^']*'|"[^"]*"))?)*
+             [\x20\t\r\n]*/?
+        )>"#,
     )
-    .expect("static HTML tag line regex is valid")
+    .expect("static HTML tag regex is valid")
 });
 
 /// An open HTML block.
@@ -1141,8 +1169,11 @@ impl HtmlBlock {
         }) {
             return None;
         }
-        (HTML_BLOCK_TAG_RE.is_match(text) || HTML_TAG_LINE_RE.is_match(text))
-            .then_some(Self::ToBlankLine)
+        (HTML_BLOCK_TAG_RE.is_match(text)
+            || HTML_TAG_RE
+                .find(text)
+                .is_some_and(|tag| skip_blanks(&text[tag.end()..]).is_empty()))
+        .then_some(Self::ToBlankLine)
     }
 
     fn interrupts_paragraph(text: &[u8]) -> bool {
@@ -1880,6 +1911,27 @@ Must ignore everything below:
             assert!(
                 extract_local_image_paths(markdown).is_empty(),
                 "{markdown:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn literal_openers_do_not_hide_pictures() {
+        for prefix in [
+            "<https://example.test/Rubik's_Cube> has ",
+            "Runs when i <n, output ",
+            "Removed the <?php opener.\n\n",
+            "Set the <title> from config.\n\n",
+            "Removed the <script> tag. ",
+            "Removed <![CDATA[ here. ",
+            "Hide <title><img src='/tmp/no.png'></title> but show ",
+        ] {
+            let text =
+                format!("{prefix}![plot](/tmp/plot.png) -> <https://example.test/Rubik's_Cube>");
+            assert_eq!(
+                extract_local_image_paths(&text),
+                [PathBuf::from("/tmp/plot.png")],
+                "{text}"
             );
         }
     }
