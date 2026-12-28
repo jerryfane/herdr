@@ -21,8 +21,8 @@ use crate::api::schema::{AgentFileItem, AgentFileKind};
 use super::external::ExternalFormat;
 use super::file_identity::{ctime_of_metadata, FileIdentity, UnixTimestamp};
 use super::inline_images::{
-    advance_past_newline, count_byte_run, find_closing_backtick_run, find_subslice, is_escaped,
-    next_line_end, normalize_local_image_path, starts_with_ascii_case_insensitive, Blocks,
+    count_byte_run, find_closing_backtick_run, find_subslice, is_escaped,
+    normalize_local_image_path, starts_with_ascii_case_insensitive, BlockKind, Blocks,
 };
 use super::TranscriptError;
 
@@ -767,31 +767,32 @@ pub(crate) fn extract_reply_file_mentions(markdown: &str) -> Vec<ExtractedMentio
     let mut i = 0;
 
     let mut blocks = Blocks::default();
-    // The end of the paragraph that the two memos below are about.
-    let mut paragraph_end = 0;
+    // Where the block of text that is being read ends. No mention leaves it, and
+    // the state below is about it.
+    let mut text_end = 0;
+    let mut in_html = false;
     let mut missing_tick_runs: u64 = 0;
     let mut missing_long_ticks: Vec<usize> = Vec::new();
     let mut missing_comment_end = false;
 
     while i < len {
-        let at_line_start = i == 0 || bytes[i - 1] == b'\n';
-        if at_line_start {
-            let line_end = next_line_end(bytes, i);
-            if !blocks.enter_line(&bytes[i..line_end]) {
-                i = advance_past_newline(bytes, line_end);
+        if i == text_end {
+            let kind = blocks.enter(bytes, i, &mut text_end);
+            if kind == BlockKind::NoText {
+                i = text_end;
                 continue;
             }
+            in_html = kind == BlockKind::Html;
+            missing_tick_runs = 0;
+            missing_long_ticks.clear();
+            missing_comment_end = false;
         }
 
+        let text = &markdown[..text_end];
         match bytes[i] {
-            b'`' => {
+            b'`' if !in_html => {
                 let run_len = count_byte_run(bytes, i, b'`');
                 let after_open = i + run_len;
-                if paragraph_end < after_open {
-                    paragraph_end = blocks.paragraph_end(bytes, after_open);
-                    missing_tick_runs = 0;
-                    missing_long_ticks.clear();
-                }
                 let cached_miss = if run_len < 64 {
                     (missing_tick_runs & (1u64 << run_len)) != 0
                 } else {
@@ -799,7 +800,7 @@ pub(crate) fn extract_reply_file_mentions(markdown: &str) -> Vec<ExtractedMentio
                 };
                 if !cached_miss {
                     if let Some(close_end) =
-                        find_closing_backtick_run(&bytes[..paragraph_end], after_open, run_len)
+                        find_closing_backtick_run(text.as_bytes(), after_open, run_len)
                     {
                         let inner = &markdown[after_open..close_end - run_len];
                         if let Some(path) = extract_single_code_span_path(inner) {
@@ -816,8 +817,8 @@ pub(crate) fn extract_reply_file_mentions(markdown: &str) -> Vec<ExtractedMentio
                 }
                 i = after_open;
             }
-            b'!' if i + 1 < len && bytes[i + 1] == b'[' && !is_escaped(bytes, i) => {
-                if let Some((label, dest, next)) = parse_markdown_link_or_image(markdown, i + 1) {
+            b'!' if !in_html && bytes[i + 1..].starts_with(b"[") && !is_escaped(bytes, i) => {
+                if let Some((label, dest, next)) = parse_markdown_link_or_image(text, i + 1) {
                     if let Some(path) = normalize_link_dest(&dest, false) {
                         let title = clean_label_title(&label, &path);
                         out.push(ExtractedMention { path, title });
@@ -827,8 +828,8 @@ pub(crate) fn extract_reply_file_mentions(markdown: &str) -> Vec<ExtractedMentio
                 }
                 i += 1;
             }
-            b'[' if !is_escaped(bytes, i) => {
-                if let Some((label, dest, next)) = parse_markdown_link_or_image(markdown, i) {
+            b'[' if !in_html && !is_escaped(bytes, i) => {
+                if let Some((label, dest, next)) = parse_markdown_link_or_image(text, i) {
                     if let Some(path) = normalize_link_dest(&dest, true) {
                         let title = clean_label_title(&label, &path);
                         out.push(ExtractedMention { path, title });
@@ -838,11 +839,17 @@ pub(crate) fn extract_reply_file_mentions(markdown: &str) -> Vec<ExtractedMentio
                 }
                 i += 1;
             }
-            b'<' if !is_escaped(bytes, i) => {
+            b'<' if in_html || !is_escaped(bytes, i) => {
                 if bytes[i..].starts_with(b"<!--") {
                     if !missing_comment_end {
-                        if let Some(rel) = find_subslice(&bytes[i + 4..], b"-->") {
-                            i = i + 4 + rel + 3;
+                        // `<!-->` is a whole comment.
+                        if let Some(rel) = find_subslice(&text.as_bytes()[i + 2..], b"-->") {
+                            i = i + 2 + rel + 3;
+                            continue;
+                        }
+                        if in_html {
+                            // The rest of the HTML block is in the comment.
+                            i = text_end;
                             continue;
                         }
                         missing_comment_end = true;
@@ -850,7 +857,7 @@ pub(crate) fn extract_reply_file_mentions(markdown: &str) -> Vec<ExtractedMentio
                     i += 4;
                     continue;
                 }
-                if let Some((raw_dest, raw_alt, next)) = parse_html_file_tag(markdown, i) {
+                if let Some((raw_dest, raw_alt, next)) = parse_html_file_tag(text, i) {
                     if let Some(path) = normalize_link_dest(&raw_dest, true) {
                         let title = raw_alt.and_then(|alt| clean_label_title(&alt, &path));
                         out.push(ExtractedMention { path, title });
@@ -865,7 +872,7 @@ pub(crate) fn extract_reply_file_mentions(markdown: &str) -> Vec<ExtractedMentio
                     && markdown[i..].len() > 7
                     && starts_with_ascii_case_insensitive(&markdown[i..], "file://") =>
             {
-                let end = scan_bare_token_end(bytes, i);
+                let end = scan_bare_token_end(text.as_bytes(), i);
                 let token = strip_trailing_punctuation(&markdown[i..end]);
                 if let Some(path) = normalize_link_dest(token, true) {
                     out.push(ExtractedMention { path, title: None });
@@ -873,7 +880,7 @@ pub(crate) fn extract_reply_file_mentions(markdown: &str) -> Vec<ExtractedMentio
                 i = end.max(i + 1);
             }
             b'/' if is_bare_path_boundary(bytes, i) => {
-                let end = scan_bare_token_end(bytes, i);
+                let end = scan_bare_token_end(text.as_bytes(), i);
                 let token = strip_trailing_punctuation(&markdown[i..end]);
                 if let Some(path) = normalize_bare_path(token) {
                     out.push(ExtractedMention { path, title: None });
@@ -2021,6 +2028,36 @@ mod tests {
             .1
             .contains("/tmp/r2-f5-fresh-only.txt"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The same block rules as for pictures: an HTML block has tags but no
+    /// Markdown, and nothing in one block hides or joins text of the next.
+    #[test]
+    fn mentions_follow_html_blocks() {
+        let paths = |reply: &str| -> Vec<String> {
+            extract_reply_file_mentions(reply)
+                .into_iter()
+                .map(|mention| mention.path.to_string_lossy().into_owned())
+                .collect()
+        };
+        assert_eq!(
+            paths(
+                "<div>\n[no](/w/no) <a href=\"/w/tag.pdf\">yes</a>\n</div>\n\n[yes](/w/after.md)"
+            ),
+            ["/w/tag.pdf", "/w/after.md"]
+        );
+        assert_eq!(
+            paths("Text <!-- open\n\n[report](/w/report.pdf)"),
+            ["/w/report.pdf"]
+        );
+        assert_eq!(
+            paths("<!-- [no](/w/no.md)\n\n[no](/w/no2.md) -->\n[yes](/w/yes.md)"),
+            ["/w/yes.md"]
+        );
+        assert_eq!(
+            paths("- [open\n- item](/w/no) [yes](/w/yes.md)"),
+            ["/w/yes.md"]
+        );
     }
 
     #[test]
