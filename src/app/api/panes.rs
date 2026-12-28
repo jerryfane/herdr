@@ -3777,6 +3777,21 @@ mod tests {
             hides("password: correct horse battery", &["correct"]),
             hides("Access token: hunter2 was refused", &["hunter2"]),
             hides("Failed to refresh access token: E401", &["E401"]),
+            // Literal contents take precedence over prose, Markdown and nested labels.
+            hides(r#""access token": "RSA-2048""#, &["RSA-2048"]),
+            hides("Authorization: Bearer ed25519", &["ed25519"]),
+            hides(r#"password="==>=>>==""#, &["==>=>>=="]),
+            hides("password = `*** hunter2`", &["*** hunter2"]),
+            hides("password: `hunter2`s are not allowed", &["hunter2"]),
+            hides("password: ``a`b``s", &["a`b"]),
+            hides("Password:\n```json5\nhunter2\n```", &["hunter2"]),
+            hides(r#"password="demo password:" keep this sentence"#, &["demo password:"]),
+            hides(r#""{""password"":""  hunter2""}""#, &["  hunter2"]),
+            hides(r#""{""password"":""a\""b""}""#, &[r#"a\""b"#]),
+            hides("| Password | hunter2|enabled |", &["hunter2"]),
+            hides("API key (new): https://example.test/shortdemo", &["https://example.test/shortdemo"]),
+            hides("pwd=hunter2", &["hunter2"]),
+            hides(r#"Authorization: Digest realm="mock", response="abc-def-123""#, &["abc-def-123"]),
         ];
         let kept = [
             // Reasons behind a label.
@@ -3793,6 +3808,11 @@ mod tests {
             "Failed to refresh access token: sign-in-required".to_owned(),
             "Failed to refresh access token: OpenAIError".to_owned(),
             "Failed to load the private key: PKCS#8 parsing error".to_owned(),
+            "Failed to read the private key: ASN.1 parsing error".to_owned(),
+            "Failed to refresh token: AADSTS70008: expired".to_owned(),
+            r#"let password = "".to_owned();"#.to_owned(),
+            r#"const password="";start();"#.to_owned(),
+            "| Password | | abc123 | ready |".to_owned(),
             "Error refreshing OAuth access token: http2 stream error".to_owned(),
             r#"Unrecognized key: "strict""#.to_owned(),
             r#"Unexpected token: "line 12 of the file""#.to_owned(),
