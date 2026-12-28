@@ -6,9 +6,9 @@
 //! Homes can share the script as well, with or without the settings. The script
 //! lists the homes that installed it, so that only the last one to leave
 //! deletes it. Scripts of older versions have no list. Installing over one
-//! starts a list that says so, and a home that only links to such a script does
-//! not delete it. The home it lies in does: nothing on disk tells whether other
-//! homes link to an old script, and nearly always none does.
+//! starts a list that says so. Even the home holding that script cannot tell
+//! whether another older home links to it. Remove the settings, but leave the
+//! file with instructions for finishing the cleanup.
 
 use std::collections::HashSet;
 use std::fs;
@@ -152,14 +152,13 @@ pub(crate) fn uninstall_script(
         .into_iter()
         .filter(|file| owned.contains(file) && !used.contains(file))
         .collect();
-    let homes_unknown = outside.is_some() && incomplete;
 
     let keep = |reason: String| -> io::Result<ScriptRemoval> {
         let script = outside.unwrap_or_else(|| hook_path.to_path_buf());
         forget_home(&script, dir, hook_path, keep_entry)?;
         Ok(ScriptRemoval::Kept { script, reason })
     };
-    if homes_unknown && !unused.is_empty() {
+    if incomplete && !unused.is_empty() {
         let files: Vec<String> = unused.iter().map(|f| f.display().to_string()).collect();
         return keep(format!(
             "an older herdr did not list the config homes that share it and another one may use it; if none does, delete {}",
