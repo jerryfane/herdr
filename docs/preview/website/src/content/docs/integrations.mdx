@@ -59,6 +59,8 @@ Herdr saves integration configs atomically on Linux/macOS and for new files; exi
 
 Every integration tells Herdr which session the agent is in, so Herdr can resume it after a server restart. Turn this off with `[session] resume_agents_on_restore = false`.
 
+The Claude Code, Codex, OMP, Pi, and Antigravity CLI integrations also pass a short reply-formatting hint at session start for panes hosted by Herdr so replies render cleanly in HerdrUp (plain words, `:::chart` blocks, and absolute paths). Turn this off with `[session] agent_reply_hint = false`. Sessions outside Herdr and headless helper runs never receive the hint.
+
 The Pi, OMP, Kimi Code CLI, OpenCode, Kilo Code CLI, and MastraCode integrations also report the agent's state. While they report, Herdr uses them instead of reading the screen. The others leave state to screen detection.
 
 Native session restore requires current Herdr integrations: Pi integration version `2`, OMP version `10`, Claude Code version `6`, Codex version `5`, GitHub Copilot CLI version `2`, Devin CLI version `2`, Droid version `2`, Kimi Code CLI version `3`, Qoder CLI version `2`, Qwen Code version `1`, Letta Code version `1`, Cursor Agent CLI version `1`, Grok CLI version `2`, OpenCode version `5`, Kilo Code CLI version `1`, Hermes Agent version `5`, MastraCode version `1`, or Antigravity CLI version `1`. Check installed versions with `herdr integration status`.
@@ -114,6 +116,8 @@ The hook reports Claude Code session identity to the local Herdr socket on sessi
 Claude integration v10 matches only the documented `SessionStart` sources: `startup`, `resume`, `clear`, `compact`, and `fork`. This prevents Grok's `new` and `load` events from launching the imported Herdr Claude hook, without disabling unrelated Claude-compatible hooks. Reinstall the Claude integration after upgrading to migrate the previous wildcard matcher. New Claude source values require an integration update.
 
 Herdr uses `~/.claude` by default, or `CLAUDE_CONFIG_DIR` when set. The Claude config directory must already exist. Install writes `hooks/herdr-agent-state.sh` and updates `settings.json` with Herdr hook entries. Uninstall removes the matching hook entries and deletes the hook script.
+
+Every Claude account has its own config directory and needs the integration there. Herdr installs it when you add an account. For an existing account, run `CLAUDE_CONFIG_DIR=<config_dir> herdr integration install claude`, then start its agents again; without it they cannot be restarted from Herdr. Accounts that share one `settings.json` need it only once: installing it again from another account moves the hook there instead of adding a second one. Uninstalling it from that account gives the hook back to an account that still has it installed.
 
 ## Codex
 
