@@ -1066,7 +1066,11 @@ fn find_text_end(bytes: &[u8], mut end: usize, mut goes_on: impl FnMut(&[u8]) ->
 
 /// The end of the next run of exactly `target_len` backticks. `bytes` ends with
 /// the paragraph.
-fn find_closing_backtick_run(bytes: &[u8], mut i: usize, target_len: usize) -> Option<usize> {
+pub(super) fn find_closing_backtick_run(
+    bytes: &[u8],
+    mut i: usize,
+    target_len: usize,
+) -> Option<usize> {
     while i < bytes.len() {
         if bytes[i] != b'`' {
             i += 1;
@@ -1081,7 +1085,7 @@ fn find_closing_backtick_run(bytes: &[u8], mut i: usize, target_len: usize) -> O
     None
 }
 
-fn is_escaped(bytes: &[u8], pos: usize) -> bool {
+pub(super) fn is_escaped(bytes: &[u8], pos: usize) -> bool {
     let mut backslashes = 0usize;
     let mut idx = pos;
     while idx > 0 && bytes[idx - 1] == b'\\' {
