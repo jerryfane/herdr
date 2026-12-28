@@ -8,7 +8,10 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead as _, BufReader, Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
+
+static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 use serde::Deserialize;
 
@@ -450,6 +453,7 @@ pub(super) type SessionIndex = ScannedIndex<SessionRecords>;
 
 #[derive(Debug)]
 pub(super) struct SessionRecords {
+    pub(super) generation: u64,
     pub(super) session_id: Option<String>,
     pub(super) records: Vec<Record>,
     by_id: HashMap<Box<str>, u32>,
@@ -593,6 +597,7 @@ impl SessionIndex {
 impl SessionRecords {
     fn new(is_part: bool) -> Self {
         Self {
+            generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
             session_id: None,
             records: Vec::new(),
             by_id: HashMap::new(),

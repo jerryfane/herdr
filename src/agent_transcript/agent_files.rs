@@ -103,7 +103,7 @@ struct CachedOmpSession {
     session_id: String,
     archive_key: Option<(Option<[u8; 32]>, String)>,
     archived_mentions: Vec<RawMention>,
-    live_prefix: super::index::BranchPrefix,
+    live_prefix: super::LiveBranchPrefix,
     live_mentions: Vec<RawMention>,
     combined: Vec<RawMention>,
 }
@@ -264,7 +264,7 @@ fn cached_omp_mentions(path: &Path) -> Result<(String, Vec<RawMention>), Transcr
                 prev.archived_mentions,
             ),
             None => (
-                super::index::BranchPrefix::default(),
+                super::LiveBranchPrefix::default(),
                 Vec::new(),
                 None,
                 Vec::new(),
@@ -279,7 +279,7 @@ fn cached_omp_mentions(path: &Path) -> Result<(String, Vec<RawMention>), Transcr
     TRANSCRIPT_READ_COUNT.set(TRANSCRIPT_READ_COUNT.get() + 1);
     let delta = super::read_omp_assistant_replies_incremental(
         path,
-        prior_live_prefix,
+        &prior_live_prefix,
         reusable_archive_anchor,
     )?;
 
@@ -1958,5 +1958,307 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r2_f5_rewrite_same_record_numbers_does_not_return_stale_mentions() {
+        let dir = std::env::temp_dir().join(format!(
+            "herdr-r2-f5-rewrite-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let session_path = dir.join("sess-rewrite.jsonl");
+
+        // Initial file: 2 assistant replies (record numbers 0 and 1).
+        let v1 = concat!(
+            r#"{"type":"session","version":3,"id":"sess-rewrite","timestamp":"2026-12-28T01:00:00Z","cwd":"/tmp"}"#,
+            "\n",
+            r#"{"type":"message","id":"old-0","parentId":null,"timestamp":"2026-12-28T01:00:01Z","message":{"role":"assistant","content":[{"type":"text","text":"Old /tmp/r2-f5-old-0.txt"}],"stopReason":"stop","timestamp":1735347601000}}"#,
+            "\n",
+            r#"{"type":"message","id":"old-1","parentId":"old-0","timestamp":"2026-12-28T01:00:02Z","message":{"role":"assistant","content":[{"type":"text","text":"Old /tmp/r2-f5-old-1.txt"}],"stopReason":"stop","timestamp":1735347602000}}"#,
+            "\n",
+        );
+        fs::write(&session_path, v1).unwrap();
+        let first = list_files_for_omp(&session_path, None, &[], None, None, None).unwrap();
+        let first_paths: Vec<&str> = first.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(
+            first_paths,
+            vec!["/tmp/r2-f5-old-1.txt", "/tmp/r2-f5-old-0.txt"]
+        );
+
+        // Rewrite the file with completely different entries at the same record numbers 0, 1, plus 2.
+        let v2 = concat!(
+            r#"{"type":"session","version":3,"id":"sess-rewrite","timestamp":"2026-12-28T01:05:00Z","cwd":"/tmp"}"#,
+            "\n",
+            r#"{"type":"message","id":"new-0","parentId":null,"timestamp":"2026-12-28T01:05:01Z","message":{"role":"assistant","content":[{"type":"text","text":"New /tmp/r2-f5-new-0.txt"}],"stopReason":"stop","timestamp":1735347901000}}"#,
+            "\n",
+            r#"{"type":"message","id":"new-1","parentId":"new-0","timestamp":"2026-12-28T01:05:02Z","message":{"role":"assistant","content":[{"type":"text","text":"New /tmp/r2-f5-new-1.txt"}],"stopReason":"stop","timestamp":1735347902000}}"#,
+            "\n",
+            r#"{"type":"message","id":"new-2","parentId":"new-1","timestamp":"2026-12-28T01:05:03Z","message":{"role":"assistant","content":[{"type":"text","text":"New /tmp/r2-f5-new-2.txt"}],"stopReason":"stop","timestamp":1735347903000}}"#,
+            "\n",
+        );
+        fs::write(&session_path, v2).unwrap();
+
+        let second = list_files_for_omp(&session_path, None, &[], None, None, None).unwrap();
+        let second_paths: Vec<&str> = second.files.iter().map(|f| f.path.as_str()).collect();
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(
+            second_paths,
+            vec![
+                "/tmp/r2-f5-new-2.txt",
+                "/tmp/r2-f5-new-1.txt",
+                "/tmp/r2-f5-new-0.txt",
+            ],
+            "rewritten file with same record numbers must not keep stale mentions"
+        );
+    }
+
+    #[test]
+    fn r2_f5_stale_archive_anchor_between_locks_retries_cleanly() {
+        let dir = std::env::temp_dir().join(format!(
+            "herdr-r2-f5-stale-anchor-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let session_path = dir.join("sess-stale-anchor.jsonl");
+        let archive_dir = dir.join("sess-stale-anchor").join("archive");
+        fs::create_dir_all(&archive_dir).unwrap();
+
+        let arch = concat!(
+            r#"{"type":"session","version":3,"id":"sess-stale-anchor","timestamp":"2026-12-28T01:00:00Z","cwd":"/tmp"}"#,
+            "\n",
+            r#"{"type":"message","id":"arch-0","parentId":null,"timestamp":"2026-12-28T01:00:01Z","message":{"role":"assistant","content":[{"type":"text","text":"Arch /tmp/r2-f5-stale-arch.txt"}],"stopReason":"stop","timestamp":1735347601000}}"#,
+            "\n",
+        );
+        fs::write(archive_dir.join("part-0001.jsonl"), arch).unwrap();
+
+        let live_with_archive = concat!(
+            r#"{"type":"session","version":3,"id":"sess-stale-anchor","timestamp":"2026-12-28T01:01:00Z","cwd":"/tmp"}"#,
+            "\n",
+            r#"{"type":"custom","id":"seg1","parentId":null,"timestamp":"2026-12-28T01:01:00Z","customType":"session-archive-segment","data":{"part":1,"reparentedLinks":[{"entryId":"live-0","originalParentId":"arch-0"}]}}"#,
+            "\n",
+            r#"{"type":"message","id":"live-0","parentId":"seg1","timestamp":"2026-12-28T01:01:01Z","message":{"role":"assistant","content":[{"type":"text","text":"Live /tmp/r2-f5-stale-live0.txt"}],"stopReason":"stop","timestamp":1735347701000}}"#,
+            "\n",
+        );
+        fs::write(&session_path, live_with_archive).unwrap();
+
+        let rewrite_path = session_path.clone();
+        let mut fired = false;
+        let delta = super::super::read_omp_assistant_replies_incremental_with_hook(
+            &session_path,
+            &super::super::LiveBranchPrefix::default(),
+            None,
+            &mut || {
+                if !fired {
+                    fired = true;
+                    // Rewrite the live file completely between lock 1 and lock 2,
+                    // removing `seg1` and `live-0` so the old `from_rec` is stale.
+                    let replaced = concat!(
+                        r#"{"type":"session","version":3,"id":"sess-stale-anchor","timestamp":"2026-12-28T01:02:00Z","cwd":"/tmp"}"#,
+                        "\n",
+                        r#"{"type":"message","id":"fresh-0","parentId":null,"timestamp":"2026-12-28T01:02:01Z","message":{"role":"assistant","content":[{"type":"text","text":"Fresh /tmp/r2-f5-fresh-only.txt"}],"stopReason":"stop","timestamp":1735347801000}}"#,
+                        "\n",
+                    );
+                    fs::write(&rewrite_path, replaced).unwrap();
+                }
+            },
+        )
+        .expect("mismatch between locks must retry cleanly");
+
+        assert!(fired, "test hook must have fired before second lock");
+        assert!(delta.archive_anchor.is_none());
+        assert!(delta.archived_replies.is_none());
+        assert_eq!(delta.new_live_replies.len(), 1);
+        assert!(delta.new_live_replies[0]
+            .1
+            .contains("/tmp/r2-f5-fresh-only.txt"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r2_f5_random_differential_matches_fresh_read() {
+        use std::io::Write as _;
+
+        let base = std::env::temp_dir().join(format!(
+            "herdr-r2-f5-diff-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let sessions_root = base.join("sessions");
+        let mut dir_idx = 0usize;
+        let mut cur_dir = sessions_root.join(format!("--dir-{dir_idx}--"));
+        fs::create_dir_all(&cur_dir).unwrap();
+        let file_name = "2026-12-28T01-00-00-000Z_sess-diff.jsonl";
+        let mut cur_path = cur_dir.join(file_name);
+        let initial_path = cur_path.clone();
+
+        let header = r#"{"type":"session","version":3,"id":"sess-diff","timestamp":"2026-12-28T01:00:00Z","cwd":"/tmp"}"#;
+        let mut live_lines: Vec<(String, String)> = Vec::new(); // (id, json_line)
+        let mut archive_part_num: u32 = 0;
+        let mut next_id: u64 = 1;
+        let mut ts: u64 = 1_735_347_600_000;
+        let mut rng: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next_rand = || -> u64 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        let write_live = |path: &Path, lines: &[(String, String)]| {
+            let mut out = String::from(header);
+            out.push('\n');
+            for (_, line) in lines {
+                out.push_str(line);
+                out.push('\n');
+            }
+            fs::write(path, out).unwrap();
+        };
+        write_live(&cur_path, &live_lines);
+
+        for step in 0..240usize {
+            let op = next_rand() % 10;
+            ts += 1000;
+            match op {
+                0..=3 => {
+                    // Append assistant reply naming a file.
+                    let id = format!("a-{next_id}");
+                    next_id += 1;
+                    let parent = live_lines
+                        .last()
+                        .map(|(pid, _)| format!("\"{pid}\""))
+                        .unwrap_or_else(|| "null".to_string());
+                    let file_num = next_rand() % 12;
+                    let line = format!(
+                        r#"{{"type":"message","id":"{id}","parentId":{parent},"timestamp":"2026-12-28T01:00:00Z","message":{{"role":"assistant","content":[{{"type":"text","text":"Step {step} /tmp/r2-f5-diff-{file_num}.txt"}}],"stopReason":"stop","timestamp":{ts}}}}}"#
+                    );
+                    let mut f = fs::OpenOptions::new().append(true).open(&cur_path).unwrap();
+                    writeln!(f, "{line}").unwrap();
+                    live_lines.push((id, line));
+                }
+                4..=5 => {
+                    // Append user turn.
+                    let id = format!("u-{next_id}");
+                    next_id += 1;
+                    let parent = live_lines
+                        .last()
+                        .map(|(pid, _)| format!("\"{pid}\""))
+                        .unwrap_or_else(|| "null".to_string());
+                    let line = format!(
+                        r#"{{"type":"message","id":"{id}","parentId":{parent},"timestamp":"2026-12-28T01:00:00Z","message":{{"role":"user","content":"continue {step}","timestamp":{ts}}}}}"#
+                    );
+                    let mut f = fs::OpenOptions::new().append(true).open(&cur_path).unwrap();
+                    writeln!(f, "{line}").unwrap();
+                    live_lines.push((id, line));
+                }
+                6 if live_lines.len() >= 3 => {
+                    // Compaction + archive: move prefix into archive/part-NNNN.jsonl and rewrite live file.
+                    archive_part_num += 1;
+                    let split = live_lines.len() / 2;
+                    let archived_slice: Vec<(String, String)> = live_lines.drain(..split).collect();
+                    let last_archived_id = archived_slice.last().unwrap().0.clone();
+                    let first_kept_id = live_lines[0].0.clone();
+
+                    let arch_dir = cur_path.with_extension("").join("archive");
+                    fs::create_dir_all(&arch_dir).unwrap();
+                    let arch_path = arch_dir.join(format!("part-{archive_part_num:04}.jsonl"));
+                    write_live(&arch_path, &archived_slice);
+
+                    let seg_id = format!("seg-{archive_part_num}-{next_id}");
+                    next_id += 1;
+                    let seg_line = format!(
+                        r#"{{"type":"custom","id":"{seg_id}","parentId":null,"timestamp":"2026-12-28T01:00:00Z","customType":"session-archive-segment","data":{{"part":{archive_part_num},"reparentedLinks":[{{"entryId":"{first_kept_id}","originalParentId":"{last_archived_id}"}}]}}}}"#
+                    );
+                    // Reparent first kept line to seg_id.
+                    let old_parent_pat = format!(r#""parentId":"{last_archived_id}""#);
+                    let new_parent_pat = format!(r#""parentId":"{seg_id}""#);
+                    live_lines[0].1 = live_lines[0].1.replace(&old_parent_pat, &new_parent_pat);
+                    live_lines.insert(0, (seg_id, seg_line));
+                    write_live(&cur_path, &live_lines);
+                }
+                7 => {
+                    // Rewind / full rewrite with brand-new branch IDs.
+                    live_lines.clear();
+                    let count = (next_rand() % 4) as usize;
+                    for _ in 0..count {
+                        let id = format!("rw-{next_id}");
+                        next_id += 1;
+                        let parent = live_lines
+                            .last()
+                            .map(|(pid, _)| format!("\"{pid}\""))
+                            .unwrap_or_else(|| "null".to_string());
+                        let file_num = next_rand() % 12;
+                        ts += 100;
+                        let line = format!(
+                            r#"{{"type":"message","id":"{id}","parentId":{parent},"timestamp":"2026-12-28T01:00:00Z","message":{{"role":"assistant","content":[{{"type":"text","text":"Rewind /tmp/r2-f5-diff-{file_num}.txt"}}],"stopReason":"stop","timestamp":{ts}}}}}"#
+                        );
+                        live_lines.push((id, line));
+                    }
+                    write_live(&cur_path, &live_lines);
+                }
+                8 => {
+                    // `/clear`: append a reset boundary.
+                    let id = format!("clr-{next_id}");
+                    next_id += 1;
+                    let parent = live_lines
+                        .last()
+                        .map(|(pid, _)| format!("\"{pid}\""))
+                        .unwrap_or_else(|| "null".to_string());
+                    let line = format!(
+                        r#"{{"type":"reset_boundary","id":"{id}","parentId":{parent},"timestamp":"2026-12-28T01:00:00Z"}}"#
+                    );
+                    let mut f = fs::OpenOptions::new().append(true).open(&cur_path).unwrap();
+                    writeln!(f, "{line}").unwrap();
+                    live_lines.push((id, line));
+                }
+                _ => {
+                    // `/move` to a sibling folder under `sessions/`.
+                    dir_idx += 1;
+                    let next_dir = sessions_root.join(format!("--dir-{dir_idx}--"));
+                    fs::create_dir_all(&next_dir).unwrap();
+                    let next_path = next_dir.join(file_name);
+                    fs::rename(&cur_path, &next_path).unwrap();
+                    let old_own = cur_path.with_extension("");
+                    if old_own.is_dir() {
+                        fs::rename(&old_own, next_path.with_extension("")).unwrap();
+                    }
+                    cur_dir = next_dir;
+                    cur_path = next_path;
+                }
+            }
+
+            let resolved =
+                super::super::omp_path::resolve_omp_session_path_or_original(&initial_path);
+            let cached = list_files_for_omp(&resolved, None, &[], None, None, None).unwrap();
+
+            // Fresh read from an empty cache (copy to a unique sibling path or clear OMP_CACHE).
+            if let Ok(mut guard) = OMP_CACHE.lock() {
+                guard.entries.remove(&resolved);
+            }
+            let fresh = list_files_for_omp(&resolved, None, &[], None, None, None).unwrap();
+            let summary = |page: &AgentFilesPage| -> Vec<(String, String, u64)> {
+                page.files
+                    .iter()
+                    .map(|f| (f.path.clone(), f.title.clone(), f.named_unix_ms))
+                    .collect()
+            };
+            assert_eq!(
+                summary(&cached),
+                summary(&fresh),
+                "step {step} (op={op}): cached list diverged from fresh read"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
