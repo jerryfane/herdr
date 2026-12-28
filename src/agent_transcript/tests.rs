@@ -5399,6 +5399,25 @@ fn session_index_resets_on_same_length_in_place_rewrite_preserving_last_id() {
     );
 }
 
+/// omp rewrites the file when it archives. If the last entry only moves by a few
+/// bytes, its id is still near the old place, which must not count as intact.
+#[test]
+fn session_index_resets_when_a_longer_rewrite_moves_the_last_entry_a_little() {
+    let mut session = Fixture::new("rewrite-moves-last-entry");
+    session.user("user-AAAA");
+    session.assistant(vec![text("reply-1111")], "stop");
+    let generation = || with_index(&session.path, |view| view.index.generation).unwrap();
+    let before = generation();
+
+    let original = std::fs::read_to_string(&session.path).unwrap();
+    std::fs::write(
+        &session.path,
+        original.replacen("user-AAAA", "user-BBBBBB", 1),
+    )
+    .unwrap();
+    assert_ne!(before, generation(), "the index kept the old places");
+}
+
 #[test]
 fn session_index_detects_same_length_rewrite_between_scan_and_final_stat() {
     use std::io::Write as _;

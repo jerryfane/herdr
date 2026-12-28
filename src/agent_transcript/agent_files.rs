@@ -2037,10 +2037,10 @@ mod tests {
         ));
         let sessions_root = base.join("sessions");
         let mut dir_idx = 0usize;
-        let mut cur_dir = sessions_root.join(format!("--dir-{dir_idx}--"));
-        fs::create_dir_all(&cur_dir).unwrap();
+        let first_dir = sessions_root.join(format!("--dir-{dir_idx}--"));
+        fs::create_dir_all(&first_dir).unwrap();
         let file_name = "2026-12-28T01-00-00-000Z_sess-diff.jsonl";
-        let mut cur_path = cur_dir.join(file_name);
+        let mut cur_path = first_dir.join(file_name);
         let initial_path = cur_path.clone();
 
         let header = r#"{"type":"session","version":3,"id":"sess-diff","timestamp":"2026-12-28T01:00:00Z","cwd":"/tmp"}"#;
@@ -2173,7 +2173,6 @@ mod tests {
                     if old_own.is_dir() {
                         fs::rename(&old_own, next_path.with_extension("")).unwrap();
                     }
-                    cur_dir = next_dir;
                     cur_path = next_path;
                 }
             }
