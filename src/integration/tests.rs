@@ -965,7 +965,7 @@ fn install_claude_writes_hook_and_updates_settings() {
         installed.hook_path,
         claude_dir.join("hooks").join(CLAUDE_HOOK_INSTALL_NAME)
     );
-    assert_eq!(hook_content, rendered_claude_hook_asset());
+    assert!(hook_content.starts_with(&rendered_claude_hook_asset()));
     assert!(settings["permissions"]["allow"].is_array());
     assert_eq!(
         settings["hooks"]["SessionStart"][0]["matcher"],
@@ -1226,6 +1226,12 @@ fn claude_uninstall_keeps_a_script_that_another_home_runs() {
     let _ = fs::remove_dir_all(base);
 }
 
+/// Unlike `!exists()`, this is false for a link that leads nowhere.
+#[cfg(unix)]
+fn is_gone(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_err()
+}
+
 /// An agent whose config homes can share the hook script through a symlink.
 #[cfg(unix)]
 struct ScriptSharing {
@@ -1323,21 +1329,27 @@ impl ScriptSharing {
                 let (stays, leaves) = (&homes[stays], &homes[leaves]);
 
                 // The second uninstall finds nothing of its own left to remove.
-                for _ in 0..2 {
+                let has_own_link = self.link == self.script && *leaves != owner;
+                for again in [false, true] {
                     let messages = self.uninstall(leaves);
                     self.check_commands(stays, Some(stays));
                     self.check_commands(leaves, share_config.then_some(stays.as_path()));
-                    assert!(
-                        messages.contains(": another config home uses it"),
-                        "{messages}"
-                    );
+                    assert_eq!(is_gone(&leaves.join(self.script)), has_own_link);
+                    let expected = if has_own_link && again {
+                        "hook found at"
+                    } else {
+                        ": another config home uses it"
+                    };
+                    assert!(messages.contains(expected), "{messages}");
                 }
 
                 for _ in 0..2 {
                     self.uninstall(stays);
                     self.check_commands(stays, None);
                     self.check_commands(leaves, None);
-                    assert!(!owner.join(self.script).exists());
+                    for home in [&owner, stays, leaves] {
+                        assert!(is_gone(&home.join(self.script)));
+                    }
                 }
 
                 clear_integration_path_env();
@@ -1396,6 +1408,152 @@ fn claude_uninstall_keeps_a_shared_script_with_an_unlisted_home() {
     CLAUDE_SHARING.check_commands(&older, Some(&older));
     CLAUDE_SHARING.check_commands(&leaves, None);
     assert!(messages.contains("another one may use it"), "{messages}");
+
+    clear_integration_path_env();
+    let _ = fs::remove_dir_all(base);
+}
+
+/// The link of a home that left stays while the link of another home leads
+/// through it, and goes with that one.
+#[cfg(unix)]
+#[test]
+fn codex_uninstall_keeps_a_link_that_another_home_follows() {
+    let _lock = integration_env_lock();
+    let base = unique_base();
+    let [owner, middle, follows] = ["owner", "middle", "follows"].map(|name| base.join(name));
+    let homes = [&owner, &middle, &follows];
+    CODEX_SHARING.create(&base, &homes.map(PathBuf::as_path), &owner, false);
+    let script = |home: &Path| home.join(CODEX_SHARING.script);
+    fs::remove_file(script(&follows)).unwrap();
+    std::os::unix::fs::symlink(script(&middle), script(&follows)).unwrap();
+    for home in homes {
+        CODEX_SHARING.install(home);
+    }
+
+    CODEX_SHARING.uninstall(&middle);
+    CODEX_SHARING.check_commands(&follows, Some(&follows));
+    CODEX_SHARING.uninstall(&follows);
+    CODEX_SHARING.check_commands(&owner, Some(&owner));
+    assert!(is_gone(&script(&middle)));
+    assert!(is_gone(&script(&follows)));
+    CODEX_SHARING.uninstall(&owner);
+    assert!(is_gone(&script(&owner)));
+
+    clear_integration_path_env();
+    let _ = fs::remove_dir_all(base);
+}
+
+/// The uninstall of a script from an older version says which file is left, and
+/// once that is deleted a new install can be uninstalled completely.
+#[cfg(unix)]
+#[test]
+fn claude_uninstall_tells_how_to_finish_with_an_older_script() {
+    let _lock = integration_env_lock();
+    let base = unique_base();
+    let [home, owner] = ["home", "shared"].map(|name| base.join(name));
+    let script = owner.join(CLAUDE_SHARING.script);
+    CLAUDE_SHARING.create(&base, &[&home], &owner, false);
+    fs::write(&script, rendered_claude_hook_asset()).unwrap();
+    CLAUDE_SHARING.install(&home);
+
+    let messages = CLAUDE_SHARING.uninstall(&home);
+    let real = fs::canonicalize(&script).unwrap();
+    let hint = format!("if none does, delete {}", real.display());
+    assert!(messages.contains(&hint), "{messages}");
+
+    fs::remove_file(real).unwrap();
+    CLAUDE_SHARING.install(&home);
+    CLAUDE_SHARING.uninstall(&home);
+    assert!(is_gone(&script));
+
+    clear_integration_path_env();
+    let _ = fs::remove_dir_all(base);
+}
+
+/// The folder of the script looks like a config home, but it is not the only
+/// one that an older version can have installed the script for.
+#[cfg(unix)]
+#[test]
+fn claude_uninstall_keeps_an_older_script_that_lies_in_another_home() {
+    let _lock = integration_env_lock();
+    let base = unique_base();
+    let [owner, older, newer] = ["owner", "older", "newer"].map(|name| base.join(name));
+    CLAUDE_SHARING.create(&base, &[&owner, &older, &newer], &owner, false);
+    CLAUDE_SHARING.install(&older);
+    let script = owner.join(CLAUDE_SHARING.script);
+    fs::write(&script, rendered_claude_hook_asset()).unwrap();
+
+    CLAUDE_SHARING.install(&newer);
+    CLAUDE_SHARING.uninstall(&newer);
+    CLAUDE_SHARING.check_commands(&older, Some(&older));
+
+    // The list names the homes that this version installs, although it can lack
+    // others.
+    CLAUDE_SHARING.install(&newer);
+    CLAUDE_SHARING.install(&owner);
+    CLAUDE_SHARING.uninstall(&owner);
+    CLAUDE_SHARING.check_commands(&newer, Some(&newer));
+
+    clear_integration_path_env();
+    let _ = fs::remove_dir_all(base);
+}
+
+#[cfg(unix)]
+#[test]
+fn claude_uninstall_keeps_a_script_shared_with_a_nested_home() {
+    let _lock = integration_env_lock();
+    // Whether the inner home leaves first, and whether an older version
+    // installed it.
+    for (inner_leaves, older) in [(true, false), (false, false), (false, true)] {
+        let base = unique_base();
+        let outer = base.join("outer");
+        let inner = outer.join("profiles/inner");
+        CLAUDE_SHARING.create(&base, &[&inner, &outer], &inner, false);
+        CLAUDE_SHARING.install(&inner);
+        let script = inner.join(CLAUDE_SHARING.script);
+        if older {
+            fs::write(&script, rendered_claude_hook_asset()).unwrap();
+        }
+        CLAUDE_SHARING.install(&outer);
+
+        let (stays, leaves) = if inner_leaves {
+            (&outer, &inner)
+        } else {
+            (&inner, &outer)
+        };
+        CLAUDE_SHARING.uninstall(leaves);
+        CLAUDE_SHARING.check_commands(stays, Some(stays));
+        CLAUDE_SHARING.uninstall(stays);
+        assert!(is_gone(&script));
+
+        clear_integration_path_env();
+        let _ = fs::remove_dir_all(base);
+    }
+}
+
+/// A home that was installed through another path of it still runs its hook, so
+/// it does not count as gone.
+#[cfg(unix)]
+#[test]
+fn claude_uninstall_names_the_path_that_a_home_was_installed_through() {
+    let _lock = integration_env_lock();
+    let base = unique_base();
+    let [home, alias, other] = ["home", "alias", "other"].map(|name| base.join(name));
+    let owner = base.join("shared");
+    CLAUDE_SHARING.create(&base, &[&home, &other], &owner, false);
+    std::os::unix::fs::symlink(&home, &alias).unwrap();
+    CLAUDE_SHARING.install(&alias);
+    CLAUDE_SHARING.install(&other);
+
+    let messages = CLAUDE_SHARING.uninstall(&home);
+    let script = alias.join(CLAUDE_SHARING.script);
+    let reason = format!("this config home runs it as {}", script.display());
+    assert!(messages.contains(&reason), "{messages}");
+    CLAUDE_SHARING.uninstall(&other);
+    CLAUDE_SHARING.check_commands(&alias, Some(&alias));
+    CLAUDE_SHARING.uninstall(&alias);
+    CLAUDE_SHARING.check_commands(&alias, None);
+    assert!(is_gone(&owner.join(CLAUDE_SHARING.script)));
 
     clear_integration_path_env();
     let _ = fs::remove_dir_all(base);
@@ -1830,7 +1988,6 @@ fn uninstall_claude_removes_herdr_hooks_and_preserves_others() {
         serde_json::from_str(&fs::read_to_string(claude_dir.join("settings.json")).unwrap())
             .unwrap();
 
-    assert!(result.removed_hook_file);
     assert!(result.updated_settings);
     assert!(!result.hook_path.exists());
     assert_eq!(
@@ -1921,7 +2078,7 @@ fn install_codex_writes_hook_and_updates_hooks_and_config() {
     assert_eq!(installed.hook_path, codex_dir.join(CODEX_HOOK_INSTALL_NAME));
     assert_eq!(installed.hooks_path, codex_dir.join("hooks.json"));
     assert_eq!(installed.config_path, codex_dir.join("config.toml"));
-    assert_eq!(hook_content, rendered_codex_hook_asset());
+    assert!(hook_content.starts_with(&rendered_codex_hook_asset()));
     assert!(hooks["hooks"]["SessionStart"][0]["hooks"][0]["command"]
         .as_str()
         .unwrap()
@@ -2101,7 +2258,6 @@ fn uninstall_codex_removes_herdr_hooks_and_leaves_config_alone() {
         serde_json::from_str(&fs::read_to_string(codex_dir.join("hooks.json")).unwrap()).unwrap();
     let config = fs::read_to_string(codex_dir.join("config.toml")).unwrap();
 
-    assert!(result.removed_hook_file);
     assert!(result.updated_hooks);
     assert!(!result.hook_path.exists());
     assert!(hooks["hooks"].get("SessionStart").is_none());

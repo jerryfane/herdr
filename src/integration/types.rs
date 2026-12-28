@@ -204,13 +204,23 @@ pub(crate) struct OmpUninstallResult {
     pub removed_extension: bool,
 }
 
+/// What an uninstall did with a hook script that config homes can share.
+#[derive(Debug)]
+pub(crate) enum ScriptRemoval {
+    Removed,
+    NotFound,
+    /// The file `script` had to stay.
+    Kept {
+        script: PathBuf,
+        reason: String,
+    },
+}
+
 #[derive(Debug)]
 pub(crate) struct ClaudeUninstallResult {
     pub hook_path: PathBuf,
     pub settings_path: PathBuf,
-    pub removed_hook_file: bool,
-    /// Why the hook file had to stay.
-    pub kept_hook_file: Option<&'static str>,
+    pub hook_file: ScriptRemoval,
     pub updated_settings: bool,
 }
 
@@ -219,9 +229,7 @@ pub(crate) struct CodexUninstallResult {
     pub hook_path: PathBuf,
     pub hooks_path: PathBuf,
     pub config_path: PathBuf,
-    pub removed_hook_file: bool,
-    /// Why the hook file had to stay.
-    pub kept_hook_file: Option<&'static str>,
+    pub hook_file: ScriptRemoval,
     pub updated_hooks: bool,
 }
 
