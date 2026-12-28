@@ -12,6 +12,7 @@ use super::targets::{
     uninstall_letta, uninstall_mastracode, uninstall_omp, uninstall_opencode, uninstall_pi,
     uninstall_qodercli, uninstall_qwen,
 };
+use super::types::ScriptRemoval;
 use super::version::{agent_version_requirement, enforce_agent_version};
 use super::{KIMI_MIN_VERSION, PI_EXTENSION_INSTALL_NAME};
 
@@ -337,6 +338,16 @@ fn install_target_inner(target: crate::api::schema::IntegrationTarget) -> io::Re
     Ok(messages)
 }
 
+fn script_message(agent: &str, hook_path: &Path, removal: &ScriptRemoval) -> String {
+    match removal {
+        ScriptRemoval::Removed => format!("removed {agent} hook at {}", hook_path.display()),
+        ScriptRemoval::NotFound => format!("no {agent} hook found at {}", hook_path.display()),
+        ScriptRemoval::Kept { script, reason } => {
+            format!("kept {agent} hook at {}: {reason}", script.display())
+        }
+    }
+}
+
 pub(crate) fn uninstall_target(
     target: crate::api::schema::IntegrationTarget,
 ) -> io::Result<Vec<String>> {
@@ -371,23 +382,11 @@ pub(crate) fn uninstall_target(
         }
         crate::api::schema::IntegrationTarget::Claude => {
             let result = uninstall_claude()?;
-            let mut messages = Vec::new();
-            if result.removed_hook_file {
-                messages.push(format!(
-                    "removed claude hook at {}",
-                    result.hook_path.display()
-                ));
-            } else if let Some(reason) = result.kept_hook_file {
-                messages.push(format!(
-                    "kept claude hook at {}: {reason}",
-                    result.hook_path.display()
-                ));
-            } else {
-                messages.push(format!(
-                    "no claude hook found at {}",
-                    result.hook_path.display()
-                ));
-            }
+            let mut messages = vec![script_message(
+                "claude",
+                &result.hook_path,
+                &result.hook_file,
+            )];
             if result.updated_settings {
                 messages.push(format!(
                     "removed herdr claude hook entries from {}",
@@ -403,23 +402,11 @@ pub(crate) fn uninstall_target(
         }
         crate::api::schema::IntegrationTarget::Codex => {
             let result = uninstall_codex()?;
-            let mut messages = Vec::new();
-            if result.removed_hook_file {
-                messages.push(format!(
-                    "removed codex hook at {}",
-                    result.hook_path.display()
-                ));
-            } else if let Some(reason) = result.kept_hook_file {
-                messages.push(format!(
-                    "kept codex hook at {}: {reason}",
-                    result.hook_path.display()
-                ));
-            } else {
-                messages.push(format!(
-                    "no codex hook found at {}",
-                    result.hook_path.display()
-                ));
-            }
+            let mut messages = vec![script_message(
+                "codex",
+                &result.hook_path,
+                &result.hook_file,
+            )];
             if result.updated_hooks {
                 messages.push(format!(
                     "removed herdr codex hook entries from {}",
