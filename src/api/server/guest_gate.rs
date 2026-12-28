@@ -510,12 +510,85 @@ fn resolve_target(guest: &GuestPrincipal, target: &str, api_tx: &ApiRequestSende
 }
 
 /// Finite dispatch timeout for `fs.stat_file` / `fs.read_range` so a hung
-/// filesystem or stalled worker never ties up a guest API thread forever.
-const FS_RANGE_DISPATCH_TIMEOUT: Duration = Duration::from_secs(15);
+/// filesystem or stalled worker never ties up a guest or owner API thread forever.
+pub(super) const FS_RANGE_DISPATCH_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[cfg(test)]
 static FS_RANGE_DISPATCH_TIMEOUT_OVERRIDE_MS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
+
+struct ResolvedGuestFsFile {
+    canonical: std::path::PathBuf,
+    root: std::path::PathBuf,
+    scope: Option<ActiveGuestFolderScope>,
+}
+
+enum GuestFsResolveError {
+    Forbidden,
+    Paused,
+    Error { code: &'static str, message: String },
+}
+
+fn resolve_guest_fs_file(
+    guest: &GuestPrincipal,
+    target: Option<&str>,
+    path: &str,
+    api_tx: &ApiRequestSender,
+) -> Result<ResolvedGuestFsFile, GuestFsResolveError> {
+    let agent = match target.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(target) => match resolve_target(guest, target, api_tx) {
+            TargetState::Forbidden => return Err(GuestFsResolveError::Forbidden),
+            TargetState::Paused { .. } | TargetState::Gone => {
+                return Err(GuestFsResolveError::Paused);
+            }
+            TargetState::Live(agent) => agent,
+        },
+        None if guest.grant.is_folder() => {
+            return Err(GuestFsResolveError::Error {
+                code: "invalid_params",
+                message: "folder guests must pass `target` naming an agent in the shared folder"
+                    .into(),
+            });
+        }
+        None => match grant_state(guest, api_tx) {
+            GrantState::Live(agent) => agent,
+            GrantState::Paused { .. } | GrantState::Gone => {
+                return Err(GuestFsResolveError::Paused);
+            }
+        },
+    };
+    let Some(root) = guest_project_root(&agent) else {
+        return Err(GuestFsResolveError::Forbidden);
+    };
+    let canonical = match resolve_guest_path(&root, Some(path), false) {
+        Ok(path) => path,
+        Err(GuestPathError::Forbidden) => return Err(GuestFsResolveError::Forbidden),
+        Err(GuestPathError::NotFound) => {
+            return Err(GuestFsResolveError::Error {
+                code: "not_found",
+                message: "file not found".into(),
+            });
+        }
+        Err(GuestPathError::InvalidParams(message)) => {
+            return Err(GuestFsResolveError::Error {
+                code: "invalid_params",
+                message: message.into(),
+            });
+        }
+    };
+    let scope = folder_scope(
+        guest,
+        GuestFolderTarget::Terminal {
+            terminal_id: agent.terminal_id.clone(),
+            require_running: true,
+        },
+    );
+    Ok(ResolvedGuestFsFile {
+        canonical,
+        root,
+        scope,
+    })
+}
 
 fn fs_range_dispatch_timeout() -> Duration {
     #[cfg(test)]
@@ -2657,71 +2730,34 @@ fn serve_request(
             )
         }
         Method::FsStatFile(params) => {
-            let agent = match params
-                .target
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                Some(target) => match resolve_target(guest, target, api_tx) {
-                    TargetState::Forbidden => return forbidden(stream),
-                    TargetState::Paused { .. } | TargetState::Gone => return paused(stream),
-                    TargetState::Live(agent) => agent,
-                },
-                None if guest.grant.is_folder() => {
-                    return write_text_line_allow_disconnect(
-                        stream,
-                        &error_response_json(
-                            id,
-                            "invalid_params",
-                            "folder guests must pass `target` naming an agent in the shared folder"
-                                .into(),
-                        ),
-                    );
-                }
-                None => match grant_state(guest, api_tx) {
-                    GrantState::Live(agent) => agent,
-                    GrantState::Paused { .. } | GrantState::Gone => return paused(stream),
-                },
-            };
-            let Some(root) = guest_project_root(&agent) else {
-                return forbidden(stream);
-            };
-            let canonical = match resolve_guest_path(&root, Some(&params.path), false) {
-                Ok(path) => path,
-                Err(GuestPathError::Forbidden) => return forbidden(stream),
-                Err(GuestPathError::NotFound) => {
-                    return write_text_line_allow_disconnect(
-                        stream,
-                        &error_response_json(id, "not_found", "file not found".into()),
-                    );
-                }
-                Err(GuestPathError::InvalidParams(message)) => {
-                    return write_text_line_allow_disconnect(
-                        stream,
-                        &error_response_json(id, "invalid_params", message.into()),
-                    );
-                }
-            };
-            let scope = folder_scope(
+            let resolved = match resolve_guest_fs_file(
                 guest,
-                GuestFolderTarget::Terminal {
-                    terminal_id: agent.terminal_id.clone(),
-                    require_running: true,
-                },
-            );
+                params.target.as_deref(),
+                &params.path,
+                api_tx,
+            ) {
+                Ok(resolved) => resolved,
+                Err(GuestFsResolveError::Forbidden) => return forbidden(stream),
+                Err(GuestFsResolveError::Paused) => return paused(stream),
+                Err(GuestFsResolveError::Error { code, message }) => {
+                    return write_text_line_allow_disconnect(
+                        stream,
+                        &error_response_json(id, code, message),
+                    );
+                }
+            };
             let request = Request {
                 id: id.clone(),
                 method: Method::FsStatFile(FsStatFileParams {
-                    path: canonical.to_string_lossy().into_owned(),
+                    path: resolved.canonical.to_string_lossy().into_owned(),
                     target: None,
-                    root_bound: Some(root),
+                    root_bound: Some(resolved.root),
                     principal_key: Some(format!("guest:{}", guest.guest_id)),
                 }),
             };
             let response = dispatch_scoped_to_app_with_timeout(
                 request,
-                scope.as_ref(),
+                resolved.scope.as_ref(),
                 api_tx,
                 Some(fs_range_dispatch_timeout()),
             );
@@ -2732,74 +2768,37 @@ fn serve_request(
             )
         }
         Method::FsReadRange(params) => {
-            let agent = match params
-                .target
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                Some(target) => match resolve_target(guest, target, api_tx) {
-                    TargetState::Forbidden => return forbidden(stream),
-                    TargetState::Paused { .. } | TargetState::Gone => return paused(stream),
-                    TargetState::Live(agent) => agent,
-                },
-                None if guest.grant.is_folder() => {
-                    return write_text_line_allow_disconnect(
-                        stream,
-                        &error_response_json(
-                            id,
-                            "invalid_params",
-                            "folder guests must pass `target` naming an agent in the shared folder"
-                                .into(),
-                        ),
-                    );
-                }
-                None => match grant_state(guest, api_tx) {
-                    GrantState::Live(agent) => agent,
-                    GrantState::Paused { .. } | GrantState::Gone => return paused(stream),
-                },
-            };
-            let Some(root) = guest_project_root(&agent) else {
-                return forbidden(stream);
-            };
-            let canonical = match resolve_guest_path(&root, Some(&params.path), false) {
-                Ok(path) => path,
-                Err(GuestPathError::Forbidden) => return forbidden(stream),
-                Err(GuestPathError::NotFound) => {
-                    return write_text_line_allow_disconnect(
-                        stream,
-                        &error_response_json(id, "not_found", "file not found".into()),
-                    );
-                }
-                Err(GuestPathError::InvalidParams(message)) => {
-                    return write_text_line_allow_disconnect(
-                        stream,
-                        &error_response_json(id, "invalid_params", message.into()),
-                    );
-                }
-            };
-            let scope = folder_scope(
+            let resolved = match resolve_guest_fs_file(
                 guest,
-                GuestFolderTarget::Terminal {
-                    terminal_id: agent.terminal_id.clone(),
-                    require_running: true,
-                },
-            );
+                params.target.as_deref(),
+                &params.path,
+                api_tx,
+            ) {
+                Ok(resolved) => resolved,
+                Err(GuestFsResolveError::Forbidden) => return forbidden(stream),
+                Err(GuestFsResolveError::Paused) => return paused(stream),
+                Err(GuestFsResolveError::Error { code, message }) => {
+                    return write_text_line_allow_disconnect(
+                        stream,
+                        &error_response_json(id, code, message),
+                    );
+                }
+            };
             let request = Request {
                 id: id.clone(),
                 method: Method::FsReadRange(FsReadRangeParams {
-                    path: canonical.to_string_lossy().into_owned(),
+                    path: resolved.canonical.to_string_lossy().into_owned(),
                     target: None,
                     offset: params.offset,
                     length: params.length,
                     version: params.version,
-                    root_bound: Some(root),
+                    root_bound: Some(resolved.root),
                     principal_key: Some(format!("guest:{}", guest.guest_id)),
                 }),
             };
             let response = dispatch_scoped_to_app_with_timeout(
                 request,
-                scope.as_ref(),
+                resolved.scope.as_ref(),
                 api_tx,
                 Some(fs_range_dispatch_timeout()),
             );

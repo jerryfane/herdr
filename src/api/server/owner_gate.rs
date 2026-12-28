@@ -17,6 +17,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use super::guest_gate::FS_RANGE_DISPATCH_TIMEOUT;
 use super::remote_gate::{
     self, audit_due, clamp_resize, menu_batch, probe_target, send_menu_keys, Probe, WATCH_INTERVAL,
 };
@@ -36,8 +37,6 @@ const PROMPT_MAX_BYTES: usize = 32 * 1024;
 const READ_MAX_LINES: u32 = 1000;
 /// A connection with no request for this long ends, as for guests.
 const SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
-/// Finite dispatch timeout for `fs.stat_file` / `fs.read_range`.
-const FS_RANGE_DISPATCH_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Methods either scope may call.
 const CHAT: &[&str] = &[
