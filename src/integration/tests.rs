@@ -1627,6 +1627,40 @@ fn claude_uninstall_tells_how_to_finish_with_an_older_script() {
     let _ = fs::remove_dir_all(base);
 }
 
+/// Before the participant list, an old peer could use the owner's script
+/// without leaving any record in the owner's home.
+#[cfg(unix)]
+#[test]
+fn legacy_owner_uninstall_preserves_the_unlisted_peer_hook() {
+    let _lock = integration_env_lock();
+    for agent in [&CLAUDE_SHARING, &CODEX_SHARING] {
+        for reinstall in [false, true] {
+            let base = unique_base();
+            let [owner, peer] = ["owner", "peer"].map(|name| base.join(name));
+            agent.create(&base, &[&owner, &peer], &owner, false);
+            agent.install(&owner);
+            agent.install(&peer);
+            let script = owner.join(agent.script);
+            let old = fs::read_to_string(&script).unwrap();
+            let (before_list, _) = old.split_once("# HERDR_SHARED_BY=").unwrap();
+            fs::write(&script, before_list).unwrap();
+            if reinstall {
+                agent.install(&owner);
+            }
+            let messages = agent.uninstall(&owner);
+            agent.check_commands(&owner, None);
+            agent.check_commands(&peer, Some(&peer));
+            let hint = format!(
+                "if none does, delete {}",
+                fs::canonicalize(&script).unwrap().display()
+            );
+            assert!(messages.contains(&hint), "{messages}");
+            clear_integration_path_env();
+            let _ = fs::remove_dir_all(base);
+        }
+    }
+}
+
 /// The folder of the script looks like a config home, but it is not the only
 /// one that an older version can have installed the script for.
 #[cfg(unix)]
@@ -1680,8 +1714,13 @@ fn claude_uninstall_keeps_a_script_shared_with_a_nested_home() {
         };
         CLAUDE_SHARING.uninstall(leaves);
         CLAUDE_SHARING.check_commands(stays, Some(stays));
-        CLAUDE_SHARING.uninstall(stays);
-        assert!(is_gone(&script));
+        let messages = CLAUDE_SHARING.uninstall(stays);
+        if older {
+            assert!(script.is_file());
+            assert!(messages.contains("if none does, delete"), "{messages}");
+        } else {
+            assert!(is_gone(&script));
+        }
 
         clear_integration_path_env();
         let _ = fs::remove_dir_all(base);
@@ -2146,7 +2185,10 @@ fn uninstall_claude_removes_herdr_hooks_and_preserves_others() {
             .unwrap();
 
     assert!(result.updated_settings);
-    assert!(!result.hook_path.exists());
+    assert_eq!(
+        fs::read_to_string(&result.hook_path).unwrap(),
+        CLAUDE_HOOK_ASSET
+    );
     assert_eq!(
         settings["hooks"]["UserPromptSubmit"][0]["hooks"]
             .as_array()
@@ -2416,7 +2458,10 @@ fn uninstall_codex_removes_herdr_hooks_and_leaves_config_alone() {
     let config = fs::read_to_string(codex_dir.join("config.toml")).unwrap();
 
     assert!(result.updated_hooks);
-    assert!(!result.hook_path.exists());
+    assert_eq!(
+        fs::read_to_string(&result.hook_path).unwrap(),
+        CODEX_HOOK_ASSET
+    );
     assert!(hooks["hooks"].get("SessionStart").is_none());
     assert!(hooks["hooks"].get("PreToolUse").is_none());
     assert!(hooks["hooks"].get("PermissionRequest").is_none());
