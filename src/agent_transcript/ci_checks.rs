@@ -1896,17 +1896,24 @@ struct ChecksEnded {
     newest_ms: Option<u64>,
     /// Shows a draft marked ready on GitHub's page, which no mention tells.
     pr_state: Option<PrState>,
-    grace_ends: Instant,
-    /// An old failure can prompt a rerun as soon as the card is opened.
-    /// Keep the settled answer, but check once more if the page stays open.
-    recheck_failure: FailureRecheck,
+    /// The grace deadline, then the time a settled failure was first shown.
+    timer_at: Instant,
+    timer: ChecksTimer,
 }
 
-#[derive(Debug, Clone, Copy)]
-enum FailureRecheck {
-    None,
-    OnOpen,
-    Opened(Instant),
+/// Only after the grace window has elapsed can an old failure await its one
+/// extra poll. A background observation does not start the reader's clock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChecksTimer {
+    Grace,
+    AwaitingOpen,
+    Opened,
+}
+
+impl ChecksEnded {
+    fn grace_elapsed(&self, now: Instant) -> bool {
+        self.timer != ChecksTimer::Grace || self.timer_at <= now
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -2124,8 +2131,8 @@ impl PrSlotState {
                 sha: sha.to_owned(),
                 newest_ms,
                 pr_state,
-                grace_ends: now + LATE_CHECK_GRACE.saturating_sub(Duration::from_millis(age_ms)),
-                recheck_failure: FailureRecheck::None,
+                timer_at: now + LATE_CHECK_GRACE.saturating_sub(Duration::from_millis(age_ms)),
+                timer: ChecksTimer::Grace,
             });
         }
     }
@@ -2706,8 +2713,8 @@ impl CheckSlot {
                 && self.has_recent_open(now)
                 && matches!(&self.kind, SlotKind::PullRequest(pr)
                 if pr.checks_ended.as_ref().is_some_and(|ended| {
-                    matches!(ended.recheck_failure, FailureRecheck::Opened(at)
-                        if now.duration_since(at) >= LATE_CHECK_GRACE.max(min_interval))
+                    ended.timer == ChecksTimer::Opened
+                        && now.duration_since(ended.timer_at) >= LATE_CHECK_GRACE.max(min_interval)
                 }));
         }
         self.needs_open_jobs(now)
@@ -4018,8 +4025,9 @@ impl CiPoller {
                 slot.opened_seq = open_seq;
                 if let SlotKind::PullRequest(pr) = &mut slot.kind {
                     if let Some(ended) = &mut pr.checks_ended {
-                        if matches!(ended.recheck_failure, FailureRecheck::OnOpen) {
-                            ended.recheck_failure = FailureRecheck::Opened(now);
+                        if ended.timer == ChecksTimer::AwaitingOpen {
+                            ended.timer = ChecksTimer::Opened;
+                            ended.timer_at = now;
                         }
                     }
                 }
@@ -4845,14 +4853,15 @@ impl CiPoller {
         // A PR named again may have changed in a way no poll saw, such as closed
         // and reopened. The wait for late checks starts over, and still counts
         // from GitHub's times, so a PR untouched for long settles in this poll.
+        let start_now = self.clock.now();
         if slot.force_meta_refresh {
             pr.checks_ended = None;
         } else if let Some(ended) = &mut pr.checks_ended {
             // Consume the extra poll even if GitHub is unavailable.
-            ended.recheck_failure = FailureRecheck::None;
+            if ended.timer == ChecksTimer::Opened {
+                ended.timer = ChecksTimer::Grace;
+            }
         }
-
-        let start_now = self.clock.now();
         let stale_after = stale_after_for_interval(slot.poll_interval);
         // The poll that settles an open PR reads its head first, so a push
         // since the last metadata read is never missed.
@@ -4861,7 +4870,7 @@ impl CiPoller {
             || pr
                 .checks_ended
                 .as_ref()
-                .is_some_and(|ended| ended.grace_ends <= start_now)
+                .is_some_and(|ended| ended.grace_elapsed(start_now))
             || pr.current_closure() == Some(PrState::Closed)
             || pr
                 .pr_meta
@@ -5163,7 +5172,7 @@ impl CiPoller {
                 && pr
                     .checks_ended
                     .as_ref()
-                    .is_some_and(|ended| ended.grace_ends <= eval_now);
+                    .is_some_and(|ended| ended.grace_elapsed(eval_now));
 
             // Record durable merged failure whenever PR metadata confirms
             // `Merged` on `sha` and at least one independently confirmed source
@@ -5217,7 +5226,7 @@ impl CiPoller {
                 && fresh_status == Some(TranscriptCiCheckStatus::Failed)
             {
                 if let Some(ended) = &mut pr.checks_ended {
-                    ended.recheck_failure = FailureRecheck::OnOpen;
+                    ended.timer = ChecksTimer::AwaitingOpen;
                 }
             }
             if slot.finished
