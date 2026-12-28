@@ -111,8 +111,10 @@ pub(super) fn line_may_contain_image(line: &[u8]) -> bool {
 
 /// Extract all normalized local image paths referenced by Markdown `![alt](dest)`
 /// or HTML `<img src="dest">` in an assistant reply, ignoring fenced code blocks,
-/// indented code blocks, inline code spans, and HTML comments. Linear time in
-/// `markdown.len()`.
+/// indented code blocks, inline code spans, and HTML comments. Backticks are the
+/// one part that is not linear in `markdown.len()`: a paragraph is searched once
+/// for each length of backtick run without a partner in it. `n` bytes hold at
+/// most `sqrt(2n)` different lengths, so that is `O(n * sqrt(n))` at worst.
 pub(crate) fn extract_local_image_paths(markdown: &str) -> Vec<PathBuf> {
     if !reply_may_contain_image(markdown) {
         return Vec::new();
@@ -132,9 +134,14 @@ pub(crate) fn extract_local_image_paths(markdown: &str) -> Vec<PathBuf> {
     // Content columns of the open list items, outermost first. Indented code
     // is measured from the innermost item a line belongs to (CommonMark §5.2).
     let mut items: Vec<usize> = Vec::new();
-    // Inline scan memoization to guarantee O(N) worst-case on adversarial inputs.
+    // The same for the items inside the quote that the paragraph's first line
+    // opens. Items that an earlier line of the quote opened are not followed.
+    let mut quote_items: Vec<usize> = Vec::new();
+    // Where the paragraph of the last backtick run that was looked up ends. The
+    // two memos below are about that paragraph.
+    let mut paragraph_end = 0;
     // Bit `k` (1..=63) set means no closing run of `k` backticks exists in the
-    // current paragraph; reset on every line that does not go on with it.
+    // paragraph.
     let mut missing_tick_runs: u64 = 0;
     let mut missing_long_ticks: Vec<usize> = Vec::new();
     let mut missing_comment_end = false;
@@ -152,10 +159,9 @@ pub(crate) fn extract_local_image_paths(markdown: &str) -> Vec<PathBuf> {
                 continue;
             }
             let (indent, depth, code_indent) = line_position(line, &items);
-            let goes_on = in_paragraph && continues_paragraph(line, &items, in_quote);
+            let goes_on = in_paragraph
+                && continues_paragraph(line, &items, in_quote.then_some(&quote_items[..]));
             if !goes_on {
-                missing_tick_runs = 0;
-                missing_long_ticks.clear();
                 in_paragraph &= depth == items.len() && !in_quote;
                 // Text left of an item ends it, and a fenced block inside it.
                 if depth < items.len() {
@@ -180,24 +186,8 @@ pub(crate) fn extract_local_image_paths(markdown: &str) -> Vec<PathBuf> {
                     i = advance_past_newline(bytes, line_end);
                     continue;
                 }
-                let mut col = indent;
-                let mut is_break = is_thematic_break(text);
-                while let Some(marker_len) = list_marker_len(text).filter(|_| !is_break) {
-                    let marker = text[0];
-                    let after = &text[marker_len..];
-                    let marker_end = col + marker_len;
-                    col = text_column(after, marker_end);
-                    text = after.trim_ascii_start();
-                    if text.is_empty() || col > marker_end + 4 {
-                        // An empty item, or one that starts with indented code.
-                        col = marker_end + 1;
-                        text = &[];
-                    }
-                    items.push(col);
-                    // After a marker of its own kind it cannot be a break, as
-                    // the text before was none. Skipping it keeps this linear.
-                    is_break = text.first() != Some(&marker) && is_thematic_break(text);
-                }
+                let is_break;
+                (text, is_break) = open_items(text, indent, &mut items);
                 fence = opening_fence(text);
                 if text.is_empty() || is_break || fence.is_some() {
                     in_paragraph = false;
@@ -206,6 +196,12 @@ pub(crate) fn extract_local_image_paths(markdown: &str) -> Vec<PathBuf> {
                 }
                 in_paragraph = opens_paragraph(text);
                 in_quote = text[0] == b'>';
+                quote_items.clear();
+                if in_quote {
+                    let quoted = strip_quotes(text);
+                    let col = text_column(quoted, 0);
+                    open_items(quoted.trim_ascii_start(), col, &mut quote_items);
+                }
             }
         }
 
@@ -213,16 +209,26 @@ pub(crate) fn extract_local_image_paths(markdown: &str) -> Vec<PathBuf> {
             b'`' => {
                 let run_len = count_byte_run(bytes, i, b'`');
                 let after_open = i + run_len;
+                if paragraph_end < after_open {
+                    paragraph_end = find_paragraph_end(bytes, after_open, |line| {
+                        in_paragraph
+                            && continues_paragraph(
+                                line,
+                                &items,
+                                in_quote.then_some(&quote_items[..]),
+                            )
+                    });
+                    missing_tick_runs = 0;
+                    missing_long_ticks.clear();
+                }
                 let cached_miss = if run_len < 64 {
                     (missing_tick_runs & (1u64 << run_len)) != 0
                 } else {
                     missing_long_ticks.contains(&run_len)
                 };
                 if !cached_miss {
-                    let goes_on =
-                        |line: &[u8]| in_paragraph && continues_paragraph(line, &items, in_quote);
                     if let Some(close_end) =
-                        find_closing_backtick_run(bytes, after_open, run_len, goes_on)
+                        find_closing_backtick_run(&bytes[..paragraph_end], after_open, run_len)
                     {
                         i = close_end;
                         continue;
@@ -642,23 +648,23 @@ fn advance_past_newline(bytes: &[u8], line_end: usize) -> usize {
     }
 }
 
-/// Strip leading optional blockquote markers (`>`) and up to 3 spaces on a line
-/// before checking for a CommonMark code fence.
-fn strip_quote_and_indent(mut line: &[u8]) -> &[u8] {
-    if line.ends_with(b"\r") {
-        line = &line[..line.len() - 1];
-    }
+/// Strip leading optional blockquote markers (`>`), each with up to 3 spaces
+/// before it and one after it.
+fn strip_quotes(mut line: &[u8]) -> &[u8] {
     loop {
         let spaces = line.iter().take_while(|&&b| b == b' ').count();
-        if spaces <= 3 && line.get(spaces) == Some(&b'>') {
-            line = &line[spaces + 1..];
-            if line.first() == Some(&b' ') {
-                line = &line[1..];
-            }
-            continue;
+        if spaces > 3 || line.get(spaces) != Some(&b'>') {
+            return line;
         }
-        break;
+        line = &line[spaces + 1..];
+        line = line.strip_prefix(b" ").unwrap_or(line);
     }
+}
+
+/// Strip leading optional blockquote markers (`>`) and up to 3 spaces on a line
+/// before checking for a CommonMark code fence.
+fn strip_quote_and_indent(line: &[u8]) -> &[u8] {
+    let line = strip_quotes(strip_trailing_cr(line));
     let spaces = line.iter().take_while(|&&b| b == b' ').count();
     if spaces > 3 {
         return b"";
@@ -731,6 +737,30 @@ fn list_marker_len(text: &[u8]) -> Option<usize> {
     matches!(text.get(len), None | Some(b' ' | b'\t')).then_some(len)
 }
 
+/// Adds the content column of each list item that `text`, at column `col`,
+/// opens to `items`. Returns the text in the innermost one, which is empty if
+/// that is indented code, and whether it is a thematic break.
+fn open_items<'a>(mut text: &'a [u8], mut col: usize, items: &mut Vec<usize>) -> (&'a [u8], bool) {
+    let mut is_break = is_thematic_break(text);
+    while let Some(marker_len) = list_marker_len(text).filter(|_| !is_break) {
+        let marker = text[0];
+        let after = &text[marker_len..];
+        let marker_end = col + marker_len;
+        col = text_column(after, marker_end);
+        text = after.trim_ascii_start();
+        if text.is_empty() || col > marker_end + 4 {
+            // An empty item, or one that starts with indented code.
+            col = marker_end + 1;
+            text = &[];
+        }
+        items.push(col);
+        // After a marker of its own kind it cannot be a break, as the text
+        // before was none. Skipping it keeps this linear.
+        is_break = text.first() != Some(&marker) && is_thematic_break(text);
+    }
+    (text, is_break)
+}
+
 /// Whether the list item in `text` can start right after paragraph text: it
 /// must not be empty, and its number, if it has one, must be 1 (CommonMark §5.2).
 fn item_interrupts_paragraph(text: &[u8], marker_len: usize) -> bool {
@@ -794,9 +824,10 @@ fn line_position(line: &[u8], items: &[usize]) -> (usize, usize, bool) {
 }
 
 /// Whether `line` goes on with the open paragraph, which is in the innermost of
-/// the list `items`, and in a quote if `in_quote`.
-fn continues_paragraph(line: &[u8], items: &[usize], in_quote: bool) -> bool {
-    let mut text = line.trim_ascii_start();
+/// the list `items`. If it is in a quote in there, `quote_items` are the list
+/// items around it inside that quote.
+fn continues_paragraph(line: &[u8], items: &[usize], quote_items: Option<&[usize]>) -> bool {
+    let text = line.trim_ascii_start();
     if text.is_empty() {
         return false;
     }
@@ -804,14 +835,10 @@ fn continues_paragraph(line: &[u8], items: &[usize], in_quote: bool) -> bool {
     if code_indent {
         return true;
     }
-    if depth == items.len() && in_quote && text[0] == b'>' {
-        let quoted = strip_quote_and_indent(text);
-        if quoted.is_empty() {
-            // Either an empty line or one indented like code.
-            return !text.iter().all(|b| matches!(b, b'>' | b' ' | b'\t'));
-        }
-        text = quoted;
-    } else if depth < items.len() || in_quote {
+    if let Some(quote_items) = quote_items.filter(|_| depth == items.len() && text[0] == b'>') {
+        return continues_paragraph(strip_quotes(text), quote_items, None);
+    }
+    if depth < items.len() || quote_items.is_some() {
         // Text left of an item or outside of a quote still goes on with the
         // paragraph in there, unless it starts a block (CommonMark §5.1, §5.2).
         return !starts_block(text) && list_marker_len(text).is_none();
@@ -841,34 +868,32 @@ fn is_blank_line_after_newline(bytes: &[u8], newline_pos: usize) -> bool {
     k < bytes.len() && bytes[k] == b'\n'
 }
 
-/// The end of the next run of exactly `target_len` backticks. An inline code
-/// span never leaves its paragraph (CommonMark §6.1), so the search ends at the
-/// first line that does not go on with it.
-fn find_closing_backtick_run(
-    bytes: &[u8],
-    mut i: usize,
-    target_len: usize,
-    goes_on: impl Fn(&[u8]) -> bool,
-) -> Option<usize> {
+/// The end of the last line of the paragraph around `from`: the line before the
+/// first one that does not go on with it.
+fn find_paragraph_end(bytes: &[u8], from: usize, goes_on: impl Fn(&[u8]) -> bool) -> usize {
+    let mut end = next_line_end(bytes, from);
+    while end < bytes.len() {
+        let next_end = next_line_end(bytes, end + 1);
+        if !goes_on(strip_trailing_cr(&bytes[end + 1..next_end])) {
+            break;
+        }
+        end = next_end;
+    }
+    end
+}
+
+/// The end of the next run of exactly `target_len` backticks. `bytes` ends with
+/// the paragraph, as an inline code span never leaves it (CommonMark §6.1).
+fn find_closing_backtick_run(bytes: &[u8], mut i: usize, target_len: usize) -> Option<usize> {
     while i < bytes.len() {
-        match bytes[i] {
-            b'`' => {
-                let run = count_byte_run(bytes, i, b'`');
-                if run == target_len {
-                    return Some(i + run);
-                }
-                i += run;
-            }
-            b'\n' => {
-                i += 1;
-                let line = &bytes[i..next_line_end(bytes, i)];
-                if !goes_on(strip_trailing_cr(line)) {
-                    return None;
-                }
-            }
-            _ => {
-                i += 1;
-            }
+        if bytes[i] != b'`' {
+            i += 1;
+            continue;
+        }
+        let run = count_byte_run(bytes, i, b'`');
+        i += run;
+        if run == target_len {
+            return Some(i);
         }
     }
     None
@@ -1487,6 +1512,35 @@ Must ignore everything below:
             "# Use `\n`![code](/tmp/b.png)`",
             "- `one\n  ![code](/tmp/b.png)\ntwo`",
             "> `one\n> ![code](/tmp/b.png)`",
+        ];
+        for markdown in code {
+            assert!(
+                extract_local_image_paths(markdown).is_empty(),
+                "{markdown:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn code_spans_in_quoted_lists_end_with_their_item() {
+        let found = [
+            "> 1. Press the ` key\n> 2. ![shot](/tmp/a.png)\n> 3. Press ` again",
+            "> - Press the ` key\n> - ![shot](/tmp/a.png)\n> - Press ` again",
+            "> > 1. Press the ` key\n> > 2. ![shot](/tmp/a.png)\n> > 3. Press ` again",
+            "> - 1. Press the ` key\n>   2. ![shot](/tmp/a.png)\n>   3. Press ` again",
+        ];
+        for markdown in found {
+            assert_eq!(
+                extract_local_image_paths(markdown),
+                vec![PathBuf::from("/tmp/a.png")],
+                "{markdown:?}"
+            );
+        }
+        let code = [
+            "> 1. Press the ` key\n> 2. Run `![code](/tmp/b.png)`",
+            // A number other than 1 does not start a list right after text.
+            "> Press the ` key\n> 2. ![code](/tmp/b.png)\n> 3. Press ` again",
+            "> - Press the ` key\n>   2. ![code](/tmp/b.png)\n>   3. Press ` again",
         ];
         for markdown in code {
             assert!(
