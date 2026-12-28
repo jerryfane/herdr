@@ -800,7 +800,7 @@ fn serve_request(
                     .check_code(now)
                     .map(|code| (code.to_string(), owner_guard_message(code).to_string()))
             };
-            super::site_proxy::serve_site_http_stream_ref(
+            super::site_proxy::serve_site_http_stream(
                 stream,
                 id,
                 params,
@@ -822,7 +822,7 @@ fn serve_request(
                     .check_code(now)
                     .map(|code| (code.to_string(), owner_guard_message(code).to_string()))
             };
-            super::site_proxy::serve_site_ws_ref(
+            super::site_proxy::serve_site_ws(
                 stream,
                 id,
                 params,

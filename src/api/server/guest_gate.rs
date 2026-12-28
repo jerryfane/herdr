@@ -3741,7 +3741,7 @@ fn serve_request(
                     now,
                 )
             };
-            super::site_proxy::serve_site_http_stream_ref(
+            super::site_proxy::serve_site_http_stream(
                 stream,
                 id,
                 params,
@@ -3779,7 +3779,7 @@ fn serve_request(
                     now,
                 )
             };
-            super::site_proxy::serve_site_ws_ref(
+            super::site_proxy::serve_site_ws(
                 stream,
                 id,
                 params,

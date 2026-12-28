@@ -2296,7 +2296,7 @@ fn handle_principal_connection_with_input(
         }
         Method::SiteHttpStream(params) => {
             let result = site_proxy::serve_site_http_stream(
-                stream,
+                &mut stream,
                 request_id.clone(),
                 params,
                 api_tx,
@@ -2318,7 +2318,7 @@ fn handle_principal_connection_with_input(
         }
         Method::SiteWsOpen(params) => {
             let result = site_proxy::serve_site_ws(
-                stream,
+                &mut stream,
                 request_id.clone(),
                 params,
                 api_tx,
