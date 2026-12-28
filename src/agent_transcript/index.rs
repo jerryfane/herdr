@@ -419,9 +419,10 @@ impl<T: AppendScanTarget> ScannedIndex<T> {
     /// Catch up with the file: tail what was appended, or rebuild from scratch
     /// when the file was replaced, truncated or rewritten under the index.
     pub(super) fn refresh(&mut self) -> std::io::Result<File> {
-        self.refresh_with_after_scan_hook(|| {})
+        self.scanner.refresh(&self.path, &mut self.inner, || {})
     }
 
+    #[cfg(test)]
     pub(super) fn refresh_with_after_scan_hook(
         &mut self,
         after_scan: impl FnOnce(),
