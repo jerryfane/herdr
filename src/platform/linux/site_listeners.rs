@@ -19,8 +19,9 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use crate::api::schema::SiteSource;
-use crate::integration::HERDR_PANE_SITE_TOKEN_ENV_VAR;
-use crate::platform::{LoopbackListener, PaneSiteQuery};
+use crate::platform::{
+    env_entries_match_pane, walk_process_tree_checked, LoopbackListener, PaneSiteQuery,
+};
 
 const TCP_LISTEN_STATE: &str = "0A";
 const MAX_PARENT_HOPS: usize = 64;
@@ -54,7 +55,7 @@ pub(crate) fn discover_panes_loopback_listeners(
         return results;
     };
 
-    let mut parent_cache: HashMap<u32, Option<u32>> = HashMap::new();
+    let mut proc_cache: HashMap<u32, Option<(u32, u64)>> = HashMap::new();
 
     for entry in proc_entries.flatten() {
         let Some(pid) = entry
@@ -82,13 +83,13 @@ pub(crate) fn discover_panes_loopback_listeners(
         let Some(stat) = read_proc_stat(pid) else {
             continue;
         };
-        parent_cache.insert(pid, Some(stat.ppid));
+        proc_cache.insert(pid, Some((stat.ppid, stat.start_time_ticks)));
 
         let mut env_bytes_cache: Option<Option<Vec<u8>>> = None;
 
         for (idx, query) in queries.iter().enumerate() {
             let source = if query.pane_root_pid.is_some_and(|root| {
-                root != my_pid && is_in_process_tree(pid, root, my_pid, &mut parent_cache)
+                root != my_pid && is_in_process_tree(pid, root, my_pid, &mut proc_cache)
             }) {
                 Some(SiteSource::ProcessTree)
             } else if let (Some(token), Some(sock)) = (
@@ -167,10 +168,10 @@ pub(crate) fn verify_loopback_listener(
         return false;
     }
 
-    let mut parent_cache: HashMap<u32, Option<u32>> = HashMap::new();
-    parent_cache.insert(pid, Some(stat.ppid));
+    let mut proc_cache: HashMap<u32, Option<(u32, u64)>> = HashMap::new();
+    proc_cache.insert(pid, Some((stat.ppid, stat.start_time_ticks)));
     if query.pane_root_pid.is_some_and(|root| {
-        root != my_pid && is_in_process_tree(pid, root, my_pid, &mut parent_cache)
+        root != my_pid && is_in_process_tree(pid, root, my_pid, &mut proc_cache)
     }) {
         return true;
     }
@@ -333,29 +334,24 @@ fn parse_proc_stat(text: &str) -> Option<ProcStatMeta> {
     })
 }
 
+fn proc_meta_cached(
+    pid: u32,
+    proc_cache: &mut HashMap<u32, Option<(u32, u64)>>,
+) -> Option<(u32, u64)> {
+    *proc_cache
+        .entry(pid)
+        .or_insert_with(|| read_proc_stat(pid).map(|s| (s.ppid, s.start_time_ticks)))
+}
+
 fn is_in_process_tree(
     pid: u32,
     root_pid: u32,
     exclude_pid: u32,
-    parent_cache: &mut HashMap<u32, Option<u32>>,
+    proc_cache: &mut HashMap<u32, Option<(u32, u64)>>,
 ) -> bool {
-    let mut current = pid;
-    for _ in 0..MAX_PARENT_HOPS {
-        if current == root_pid {
-            return true;
-        }
-        if current <= 1 || current == exclude_pid {
-            return false;
-        }
-        let parent = *parent_cache
-            .entry(current)
-            .or_insert_with(|| read_proc_stat(current).map(|s| s.ppid));
-        match parent {
-            Some(p) if p != current && p != 0 => current = p,
-            _ => return false,
-        }
-    }
-    false
+    walk_process_tree_checked(pid, root_pid, exclude_pid, MAX_PARENT_HOPS, |p| {
+        proc_meta_cached(p, proc_cache)
+    })
 }
 
 fn matches_pane_env(pid: u32, site_token: Option<&str>, socket_path: Option<&str>) -> bool {
@@ -383,28 +379,7 @@ fn read_limited_file(path: &Path, limit: usize) -> std::io::Result<Vec<u8>> {
 /// `HERDR_PANE_SITE_TOKEN=<token>` and `HERDR_SOCKET_PATH=<socket_path>`.
 /// `HERDR_PANE_ID` alone is never sufficient.
 pub(crate) fn environ_matches_pane(environ_bytes: &[u8], token: &str, socket_path: &str) -> bool {
-    if token.is_empty() || socket_path.is_empty() {
-        return false;
-    }
-    let mut has_token = false;
-    let mut has_socket = false;
-    for entry in environ_bytes.split(|b| *b == 0) {
-        let Ok(text) = std::str::from_utf8(entry) else {
-            continue;
-        };
-        let Some((key, value)) = text.split_once('=') else {
-            continue;
-        };
-        if key == HERDR_PANE_SITE_TOKEN_ENV_VAR && value == token {
-            has_token = true;
-        } else if key == crate::api::SOCKET_PATH_ENV_VAR && value == socket_path {
-            has_socket = true;
-        }
-        if has_token && has_socket {
-            return true;
-        }
-    }
-    false
+    env_entries_match_pane(environ_bytes.split(|b| *b == 0), token, socket_path)
 }
 
 #[cfg(test)]

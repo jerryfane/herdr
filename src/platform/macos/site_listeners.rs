@@ -8,8 +8,9 @@ use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use crate::api::schema::SiteSource;
-use crate::integration::HERDR_PANE_SITE_TOKEN_ENV_VAR;
-use crate::platform::{LoopbackListener, PaneSiteQuery};
+use crate::platform::{
+    env_entries_match_pane, walk_process_tree_checked, LoopbackListener, PaneSiteQuery,
+};
 
 const MAX_PARENT_HOPS: usize = 64;
 const PROX_FDTYPE_SOCKET: u32 = 2;
@@ -68,7 +69,7 @@ pub(crate) fn discover_panes_loopback_listeners(
     let pids = super::all_pids();
     let mut results: Vec<Vec<LoopbackListener>> = vec![Vec::new(); queries.len()];
     let mut seen: Vec<HashSet<(u32, IpAddr, u16)>> = vec![HashSet::new(); queries.len()];
-    let mut parent_cache: HashMap<u32, Option<u32>> = HashMap::new();
+    let mut proc_cache: HashMap<u32, Option<(u32, u64)>> = HashMap::new();
 
     for pid in pids {
         if pid == 0 || pid == my_pid {
@@ -84,15 +85,15 @@ pub(crate) fn discover_panes_loopback_listeners(
         if listeners.is_empty() {
             continue;
         }
-        parent_cache.insert(pid, Some(bsd.pbi_ppid));
-
         let start_time_token = start_time_from_bsd(&bsd);
+        proc_cache.insert(pid, Some((bsd.pbi_ppid, start_time_token)));
+
         let process_name = comm_from_bsd(&bsd);
         let mut procargs_cache: Option<Option<Vec<u8>>> = None;
 
         for (idx, query) in queries.iter().enumerate() {
             let source = if query.pane_root_pid.is_some_and(|root| {
-                root != my_pid && is_in_process_tree(pid, root, my_pid, &mut parent_cache)
+                root != my_pid && is_in_process_tree(pid, root, my_pid, &mut proc_cache)
             }) {
                 Some(SiteSource::ProcessTree)
             } else if let (Some(token), Some(sock)) = (
@@ -158,10 +159,10 @@ pub(crate) fn verify_loopback_listener(
     if !listeners.iter().any(|(a, p)| *a == addr && *p == port) {
         return false;
     }
-    let mut parent_cache: HashMap<u32, Option<u32>> = HashMap::new();
-    parent_cache.insert(pid, Some(bsd.pbi_ppid));
+    let mut proc_cache: HashMap<u32, Option<(u32, u64)>> = HashMap::new();
+    proc_cache.insert(pid, Some((bsd.pbi_ppid, start_time_from_bsd(&bsd))));
     if query.pane_root_pid.is_some_and(|root| {
-        root != my_pid && is_in_process_tree(pid, root, my_pid, &mut parent_cache)
+        root != my_pid && is_in_process_tree(pid, root, my_pid, &mut proc_cache)
     }) {
         return true;
     }
@@ -278,29 +279,24 @@ fn process_loopback_listen_sockets(pid: u32, loopback_only: bool) -> Vec<(IpAddr
     out
 }
 
+fn bsd_meta_cached(
+    pid: u32,
+    proc_cache: &mut HashMap<u32, Option<(u32, u64)>>,
+) -> Option<(u32, u64)> {
+    *proc_cache
+        .entry(pid)
+        .or_insert_with(|| read_bsd_info(pid).map(|b| (b.pbi_ppid, start_time_from_bsd(&b))))
+}
+
 fn is_in_process_tree(
     pid: u32,
     root_pid: u32,
     exclude_pid: u32,
-    parent_cache: &mut HashMap<u32, Option<u32>>,
+    proc_cache: &mut HashMap<u32, Option<(u32, u64)>>,
 ) -> bool {
-    let mut current = pid;
-    for _ in 0..MAX_PARENT_HOPS {
-        if current == root_pid {
-            return true;
-        }
-        if current <= 1 || current == exclude_pid {
-            return false;
-        }
-        let parent = *parent_cache
-            .entry(current)
-            .or_insert_with(|| read_bsd_info(current).map(|b| b.pbi_ppid));
-        match parent {
-            Some(p) if p != current && p != 0 => current = p,
-            _ => return false,
-        }
-    }
-    false
+    walk_process_tree_checked(pid, root_pid, exclude_pid, MAX_PARENT_HOPS, |p| {
+        bsd_meta_cached(p, proc_cache)
+    })
 }
 
 fn read_procargs2(pid: u32) -> Option<Vec<u8>> {
@@ -376,28 +372,11 @@ fn procargs2_env_matches(buf: &[u8], token: &str, socket_path: &str) -> bool {
             pos += 1;
         }
     }
-    let mut has_token = false;
-    let mut has_socket = false;
-    for entry in buf[pos..].split(|b| *b == 0) {
-        if entry.is_empty() {
-            break;
-        }
-        let Ok(text) = std::str::from_utf8(entry) else {
-            continue;
-        };
-        let Some((key, value)) = text.split_once('=') else {
-            continue;
-        };
-        if key == HERDR_PANE_SITE_TOKEN_ENV_VAR && value == token {
-            has_token = true;
-        } else if key == crate::api::SOCKET_PATH_ENV_VAR && value == socket_path {
-            has_socket = true;
-        }
-        if has_token && has_socket {
-            return true;
-        }
-    }
-    false
+    env_entries_match_pane(
+        buf[pos..].split(|b| *b == 0).take_while(|e| !e.is_empty()),
+        token,
+        socket_path,
+    )
 }
 
 #[cfg(test)]

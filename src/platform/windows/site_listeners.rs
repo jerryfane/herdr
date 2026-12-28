@@ -316,14 +316,11 @@ fn is_in_process_tree(
     proc_map: &HashMap<u32, (u32, String)>,
     time_cache: &mut HashMap<u32, Option<u64>>,
 ) -> bool {
-    walk_process_tree_checked(
-        pid,
-        root_pid,
-        exclude_pid,
-        MAX_PARENT_HOPS,
-        |p| proc_map.get(&p).map(|&(ppid, _)| ppid),
-        |p| process_creation_time_cached(p, time_cache),
-    )
+    walk_process_tree_checked(pid, root_pid, exclude_pid, MAX_PARENT_HOPS, |p| {
+        let ppid = proc_map.get(&p).map(|&(ppid, _)| ppid)?;
+        let time = process_creation_time_cached(p, time_cache)?;
+        Some((ppid, time))
+    })
 }
 
 fn process_creation_time_cached(

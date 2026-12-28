@@ -3153,6 +3153,7 @@ impl PaneRuntime {
             initial_history_ansi: None,
             agent_state: None,
             agent_incarnation: None,
+            site_token: (!self.site_token.is_empty()).then(|| self.site_token.clone()),
         }
     }
 
@@ -3382,6 +3383,7 @@ impl PaneRuntime {
             initial_history_ansi,
             agent_state: _,
             agent_incarnation: _,
+            site_token,
         } = state;
         let pane_id = PaneId::from_raw(pane_id);
         use std::os::fd::FromRawFd;
@@ -3557,7 +3559,7 @@ impl PaneRuntime {
             epoch,
             user_input_seq: Arc::new(AtomicU64::new(0)),
             input_alive: Arc::new(AtomicBool::new(true)),
-            site_token: String::new(),
+            site_token: site_token.unwrap_or_default(),
             detect_handle: Some(detect_handle),
         })
     }
@@ -6701,6 +6703,41 @@ mod tests {
                 modify_other_keys: true,
                 color_scheme_reporting: true,
             })
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fix_8_handoff_preserves_pane_site_token() {
+        use std::os::fd::IntoRawFd as _;
+
+        let mut runtime = PaneRuntime::test_with_screen_bytes(80, 24, b"");
+        runtime.site_token = "tok_handoff_preserve_12345".to_string();
+        let state = runtime.handoff_runtime_state(42);
+        let encoded = serde_json::to_vec(&state).expect("serialize handoff state");
+        let decoded: crate::handoff_runtime::HandoffRuntimeState =
+            serde_json::from_slice(&encoded).expect("deserialize handoff state");
+
+        let (_peer, master) = std::os::unix::net::UnixStream::pair().expect("socket pair");
+        let (events_tx, _events_rx) = crate::events::app_event_channel(8);
+        let imported = PaneRuntime::from_handoff_fd(
+            crate::handoff_runtime::ImportedHandoffRuntime {
+                master_fd: master.into_raw_fd(),
+                state: decoded,
+            },
+            4096,
+            crate::terminal_theme::TerminalTheme::default(),
+            None,
+            events_tx,
+            Arc::new(Notify::new()),
+            Arc::new(RenderSignal::new()),
+        )
+        .expect("import handoff runtime");
+
+        assert_eq!(
+            imported.site_token(),
+            Some("tok_handoff_preserve_12345"),
+            "live handoff must preserve the pane site_token"
         );
     }
 
