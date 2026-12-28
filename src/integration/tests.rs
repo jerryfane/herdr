@@ -1229,7 +1229,7 @@ fn claude_uninstall_keeps_a_script_that_another_home_runs() {
 /// Unlike `!exists()`, this is false for a link that leads nowhere.
 #[cfg(unix)]
 fn is_gone(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_err()
+    fs::symlink_metadata(path).is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// An agent whose config homes can share the hook script through a symlink.
