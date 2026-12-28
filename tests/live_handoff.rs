@@ -7,6 +7,7 @@ use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2145,8 +2146,9 @@ fn live_handoff_bad_expected_protocol_rolls_back_old_server() {
 
 /// Plays the old server to a real import server that must refuse: sends a manifest with
 /// one pane next to an empty session and, once that is `validated`, a file descriptor
-/// for the pane. Returns all the import server answered, and its log.
-fn refused_import(pane: serde_json::Value) -> (String, String) {
+/// for the pane. `open_files` limits the import server's descriptors. Returns all the
+/// import server answered, and its log.
+fn refused_import(pane: serde_json::Value, open_files: Option<libc::rlim_t>) -> (String, String) {
     let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
@@ -2157,7 +2159,8 @@ fn refused_import(pane: serde_json::Value) -> (String, String) {
     let listener = UnixListener::bind(&handoff_socket).unwrap();
     listener.set_nonblocking(true).unwrap();
 
-    let mut importer = Command::new(env!("CARGO_BIN_EXE_herdr"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_herdr"));
+    command
         .args(["server", "--handoff-import"])
         .arg(&handoff_socket)
         .arg("token")
@@ -2172,9 +2175,27 @@ fn refused_import(pane: serde_json::Value) -> (String, String) {
         .env_remove("HERDR_STARTUP_CWD")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+        .stderr(Stdio::null());
+    if let Some(open_files) = open_files {
+        // SAFETY: only async-signal-safe calls run between fork and exec.
+        unsafe {
+            command.pre_exec(move || {
+                // Descriptors leaked by the test runner would count towards the limit.
+                for fd in 3..256 {
+                    libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+                }
+                let limit = libc::rlimit {
+                    rlim_cur: open_files,
+                    rlim_max: open_files,
+                };
+                if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    let mut importer = command.spawn().unwrap();
     register_spawned_herdr_pid(Some(importer.id()));
 
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -2256,15 +2277,9 @@ fn send_fd(stream: &UnixStream, file: &fs::File) {
 #[test]
 fn live_handoff_refusal_of_an_unreadable_manifest_leaks_no_pane_text() {
     let private = "text-from-a-private-pane";
-    let (answered, log) = refused_import(serde_json::json!({
-        "pane_id": 1,
-        "child_pid": 999_999_999,
-        "rows": 24,
-        "cols": 80,
-        "cell_width_px": 0,
-        "cell_height_px": 0,
-        "agent_state": private,
-    }));
+    let mut pane = unknown_pane();
+    pane["agent_state"] = private.into();
+    let (answered, log) = refused_import(pane, None);
 
     let reason = "can't read the handoff manifest (data error at line 1 column ";
     assert!(
@@ -2276,23 +2291,41 @@ fn live_handoff_refusal_of_an_unreadable_manifest_leaks_no_pane_text() {
     assert!(!log.contains(private), "{log}");
 }
 
-/// #1164: the session doesn't have the pane, so restoring fails after `validated`. The
-/// old server must get the reason, once, and not just the end of the stream.
-#[test]
-fn live_handoff_restore_failure_tells_the_old_server_why() {
-    let (answered, _) = refused_import(serde_json::json!({
+/// A pane the session of [`refused_import`] doesn't have.
+fn unknown_pane() -> serde_json::Value {
+    serde_json::json!({
         "pane_id": 1,
         "child_pid": 999_999_999,
         "rows": 24,
         "cols": 80,
         "cell_width_px": 0,
         "cell_height_px": 0,
-    }));
+    })
+}
 
-    assert_eq!(
-        answered,
-        "validated\nrejected handoff import did not consume 1 pane runtime(s)\n"
-    );
+/// #1164: the session doesn't have the pane, so restoring fails after `validated`. The
+/// old server must get the reason, once, and not just the end of the stream. The log
+/// has it once too.
+#[test]
+fn live_handoff_restore_failure_tells_the_old_server_why() {
+    let (answered, log) = refused_import(unknown_pane(), None);
+
+    let reason = "handoff import did not consume 1 pane runtime(s)";
+    assert_eq!(answered, format!("validated\nrejected {reason}\n"));
+    assert_eq!(log.matches(reason).count(), 1, "{log}");
+}
+
+/// #1175: the async runtime can't start. The old server reads a reason sent before the
+/// token as a wrong token.
+#[test]
+fn live_handoff_runtime_failure_tells_the_old_server_why() {
+    // Stdio, the log, the handoff socket and the pane take 6 descriptors, and the
+    // runtime's event loop needs 3 more, so any limit from 6 to 8 stops only the runtime.
+    let (answered, log) = refused_import(unknown_pane(), Some(7));
+
+    let reason = std::io::Error::from_raw_os_error(libc::EMFILE).to_string();
+    assert_eq!(answered, format!("validated\nrejected {reason}\n"));
+    assert_eq!(log.matches(&reason).count(), 1, "{log}");
 }
 
 fn live_handoff_import_failure_rolls_back_old_server_at(failure_point: &str) {

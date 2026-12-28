@@ -192,26 +192,20 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
     let event_hub = api::EventHub::default();
     let server_stop = crate::server::shutdown::ServerStop::default();
 
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .on_thread_start(crate::platform::prepare_server_thread)
-        .build()
-        .map_err(io::Error::other)
-        .inspect_err(|err| crate::server::handoff::reject(&mut stream, err))?;
+    let (rt, mut app, manifest) = receive_and_restore(
+        &mut stream,
+        token,
+        &loaded_config.config,
+        config::config_diagnostic_summary(&loaded_config.diagnostics),
+        api_rx,
+        event_hub.clone(),
+    )
+    .inspect_err(|err| crate::server::handoff::reject(&mut stream, err))?;
 
     let federation_store = Arc::new(std::sync::Mutex::new(
         crate::api::federation_store::FederationStore::default(),
     ));
     let result = rt.block_on(async {
-        let (mut app, manifest) = receive_and_restore(
-            &mut stream,
-            token,
-            &loaded_config.config,
-            config::config_diagnostic_summary(&loaded_config.diagnostics),
-            api_rx,
-            event_hub.clone(),
-        )
-        .inspect_err(|err| crate::server::handoff::reject(&mut stream, err))?;
         crate::server::handoff::report_restored(&mut stream)?;
         if std::env::var("HERDR_TEST_HANDOFF_IMPORT_FAIL").as_deref() == Ok("after_restored") {
             return Err(io::Error::other(
@@ -318,8 +312,9 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
     result
 }
 
-/// The import server's work before `restored`. Runs inside the async runtime, which the
-/// restored panes start their tasks on.
+/// The import server's work before `restored`. Sends the token first, so the old server
+/// reads any failure here as a rejection. Returns the async runtime with the app, whose
+/// restored panes started their tasks on it.
 #[cfg(unix)]
 fn receive_and_restore(
     stream: &mut std::os::unix::net::UnixStream,
@@ -328,7 +323,11 @@ fn receive_and_restore(
     config_diagnostic: Option<String>,
     api_rx: tokio::sync::mpsc::UnboundedReceiver<api::ApiRequestMessage>,
     event_hub: api::EventHub,
-) -> io::Result<(app::App, crate::server::handoff::HandoffManifest)> {
+) -> io::Result<(
+    tokio::runtime::Runtime,
+    app::App,
+    crate::server::handoff::HandoffManifest,
+)> {
     let (mut manifest, fds) = crate::server::handoff::receive(stream, token)?;
     crate::server::handoff::log_import_result(manifest.panes.len());
     let mut imports = HashMap::new();
@@ -342,15 +341,29 @@ fn receive_and_restore(
             },
         );
     }
-    let app = app::App::new_from_handoff(
-        config,
-        config_diagnostic,
-        api_rx,
-        event_hub,
-        &manifest.snapshot,
-        &mut imports,
-    )?;
-    Ok((app, manifest))
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .on_thread_start(crate::platform::prepare_server_thread)
+        .build()
+        .map_err(io::Error::other)?;
+    let restored = rt.block_on(async {
+        app::App::new_from_handoff(
+            config,
+            config_diagnostic,
+            api_rx,
+            event_hub,
+            &manifest.snapshot,
+            &mut imports,
+        )
+    });
+    match restored {
+        Ok(app) => Ok((rt, app, manifest)),
+        Err(err) => {
+            // A plain drop waits for blocking tasks, which would hold back the reason.
+            rt.shutdown_background();
+            Err(err)
+        }
+    }
 }
 
 #[cfg(not(unix))]
