@@ -532,21 +532,217 @@ pub(super) fn resolve_topic_session_path(
     }
 }
 
-pub(super) type AssistantReplies = (String, Vec<(u64, String)>);
+/// Incremental delta returned by [`read_omp_assistant_replies_incremental`].
+pub(super) struct OmpAssistantDelta {
+    pub(super) session_id: String,
+    pub(super) live_prefix: index::BranchPrefix,
+    pub(super) live_reset: bool,
+    pub(super) new_live_replies: Vec<(u64, String)>,
+    /// Key identifying the archived history prefix (`from` entry id), if any.
+    pub(super) archive_anchor: Option<String>,
+    /// Populated only when `archive_anchor` changed relative to `cached_archive_anchor`.
+    pub(super) archived_replies: Option<Vec<(u64, String)>>,
+}
 
-/// Narrow seam for `agent_files`: return `(session_id, [(timestamp_ms, reply_text)])`
-/// for every assistant `reply` entry on the active visible branch, including
-/// archived parts, oldest first.
-pub(super) fn read_assistant_replies(path: &Path) -> Result<AssistantReplies, TranscriptError> {
-    match with_history(path, &Relays::None, |view, archive| {
-        view.history_assistant_replies(archive)
-    }) {
-        Err(TranscriptError::Unavailable(error)) if not_written_yet(path, &error) => Ok((
-            file_session_id(path).unwrap_or_default().to_owned(),
-            Vec::new(),
-        )),
-        res => res,
+/// Read an assistant reply line directly from an already-open `File` at
+/// `(offset, len)` outside any `SessionIndex` lock.
+fn read_assistant_reply_at(
+    file: &mut File,
+    offset: u64,
+    len: u32,
+) -> Result<Option<(u64, String)>, TranscriptError> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    #[cfg(test)]
+    RECORD_READS.set(RECORD_READS.get() + 1);
+    let mut bytes = vec![0u8; len as usize];
+    file.seek(SeekFrom::Start(offset))?;
+    file.read_exact(&mut bytes)?;
+    Ok(parse_assistant_reply_bytes(&bytes))
+}
+
+fn parse_assistant_reply_bytes(bytes: &[u8]) -> Option<(u64, String)> {
+    let line: AssistantLine = serde_json::from_slice(bytes).ok()?;
+    let reply = assistant_reply_text(&line.message)?;
+    let ts_ms = normalize::ts_ms(line.message.timestamp, line.timestamp.as_deref());
+    Some((ts_ms, reply))
+}
+
+/// Narrow incremental seam for `agent_files`: snapshots only the newly appended
+/// live assistant record byte ranges under a brief `SessionIndex` lock, then
+/// reads and parses those records (and any uncached archive history) outside
+/// the session index lock.
+pub(super) fn read_omp_assistant_replies_incremental(
+    path: &Path,
+    prior_live_prefix: index::BranchPrefix,
+    cached_archive_anchor: Option<&str>,
+) -> Result<OmpAssistantDelta, TranscriptError> {
+    struct LiveSnapshot {
+        session_id: String,
+        live_prefix: index::BranchPrefix,
+        live_reset: bool,
+        new_ranges: Vec<(u64, u32)>,
+        archived_from: Option<(u32, u32, String)>,
+        had_any_entries: bool,
     }
+
+    let (mut file, snap) = {
+        let index_arc = cached_index(path);
+        let mut index = index_arc
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let file = match index.refresh() {
+            Ok(file) => file,
+            Err(error) => {
+                *index = SessionIndex::new(path);
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && omp_path::is_session_known_to_have_content(path)
+                {
+                    return Err(TranscriptError::SessionNotFound);
+                }
+                if not_written_yet(path, &error) {
+                    return Ok(OmpAssistantDelta {
+                        session_id: file_session_id(path).unwrap_or_default().to_owned(),
+                        live_prefix: index::BranchPrefix::default(),
+                        live_reset: true,
+                        new_live_replies: Vec::new(),
+                        archive_anchor: None,
+                        archived_replies: None,
+                    });
+                }
+                return Err(error.into());
+            }
+        };
+
+        let branch = index.branch();
+        let archived_from = index
+            .segments
+            .iter()
+            .flat_map(|segment| segment.links.iter().map(|(id, _)| (id, segment.part)))
+            .filter_map(|(id, part)| {
+                let rec = index.find(id)?;
+                let pos = branch.iter().position(|&r| r == rec)?;
+                Some((pos, part, rec))
+            })
+            .max_by_key(|&(pos, part, _)| (pos, std::cmp::Reverse(part)))
+            .and_then(|(pos, part, rec)| {
+                archive::has_part(index.path(), part).then(|| {
+                    let from_id = index.record(rec).id.to_string();
+                    (pos, part, rec, from_id)
+                })
+            });
+
+        let live_start = archived_from.as_ref().map_or(0, |(pos, _, _, _)| *pos);
+        let live_branch = &branch[live_start..];
+        let live_reset = !prior_live_prefix.matches(live_branch);
+        let scan_from = if live_reset {
+            0
+        } else {
+            prior_live_prefix.scanned_len
+        };
+        let mut new_ranges = Vec::new();
+        for &rec_id in &live_branch[scan_from..] {
+            let rec = index.record(rec_id);
+            if rec.kind == Kind::Assistant {
+                new_ranges.push((rec.offset, rec.len));
+            }
+        }
+
+        let snap = LiveSnapshot {
+            session_id: index.session_id().to_owned(),
+            live_prefix: index::BranchPrefix::of(live_branch),
+            live_reset,
+            new_ranges,
+            archived_from: archived_from.map(|(_, part, rec, id)| (rec, part, id)),
+            had_any_entries: !branch.is_empty(),
+        };
+        (file, snap)
+    };
+    // `SessionIndex` lock is now released; all disk reads and JSON parsing happen below.
+
+    let mut new_live_replies = Vec::with_capacity(snap.new_ranges.len());
+    for (offset, len) in snap.new_ranges {
+        if let Some(reply) = read_assistant_reply_at(&mut file, offset, len)? {
+            new_live_replies.push(reply);
+        }
+    }
+
+    let archive_anchor = snap.archived_from.as_ref().map(|(_, _, id)| id.clone());
+    let archived_replies = if let Some((from_rec, first_part, ref anchor_id)) = snap.archived_from {
+        if cached_archive_anchor == Some(anchor_id.as_str()) {
+            None
+        } else {
+            let replies = archive::with_archive(
+                path,
+                |archive| -> Result<Vec<(u64, String)>, TranscriptError> {
+                    let mut part = first_part;
+                    let history_records: Vec<(bool, u32, u64, u32)> = loop {
+                        archive.load(part);
+                        let (history, records) = {
+                            let index_arc = cached_index(path);
+                            let index = index_arc
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            let history = archive.history(&index, from_rec);
+                            let mut recs = Vec::new();
+                            if history.next.is_none() {
+                                for &number in &history.branch {
+                                    if number & ARCHIVED != 0 {
+                                        let rec = archive.record(number);
+                                        if rec.kind == Kind::Assistant {
+                                            recs.push((true, number, rec.offset, rec.len));
+                                        }
+                                    } else {
+                                        let rec = index.record(number);
+                                        if rec.kind == Kind::Assistant {
+                                            recs.push((false, number, rec.offset, rec.len));
+                                        }
+                                    }
+                                }
+                            }
+                            (history.next, recs)
+                        };
+                        match history {
+                            Some(next_part) => part = next_part,
+                            None => break records,
+                        }
+                    };
+                    // Read archived records outside the `SessionIndex` lock.
+                    let reader = archive::Reader::new(archive);
+                    let mut out = Vec::with_capacity(history_records.len());
+                    for (is_archived, number, offset, len) in history_records {
+                        if is_archived {
+                            #[cfg(test)]
+                            RECORD_READS.set(RECORD_READS.get() + 1);
+                            let bytes = reader.read(number)?;
+                            if let Some(reply) = parse_assistant_reply_bytes(&bytes) {
+                                out.push(reply);
+                            }
+                        } else if let Some(reply) = read_assistant_reply_at(&mut file, offset, len)?
+                        {
+                            out.push(reply);
+                        }
+                    }
+                    Ok(out)
+                },
+            )?;
+            Some(replies)
+        }
+    } else {
+        None
+    };
+
+    if snap.had_any_entries {
+        omp_path::remember_session_had_content(path);
+    }
+
+    Ok(OmpAssistantDelta {
+        session_id: snap.session_id,
+        live_prefix: snap.live_prefix,
+        live_reset: snap.live_reset,
+        new_live_replies,
+        archive_anchor,
+        archived_replies,
+    })
 }
 
 /// [`read_page`] without recording the page's background work.
@@ -2606,41 +2802,6 @@ impl View<'_> {
             working,
             form_html,
         })
-    }
-
-    fn history_assistant_replies(
-        &self,
-        archive: Option<&Archive>,
-    ) -> Result<Reach<AssistantReplies>, TranscriptError> {
-        let Some((from, part)) = self.archived_from() else {
-            return Ok(Reach::Done(self.assistant_replies()?));
-        };
-        let Some(archive) = archive else {
-            return Ok(Reach::Part(part));
-        };
-        self.with_older(archive, from, |view, next| match next {
-            Some(part) => Ok(Reach::Part(part)),
-            None => Ok(Reach::Done(view.assistant_replies()?)),
-        })
-    }
-
-    pub(super) fn assistant_replies(&self) -> Result<AssistantReplies, TranscriptError> {
-        let session_id = self.session_id().to_owned();
-        let mut out = Vec::new();
-        for &record in self.branch {
-            if self.record(record).kind != Kind::Assistant {
-                continue;
-            }
-            let Some(line) = self.parse::<AssistantLine>(record)? else {
-                continue;
-            };
-            let Some(reply) = assistant_reply_text(&line.message) else {
-                continue;
-            };
-            let ts_ms = normalize::ts_ms(line.message.timestamp, line.timestamp.as_deref());
-            out.push((ts_ms, reply));
-        }
-        Ok((session_id, out))
     }
 
     /// [`View::contains_reply_image`] of the whole conversation, with what

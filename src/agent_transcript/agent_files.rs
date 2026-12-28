@@ -98,6 +98,69 @@ struct RawMention {
 }
 
 #[derive(Debug, Clone)]
+struct CachedOmpSession {
+    stamp: Option<FileStamp>,
+    session_id: String,
+    archive_key: Option<(Option<[u8; 32]>, String)>,
+    archived_mentions: Vec<RawMention>,
+    live_prefix: super::index::BranchPrefix,
+    live_mentions: Vec<RawMention>,
+    combined: Vec<RawMention>,
+}
+
+struct OmpExtractionCache {
+    entries: HashMap<PathBuf, CachedOmpSession>,
+    order: VecDeque<PathBuf>,
+}
+
+impl OmpExtractionCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn get_if_stamp_matches(
+        &mut self,
+        path: &Path,
+        stamp: FileStamp,
+    ) -> Option<(String, Vec<RawMention>)> {
+        let hit = self
+            .entries
+            .get(path)
+            .filter(|entry| entry.stamp == Some(stamp))
+            .map(|entry| (entry.session_id.clone(), entry.combined.clone()))?;
+        self.touch(path);
+        Some(hit)
+    }
+
+    fn snapshot_prior(&self, path: &Path) -> Option<CachedOmpSession> {
+        self.entries.get(path).cloned()
+    }
+
+    fn insert(&mut self, path: PathBuf, entry: CachedOmpSession) {
+        if !self.entries.contains_key(&path) && self.entries.len() >= CACHE_CAPACITY {
+            if let Some(evict) = self.order.pop_front() {
+                self.entries.remove(&evict);
+            }
+        }
+        self.entries.insert(path.clone(), entry);
+        self.touch(&path);
+    }
+
+    fn touch(&mut self, path: &Path) {
+        if let Some(pos) = self.order.iter().position(|p| p == path) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(path.to_path_buf());
+    }
+}
+
+static OMP_CACHE: LazyLock<Mutex<OmpExtractionCache>> =
+    LazyLock::new(|| Mutex::new(OmpExtractionCache::new()));
+
+#[derive(Debug, Clone)]
 struct CachedSession {
     stamp: FileStamp,
     session_id: String,
@@ -167,9 +230,7 @@ pub(crate) fn list_files_for_omp(
     limit: Option<u32>,
 ) -> Result<AgentFilesPage, TranscriptError> {
     let session_path = super::resolve_topic_session_path(path, topic)?;
-    let (session_id, mentions) = cached_mentions(&session_path, FileStamp::of_omp_session, || {
-        super::read_assistant_replies(&session_path)
-    })?;
+    let (session_id, mentions) = cached_omp_mentions(&session_path)?;
     Ok(build_page(
         &session_id,
         &mentions,
@@ -178,6 +239,114 @@ pub(crate) fn list_files_for_omp(
         before,
         limit,
     ))
+}
+
+fn cached_omp_mentions(path: &Path) -> Result<(String, Vec<RawMention>), TranscriptError> {
+    let stamp = FileStamp::of_omp_session(path);
+    let prior = if let Ok(mut guard) = OMP_CACHE.lock() {
+        if let Some(stamp) = stamp {
+            if let Some(hit) = guard.get_if_stamp_matches(path, stamp) {
+                return Ok(hit);
+            }
+        }
+        guard.snapshot_prior(path)
+    } else {
+        None
+    };
+
+    let archive_digest = stamp.and_then(|s| s.archive_digest);
+    let (prior_live_prefix, prior_live_mentions, prior_archive_key, prior_archived_mentions) =
+        match prior {
+            Some(prev) => (
+                prev.live_prefix,
+                prev.live_mentions,
+                prev.archive_key,
+                prev.archived_mentions,
+            ),
+            None => (
+                super::index::BranchPrefix::default(),
+                Vec::new(),
+                None,
+                Vec::new(),
+            ),
+        };
+    let reusable_archive_anchor = prior_archive_key
+        .as_ref()
+        .filter(|(dig, _)| *dig == archive_digest)
+        .map(|(_, anchor)| anchor.as_str());
+
+    #[cfg(test)]
+    TRANSCRIPT_READ_COUNT.set(TRANSCRIPT_READ_COUNT.get() + 1);
+    let delta = super::read_omp_assistant_replies_incremental(
+        path,
+        prior_live_prefix,
+        reusable_archive_anchor,
+    )?;
+
+    let mut live_mentions = if delta.live_reset {
+        Vec::new()
+    } else {
+        prior_live_mentions
+    };
+    for (ts_ms, reply_text) in delta.new_live_replies {
+        for extracted in extract_reply_file_mentions(&reply_text) {
+            live_mentions.push(RawMention {
+                path: extracted.path,
+                title: extracted.title,
+                named_unix_ms: ts_ms,
+                order: 0,
+            });
+        }
+    }
+
+    let (archive_key, archived_mentions) = match (delta.archive_anchor, delta.archived_replies) {
+        (Some(anchor), Some(replies)) => {
+            let mut extracted_all = Vec::new();
+            for (ts_ms, reply_text) in replies {
+                for extracted in extract_reply_file_mentions(&reply_text) {
+                    extracted_all.push(RawMention {
+                        path: extracted.path,
+                        title: extracted.title,
+                        named_unix_ms: ts_ms,
+                        order: 0,
+                    });
+                }
+            }
+            (Some((archive_digest, anchor)), extracted_all)
+        }
+        (Some(anchor), None) => (Some((archive_digest, anchor)), prior_archived_mentions),
+        (None, _) => (None, Vec::new()),
+    };
+
+    let mut combined = Vec::with_capacity(archived_mentions.len() + live_mentions.len());
+    let mut order: u64 = 0;
+    for m in archived_mentions.iter().chain(live_mentions.iter()) {
+        order = order.saturating_add(1);
+        combined.push(RawMention {
+            path: m.path.clone(),
+            title: m.title.clone(),
+            named_unix_ms: m.named_unix_ms,
+            order,
+        });
+    }
+
+    let final_stamp = stamp.or_else(|| FileStamp::of_omp_session(path));
+    if let Ok(mut guard) = OMP_CACHE.lock() {
+        guard.insert(
+            path.to_path_buf(),
+            CachedOmpSession {
+                stamp: final_stamp,
+                session_id: delta.session_id.clone(),
+                archive_key,
+                archived_mentions,
+                live_prefix: delta.live_prefix,
+                live_mentions,
+                combined: combined.clone(),
+            },
+        );
+    }
+
+    Ok((delta.session_id, combined))
 }
 
 /// List agent-named files for a Claude Code or Codex conversation.
@@ -1664,5 +1833,130 @@ mod tests {
                 .iter()
                 .any(|m| m.path == Path::new("/tmp/after.txt")));
         }
+    }
+
+    #[test]
+    fn r2_f5_omp_append_reads_only_new_records_and_archive_once() {
+        use std::io::Write as _;
+
+        let dir = std::env::temp_dir().join(format!(
+            "herdr-r2-f5-omp-inc-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let session_path = dir.join("sess-r2-f5.jsonl");
+        let archive_dir = dir.join("sess-r2-f5").join("archive");
+        fs::create_dir_all(&archive_dir).unwrap();
+
+        // Build archive part-0001.jsonl with 10 assistant replies.
+        let mut arch_buf = String::new();
+        arch_buf.push_str(
+            r#"{"type":"session","version":3,"id":"sess-r2-f5","timestamp":"2026-12-28T01:00:00Z","cwd":"/tmp"}"#,
+        );
+        arch_buf.push('\n');
+        let mut parent = "null".to_string();
+        for i in 0..10 {
+            let id = format!("arch-a{i}");
+            let ts = 1_735_347_600_000u64 + (i as u64) * 1000;
+            arch_buf.push_str(&format!(
+                r#"{{"type":"message","id":"{id}","parentId":{parent},"timestamp":"2026-12-28T01:00:00Z","message":{{"role":"assistant","content":[{{"type":"text","text":"Archived /tmp/r2-f5-arch-{i}.txt"}}],"stopReason":"stop","timestamp":{ts}}}}}"#
+            ));
+            arch_buf.push('\n');
+            parent = format!("\"{id}\"");
+        }
+        fs::write(archive_dir.join("part-0001.jsonl"), &arch_buf).unwrap();
+
+        // Build live session file referencing archive part 1 + 20 live assistant replies.
+        let mut live_buf = String::new();
+        live_buf.push_str(
+            r#"{"type":"session","version":3,"id":"sess-r2-f5","timestamp":"2026-12-28T01:01:00Z","cwd":"/tmp"}"#,
+        );
+        live_buf.push('\n');
+        live_buf.push_str(
+            r#"{"type":"custom","id":"seg1","parentId":null,"timestamp":"2026-12-28T01:01:00Z","customType":"session-archive-segment","data":{"part":1,"reparentedLinks":[{"entryId":"live-a0","originalParentId":"arch-a9"}]}}"#,
+        );
+        live_buf.push('\n');
+        let mut live_parent = "\"seg1\"".to_string();
+        for i in 0..20 {
+            let id = format!("live-a{i}");
+            let ts = 1_735_347_700_000u64 + (i as u64) * 1000;
+            live_buf.push_str(&format!(
+                r#"{{"type":"message","id":"{id}","parentId":{live_parent},"timestamp":"2026-12-28T01:01:00Z","message":{{"role":"assistant","content":[{{"type":"text","text":"Live /tmp/r2-f5-live-{i}.txt"}}],"stopReason":"stop","timestamp":{ts}}}}}"#
+            ));
+            live_buf.push('\n');
+            live_parent = format!("\"{id}\"");
+        }
+        fs::write(&session_path, &live_buf).unwrap();
+
+        // Initial read: all 30 files (10 archived + 20 live).
+        super::super::RECORD_READS.set(0);
+        let first = list_files_for_omp(&session_path, None, &[], None, None, None).unwrap();
+        let initial_reads = super::super::RECORD_READS.get();
+        assert_eq!(first.files.len(), 30);
+        assert!(
+            initial_reads >= 30,
+            "initial read should read all 30 replies, got {initial_reads}"
+        );
+
+        // Append 1 new assistant reply: must read ONLY the 1 new record (0 archive reads).
+        {
+            let mut f = fs::OpenOptions::new()
+                .append(true)
+                .open(&session_path)
+                .unwrap();
+            writeln!(
+                f,
+                r#"{{"type":"message","id":"live-a20","parentId":"live-a19","timestamp":"2026-12-28T01:02:00Z","message":{{"role":"assistant","content":[{{"type":"text","text":"Appended /tmp/r2-f5-live-20.txt"}}],"stopReason":"stop","timestamp":1735347800000}}}}"#
+            )
+            .unwrap();
+        }
+        super::super::RECORD_READS.set(0);
+        let second = list_files_for_omp(&session_path, None, &[], None, None, None).unwrap();
+        let append_reads = super::super::RECORD_READS.get();
+        assert_eq!(second.files.len(), 31);
+        assert!(
+            second
+                .files
+                .iter()
+                .any(|f| f.path == "/tmp/r2-f5-arch-0.txt"),
+            "archived files must remain present"
+        );
+        assert!(
+            second
+                .files
+                .iter()
+                .any(|f| f.path == "/tmp/r2-f5-live-20.txt"),
+            "newly appended file must be present"
+        );
+        assert!(
+            append_reads <= 1,
+            "appending 1 assistant reply must read at most 1 record (no archive/history re-read), read {append_reads}"
+        );
+
+        // Append 1 user turn (non-assistant): must read 0 records.
+        {
+            let mut f = fs::OpenOptions::new()
+                .append(true)
+                .open(&session_path)
+                .unwrap();
+            writeln!(
+                f,
+                r#"{{"type":"message","id":"live-u1","parentId":"live-a20","timestamp":"2026-12-28T01:02:05Z","message":{{"role":"user","content":"thanks","timestamp":1735347805000}}}}"#
+            )
+            .unwrap();
+        }
+        super::super::RECORD_READS.set(0);
+        let third = list_files_for_omp(&session_path, None, &[], None, None, None).unwrap();
+        let user_reads = super::super::RECORD_READS.get();
+        assert_eq!(third.files.len(), 31);
+        assert_eq!(
+            user_reads, 0,
+            "appending a user turn must read 0 assistant records, read {user_reads}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
