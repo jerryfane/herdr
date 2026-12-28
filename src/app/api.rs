@@ -2143,8 +2143,13 @@ impl App {
             Method::AgentKinds(_) => return self.handle_agent_kinds(request.id),
             Method::FsListDir(params) => return self.handle_fs_list_dir(request.id, params),
             Method::FsReadFile(params) => return self.handle_fs_read_file(request.id, params),
-            Method::FsStatFile(params) => return self.handle_fs_stat_file(request.id, params),
-            Method::FsReadRange(params) => return self.handle_fs_read_range(request.id, params),
+            Method::FsStatFile(_) | Method::FsReadRange(_) => {
+                return responses::encode_error(
+                    request.id,
+                    "invalid_request",
+                    "fs.stat_file and fs.read_range are handled asynchronously by the app runtime",
+                );
+            }
             Method::AgentPrompt(_) | Method::AgentPromptPinned(_) => {
                 return responses::encode_error(
                     request.id,

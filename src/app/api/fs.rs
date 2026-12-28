@@ -9,9 +9,7 @@ use base64::Engine as _;
 
 use super::responses::{encode_error, encode_error_body, encode_success};
 use super::{resolve_list_dir_path, App};
-use crate::api::schema::{
-    ErrorBody, FsReadRangeParams, FsStatFileParams, Method, Request, ResponseResult,
-};
+use crate::api::schema::{ErrorBody, FsReadRangeParams, Method, Request, ResponseResult};
 
 /// Hard cap for a single `fs.read_range` piece (1 MiB).
 pub(crate) const MAX_RANGE_BYTES: u64 = 1024 * 1024;
@@ -211,24 +209,6 @@ impl App {
             }
             _ => false,
         }
-    }
-
-    /// Synchronous fallback for `fs.stat_file` (used by direct `App` tests).
-    pub(super) fn handle_fs_stat_file(&self, id: String, params: FsStatFileParams) -> String {
-        let resolved = match self.resolve_fs_request_path(&params.path, params.target.as_deref()) {
-            Ok(path) => path,
-            Err(error) => return encode_error_body(id, error),
-        };
-        stat_file_response(id, &resolved, params.root_bound.as_deref())
-    }
-
-    /// Synchronous fallback for `fs.read_range` (used by direct `App` tests).
-    pub(super) fn handle_fs_read_range(&self, id: String, params: FsReadRangeParams) -> String {
-        let resolved = match self.resolve_fs_request_path(&params.path, params.target.as_deref()) {
-            Ok(path) => path,
-            Err(error) => return encode_error_body(id, error),
-        };
-        read_range_response(id, &resolved, params)
     }
 }
 
@@ -770,70 +750,24 @@ pub(crate) fn detect_mime(path: &Path, header: &[u8]) -> &'static str {
         return "application/rtf";
     }
 
-    // 2. Text / markup / structured formats (refuse if header has NUL bytes).
+    // 2. Text / markup / structured formats (refuse if header has NUL bytes),
+    // sharing the single extension-to-MIME table with `agent.files`.
+    let (kind, ext_mime) = crate::agent_transcript::agent_files::classify_file(path);
     let looks_binary = header.contains(&0);
     if !looks_binary {
-        if ext == Some("svg") {
-            return "image/svg+xml";
-        }
-        if let Some(mime) = match ext {
-            Some("html" | "htm") => Some("text/html"),
-            Some("css") => Some("text/css"),
-            Some("js" | "mjs" | "cjs") => Some("text/javascript"),
-            Some("ts" | "tsx") => Some("text/typescript"),
-            Some("json" | "jsonl" | "ndjson") => Some("application/json"),
-            Some("xml") => Some("application/xml"),
-            Some("csv") => Some("text/csv"),
-            Some("tsv") => Some("text/tab-separated-values"),
-            Some("md" | "markdown") => Some("text/markdown"),
-            Some("yaml" | "yml") => Some("application/yaml"),
-            Some("toml") => Some("application/toml"),
-            Some(
-                "txt" | "log" | "rs" | "py" | "go" | "swift" | "c" | "h" | "cpp" | "hpp" | "cc"
-                | "java" | "kt" | "rb" | "sh" | "bash" | "zsh" | "sql" | "ini" | "cfg" | "conf"
-                | "env" | "diff" | "patch" | "dockerfile" | "makefile",
-            ) => Some("text/plain"),
-            _ => None,
-        } {
-            return mime;
+        let is_text_ext = matches!(
+            kind,
+            crate::api::schema::AgentFileKind::Text | crate::api::schema::AgentFileKind::Page
+        ) || matches!(ext, Some("svg" | "csv" | "tsv"));
+        if is_text_ext {
+            return ext_mime;
         }
     }
 
     // 3. Fallback extension hints for empty or partial media/archive files
     // where magic bytes were absent (e.g. 0-byte placeholder).
     if header.is_empty() {
-        if let Some(mime) = match ext {
-            Some("pdf") => Some("application/pdf"),
-            Some("png") => Some("image/png"),
-            Some("jpg" | "jpeg") => Some("image/jpeg"),
-            Some("gif") => Some("image/gif"),
-            Some("webp") => Some("image/webp"),
-            Some("mp4" | "m4v") => Some("video/mp4"),
-            Some("mov") => Some("video/quicktime"),
-            Some("webm") => Some("video/webm"),
-            Some("mp3") => Some("audio/mpeg"),
-            Some("wav") => Some("audio/wav"),
-            Some("m4a") => Some("audio/mp4"),
-            Some("aac") => Some("audio/aac"),
-            Some("flac") => Some("audio/flac"),
-            Some("ogg") => Some("audio/ogg"),
-            Some("opus") => Some("audio/opus"),
-            Some("zip") => Some("application/zip"),
-            Some("tar") => Some("application/x-tar"),
-            Some("gz") => Some("application/gzip"),
-            Some("docx") => {
-                Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document")
-            }
-            Some("xlsx") => {
-                Some("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-            }
-            Some("pptx") => {
-                Some("application/vnd.openxmlformats-officedocument.presentationml.presentation")
-            }
-            _ => None,
-        } {
-            return mime;
-        }
+        return ext_mime;
     }
 
     "application/octet-stream"
@@ -842,7 +776,7 @@ pub(crate) fn detect_mime(path: &Path, header: &[u8]) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::schema::{FsReadFileParams, Request};
+    use crate::api::schema::{FsReadFileParams, FsStatFileParams, Request};
     use crate::app::App;
     use serde_json::Value;
 
@@ -871,10 +805,17 @@ mod tests {
     }
 
     fn call(app: &mut App, method: Method) -> Value {
-        let raw = app.handle_api_request(Request {
+        let req = Request {
             id: "req-1".into(),
             method,
-        });
+        };
+        let raw = if matches!(req.method, Method::FsStatFile(_) | Method::FsReadRange(_)) {
+            let (tx, rx) = std::sync::mpsc::channel();
+            assert!(app.handle_deferred_fs_range_request(req, tx));
+            rx.recv().unwrap()
+        } else {
+            app.handle_api_request(req)
+        };
         serde_json::from_str(&raw).unwrap()
     }
 
@@ -1510,5 +1451,60 @@ mod tests {
         drop(freed);
         drop(held_a);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_handle_api_request_rejects_fs_stat_and_read_range_as_async() {
+        let mut app = test_app();
+        for method in [
+            Method::FsStatFile(FsStatFileParams {
+                path: "/tmp/anything".into(),
+                target: None,
+                root_bound: None,
+                principal_key: None,
+            }),
+            Method::FsReadRange(FsReadRangeParams {
+                path: "/tmp/anything".into(),
+                target: None,
+                offset: 0,
+                length: 16,
+                version: None,
+                root_bound: None,
+                principal_key: None,
+            }),
+        ] {
+            let raw = app.handle_api_request(Request {
+                id: "sync-check".into(),
+                method,
+            });
+            let body: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(
+                body["error"]["code"], "invalid_request",
+                "synchronous handler must reject deferred fs range methods: {body}"
+            );
+        }
+    }
+
+    #[test]
+    fn classify_file_and_detect_mime_agree_on_extensions() {
+        for (name, sample) in [
+            ("config.yaml", &b"key: value\n"[..]),
+            ("config.yml", &b"key: value\n"[..]),
+            ("Cargo.toml", &b"[package]\nname = \"x\"\n"[..]),
+            ("data.json", &b"{\"a\":1}\n"[..]),
+            ("notes.md", &b"# title\n"[..]),
+            ("table.csv", &b"a,b\n1,2\n"[..]),
+            ("page.html", &b"<html></html>"[..]),
+            ("icon.svg", &b"<svg></svg>"[..]),
+            ("empty.pdf", &b""[..]),
+        ] {
+            let path = Path::new(name);
+            let (_, class_mime) = crate::agent_transcript::agent_files::classify_file(path);
+            let stat_mime = detect_mime(path, sample);
+            assert_eq!(
+                class_mime, stat_mime,
+                "MIME mismatch for {name}: classify_file={class_mime}, detect_mime={stat_mime}"
+            );
+        }
     }
 }
