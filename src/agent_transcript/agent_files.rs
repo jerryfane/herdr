@@ -2241,11 +2241,13 @@ mod tests {
                 super::super::omp_path::resolve_omp_session_path_or_original(&initial_path);
             let cached = list_files_for_omp(&resolved, None, &[], None, None, None).unwrap();
 
-            // Fresh read from an empty cache (copy to a unique sibling path or clear OMP_CACHE).
-            if let Ok(mut guard) = OMP_CACHE.lock() {
-                guard.entries.remove(&resolved);
-            }
+            // A read from an empty cache; the incremental entry goes back afterwards, so an
+            // error that builds up over several steps shows too.
+            let incremental = OMP_CACHE.lock().unwrap().entries.remove(&resolved);
             let fresh = list_files_for_omp(&resolved, None, &[], None, None, None).unwrap();
+            if let Some(entry) = incremental {
+                OMP_CACHE.lock().unwrap().insert(resolved.clone(), entry);
+            }
             let summary = |page: &AgentFilesPage| -> Vec<(String, String, u64)> {
                 page.files
                     .iter()
