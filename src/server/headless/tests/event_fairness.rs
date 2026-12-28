@@ -446,6 +446,71 @@ async fn server_loop_applies_due_topics_switch_after_harmless_backlog() {
     shutdown_test_runtimes(&mut server);
 }
 
+/// A switch waits for a topic last seen running, and nobody follows the
+/// agent's changes: only the loop's own check can learn that the topic ended.
+#[cfg(unix)]
+#[tokio::test]
+async fn server_loop_asks_the_agent_again_when_a_waiting_topics_switch_is_due_a_check() {
+    let (mut server, terminal_id, _public_pane_id, _pty_rx) =
+        arm_due_topics_switch_server("loop-ask-again");
+    server.app.topics_switch_armed.clear();
+    let agent = crate::agent_topics::control::tests::FakeControl::start(
+        "loop-ask-again",
+        |_| serde_json::json!({"success": true, "data": {"topics": []}}),
+    );
+    server
+        .app
+        .agent_controls
+        .register(terminal_id.clone(), agent.endpoint(std::process::id()));
+    server
+        .app
+        .agent_controls
+        .handle(terminal_id.as_str())
+        .unwrap()
+        .list
+        .apply_change("Plan", api::schema::AgentTopicChangeReason::TurnStarted);
+    let now = Instant::now();
+    let due = now - Duration::from_secs(1);
+    server.app.topics_ask_again.insert(terminal_id, due);
+    assert_eq!(
+        server
+            .app
+            .next_headless_loop_deadline_with_git_refresh(now, false, false),
+        Some(due),
+        "the check must be part of the loop's next deadline"
+    );
+
+    let (api_tx, api_rx) = mpsc::unbounded_channel();
+    server.app.api_rx = api_rx;
+    let (respond_to, _responses) = std::sync::mpsc::channel();
+    let stopper = std::thread::spawn(move || {
+        let asked = std::iter::from_fn(|| agent.frames.recv_timeout(Duration::from_secs(30)).ok())
+            .any(|frame| frame["type"] == "topics_list");
+        api_tx
+            .send(api::ApiRequestMessage {
+                request: api::schema::Request {
+                    id: "stop".into(),
+                    method: api::schema::Method::ServerStop(api::schema::EmptyParams::default()),
+                },
+                respond_to,
+                response_write_complete: None,
+            })
+            .unwrap();
+        asked
+    });
+
+    tokio::time::timeout(Duration::from_secs(60), server.run())
+        .await
+        .expect("server loop must stop")
+        .expect("server loop exits cleanly");
+
+    assert!(
+        stopper.join().unwrap(),
+        "the loop never asked the agent for its topics"
+    );
+    shutdown_test_runtimes(&mut server);
+}
+
 #[tokio::test]
 async fn api_handler_exhaustive_internal_drain_advances_topics_switch_fence() {
     let (mut server, terminal_id, _public_pane_id, _pty_rx) =
