@@ -5406,7 +5406,7 @@ fn session_index_resets_when_a_longer_rewrite_moves_the_last_entry_a_little() {
     let mut session = Fixture::new("rewrite-moves-last-entry");
     session.user("user-AAAA");
     session.assistant(vec![text("reply-1111")], "stop");
-    let generation = || with_index(&session.path, |view| view.index.generation).unwrap();
+    let generation = || with_index(&session.path, |view| Ok(view.index.generation)).unwrap();
     let before = generation();
 
     let original = std::fs::read_to_string(&session.path).unwrap();
