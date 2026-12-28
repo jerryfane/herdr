@@ -31,24 +31,25 @@ pub(crate) struct PaneSiteQuery<'a> {
 /// Walks parent pointers from `pid` toward `root_pid`, rejecting any hop where
 /// the parent process was created *after* the child (PID reuse after parent exit)
 /// or where either process's creation time cannot be read.
-// Called by Windows listener verification and cross-platform unit tests.
-#[allow(dead_code)]
-pub(crate) fn walk_process_tree_checked<P, T>(
+// Called by Linux, macOS, and Windows listener verification and unit tests.
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "macos", windows, test)),
+    allow(dead_code)
+)]
+pub(crate) fn walk_process_tree_checked<F>(
     pid: u32,
     root_pid: u32,
     exclude_pid: u32,
     max_hops: usize,
-    mut parent_of: P,
-    mut creation_time_of: T,
+    mut info_of: F,
 ) -> bool
 where
-    P: FnMut(u32) -> Option<u32>,
-    T: FnMut(u32) -> Option<u64>,
+    F: FnMut(u32) -> Option<(u32, u64)>,
 {
     if pid == 0 || root_pid == 0 || pid == exclude_pid || root_pid == exclude_pid {
         return false;
     }
-    let Some(mut child_time) = creation_time_of(pid) else {
+    let Some((mut next_ppid, mut child_time)) = info_of(pid) else {
         return false;
     };
     let mut current = pid;
@@ -59,20 +60,56 @@ where
         if current == 0 || current == exclude_pid {
             return false;
         }
-        let Some(ppid) = parent_of(current) else {
-            return false;
-        };
+        let ppid = next_ppid;
         if ppid == 0 || ppid == current || ppid == exclude_pid {
             return false;
         }
-        let Some(parent_time) = creation_time_of(ppid) else {
+        let Some((parent_ppid, parent_time)) = info_of(ppid) else {
             return false;
         };
         if parent_time > child_time {
             return false;
         }
         current = ppid;
+        next_ppid = parent_ppid;
         child_time = parent_time;
+    }
+    false
+}
+
+/// Checks whether NUL-separated `KEY=VALUE` environment entries carry BOTH
+/// `HERDR_PANE_SITE_TOKEN=<token>` and `HERDR_SOCKET_PATH=<socket_path>`.
+/// `HERDR_PANE_ID` alone is never sufficient.
+// Called by Linux and macOS detached-listener matching and unit tests.
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "macos", test)),
+    allow(dead_code)
+)]
+pub(crate) fn env_entries_match_pane<'a>(
+    entries: impl IntoIterator<Item = &'a [u8]>,
+    token: &str,
+    socket_path: &str,
+) -> bool {
+    if token.is_empty() || socket_path.is_empty() {
+        return false;
+    }
+    let mut has_token = false;
+    let mut has_socket = false;
+    for entry in entries {
+        let Ok(text) = std::str::from_utf8(entry) else {
+            continue;
+        };
+        let Some((key, value)) = text.split_once('=') else {
+            continue;
+        };
+        if key == crate::integration::HERDR_PANE_SITE_TOKEN_ENV_VAR && value == token {
+            has_token = true;
+        } else if key == crate::api::SOCKET_PATH_ENV_VAR && value == socket_path {
+            has_socket = true;
+        }
+        if has_token && has_socket {
+            return true;
+        }
     }
     false
 }
@@ -1660,53 +1697,39 @@ mod tests {
         // Normal chain: root(10, t=100) -> mid(20, t=200) -> child(30, t=300)
         let parents: HashMap<u32, u32> = [(30, 20), (20, 10), (10, 1)].into_iter().collect();
         let times: HashMap<u32, u64> = [(10, 100), (20, 200), (30, 300)].into_iter().collect();
-        assert!(walk_process_tree_checked(
-            30,
-            10,
-            999,
-            64,
-            |p| parents.get(&p).copied(),
-            |p| times.get(&p).copied(),
-        ));
+        assert!(walk_process_tree_checked(30, 10, 999, 64, |p| {
+            Some((parents.get(&p).copied()?, times.get(&p).copied()?))
+        }));
 
         // PID reuse: unrelated listener(30, t=150) has stale ppid=10,
         // while new pane shell reused PID 10 at t=500 (> 150).
         let reused_parents: HashMap<u32, u32> = [(30, 10), (10, 1)].into_iter().collect();
         let reused_times: HashMap<u32, u64> = [(10, 500), (30, 150)].into_iter().collect();
         assert!(
-            !walk_process_tree_checked(
-                30,
-                10,
-                999,
-                64,
-                |p| reused_parents.get(&p).copied(),
-                |p| reused_times.get(&p).copied(),
-            ),
+            !walk_process_tree_checked(30, 10, 999, 64, |p| {
+                Some((
+                    reused_parents.get(&p).copied()?,
+                    reused_times.get(&p).copied()?,
+                ))
+            }),
             "reused parent PID started after child must be rejected"
         );
 
         // Intermediate hop PID reuse: child(30, t=300) -> mid(20, t=400) -> root(10, t=100)
         let mid_reused_times: HashMap<u32, u64> =
             [(10, 100), (20, 400), (30, 300)].into_iter().collect();
-        assert!(!walk_process_tree_checked(
-            30,
-            10,
-            999,
-            64,
-            |p| parents.get(&p).copied(),
-            |p| mid_reused_times.get(&p).copied(),
-        ));
+        assert!(!walk_process_tree_checked(30, 10, 999, 64, |p| {
+            Some((
+                parents.get(&p).copied()?,
+                mid_reused_times.get(&p).copied()?,
+            ))
+        }));
 
         // Missing creation time must fail closed.
         let missing_times: HashMap<u32, u64> = [(30, 300)].into_iter().collect();
-        assert!(!walk_process_tree_checked(
-            30,
-            10,
-            999,
-            64,
-            |p| parents.get(&p).copied(),
-            |p| missing_times.get(&p).copied(),
-        ));
+        assert!(!walk_process_tree_checked(30, 10, 999, 64, |p| {
+            Some((parents.get(&p).copied()?, missing_times.get(&p).copied()?))
+        }));
     }
 }
 
