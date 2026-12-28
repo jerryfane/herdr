@@ -151,7 +151,7 @@ pub(crate) fn extract_local_image_paths(markdown: &str) -> Vec<PathBuf> {
         }
 
         let text = &markdown[..text_end];
-        if let Some(next) = blocks.skip_html_text(text.as_bytes(), i, in_html, false) {
+        if let Some(next) = blocks.skip_html_text(bytes, text_end, i, in_html, false) {
             i = next;
             continue;
         }
@@ -694,9 +694,9 @@ pub(super) struct Blocks {
     /// line ends it (CommonMark §5.2).
     empty_item: bool,
     /// Raw HTML can outlive a blank line that ends a Markdown HTML block.
-    html_text: Option<HtmlText>,
-    /// Don't rescan the paragraph for a delimiter known to be absent.
-    missing_ends: [bool; 3 + RAW_TEXT_TAGS.len()],
+    html_text_end: usize,
+    /// Don't rescan a paragraph or reply for a delimiter known to be absent.
+    missing_through: [usize; HtmlText::COUNT],
 }
 
 impl Blocks {
@@ -706,7 +706,6 @@ impl Blocks {
     pub(super) fn enter(&mut self, bytes: &[u8], start: usize, end: &mut usize) -> BlockKind {
         let line_end = next_line_end(bytes, start);
         *end = advance_past_newline(bytes, line_end);
-        self.missing_ends.fill(false);
         let line = &bytes[start..line_end];
         let (mut line, depth) = Line::enter(line, &self.open);
         let inside = depth == self.open.depth();
@@ -716,7 +715,7 @@ impl Blocks {
         if !inside {
             self.open.close_to(depth);
             self.fence = None;
-            self.html_text = None;
+            self.html_text_end = 0;
         }
         if line.text.is_empty() {
             if after_empty_item {
@@ -772,69 +771,74 @@ impl Blocks {
 
     fn skip_raw_text(
         &mut self,
-        text: &[u8],
+        search: &[u8],
+        block_end: usize,
         start: usize,
-        in_html: bool,
         open: HtmlText,
-        index: usize,
+        in_html: bool,
     ) -> usize {
-        if !self.missing_ends[index] {
-            if let Some(len) = open.end(&text[start..]) {
-                return start + len;
+        let missing = &mut self.missing_through[open.slot()];
+        if *missing < search.len() {
+            if let Some(len) = open.end(&search[start..]) {
+                self.html_text_end = start + len;
+                return self.html_text_end.min(block_end);
             }
-            if in_html {
-                self.html_text = Some(open);
-                return text.len();
-            }
-            self.missing_ends[index] = true;
+            *missing = search.len();
         }
-        start
+        // An unmatched opener in prose is literal. Raw text in an HTML
+        // block cannot extend past that block without a closing delimiter.
+        if in_html {
+            block_end
+        } else {
+            start
+        }
     }
 
     /// Skip non-element HTML text in both picture and file extraction. Only
     /// raw HTML blocks can open a span that continues beyond this paragraph.
     pub(super) fn skip_html_text(
         &mut self,
-        text: &[u8],
+        reply: &[u8],
+        block_end: usize,
         i: usize,
         in_html: bool,
         include_links: bool,
     ) -> Option<usize> {
-        if let Some(open) = &self.html_text {
-            return Some(match open.end(&text[i..]) {
-                Some(len) => {
-                    self.html_text = None;
-                    i + len
-                }
-                None => text.len(),
-            });
+        if i < self.html_text_end {
+            return Some(self.html_text_end.min(block_end));
         }
+        let text = &reply[..block_end];
         if text[i] != b'<' || (!in_html && is_escaped(text, i)) {
             return None;
         }
         let rest = &text[i..];
+        let search = if in_html { reply } else { text };
         if rest.starts_with(b"<!--") {
             // `<!-->` is a whole comment.
-            return Some(self.skip_raw_text(text, i + 2, in_html, HtmlText::Delimited(b"-->"), 0));
+            return Some(self.skip_raw_text(search, block_end, i + 2, HtmlText::Comment, in_html));
         }
         if rest.starts_with(b"<?") {
-            return Some(self.skip_raw_text(text, i + 2, in_html, HtmlText::Delimited(b"?>"), 1));
+            return Some(self.skip_raw_text(
+                search,
+                block_end,
+                i + 2,
+                HtmlText::Instruction,
+                in_html,
+            ));
         }
         if rest.starts_with(b"<![CDATA[") {
-            return Some(self.skip_raw_text(text, i + 9, in_html, HtmlText::Delimited(b"]]>"), 2));
+            return Some(self.skip_raw_text(search, block_end, i + 9, HtmlText::Cdata, in_html));
         }
         if !rest.get(1).is_some_and(u8::is_ascii_alphabetic) {
             return None;
         }
-        // The file extractor handles autolink destinations itself.
-        if !include_links && !in_html {
-            if let Some(len) = uri_autolink(rest) {
-                return Some(i + len);
-            }
+        // Only the file extractor needs the destination of a URI autolink.
+        if let Some(len) = uri_autolink(rest) {
+            return (!include_links).then_some(i + len);
         }
-        let len = HTML_TAG_RE
-            .find(&rest[..rest.len().min(MAX_HTML_TAG_BYTES)])?
-            .end();
+        let Some(len) = html_tag_len(rest) else {
+            return Some(i + 1);
+        };
         let name_end = 1 + rest[1..len]
             .iter()
             .position(|b| b.is_ascii_whitespace() || matches!(b, b'/' | b'>'))?;
@@ -843,17 +847,16 @@ impl Blocks {
             return None;
         }
         if !rest[..len].ends_with(b"/>") {
-            if let Some((index, &tag)) = RAW_TEXT_TAGS
+            if let Some(index) = RAW_TEXT_TAGS
                 .iter()
-                .enumerate()
-                .find(|(_, tag)| name.eq_ignore_ascii_case(tag))
+                .position(|tag| name.eq_ignore_ascii_case(tag))
             {
                 return Some(self.skip_raw_text(
-                    text,
+                    search,
+                    block_end,
                     i + len,
+                    HtmlText::Element(index),
                     in_html,
-                    HtmlText::Element(tag),
-                    3 + index,
                 ));
             }
         }
@@ -882,16 +885,39 @@ pub(super) fn uri_autolink(rest: &[u8]) -> Option<usize> {
     URI.find(rest).map(|link| link.end())
 }
 
+pub(super) fn html_tag_len(rest: &[u8]) -> Option<usize> {
+    HTML_TAG_RE
+        .find(&rest[..rest.len().min(MAX_HTML_TAG_BYTES)])
+        .map(|tag| tag.end())
+}
+
 enum HtmlText {
-    Delimited(&'static [u8]),
-    Element(&'static [u8]),
+    Comment,
+    Instruction,
+    Cdata,
+    Element(usize),
 }
 
 impl HtmlText {
-    fn end(&self, bytes: &[u8]) -> Option<usize> {
+    const COUNT: usize = 3 + RAW_TEXT_TAGS.len();
+
+    fn slot(&self) -> usize {
         match self {
-            Self::Delimited(end) => find_subslice(bytes, end).map(|pos| pos + end.len()),
-            Self::Element(name) => {
+            Self::Comment => 0,
+            Self::Instruction => 1,
+            Self::Cdata => 2,
+            Self::Element(index) => 3 + index,
+        }
+    }
+
+    fn end(&self, bytes: &[u8]) -> Option<usize> {
+        let delimited = |end: &[u8]| find_subslice(bytes, end).map(|pos| pos + end.len());
+        match self {
+            Self::Comment => delimited(b"-->"),
+            Self::Instruction => delimited(b"?>"),
+            Self::Cdata => delimited(b"]]>"),
+            Self::Element(index) => {
+                let name = RAW_TEXT_TAGS[*index];
                 let mut offset = 0;
                 while let Some(pos) = find_subslice(&bytes[offset..], b"</") {
                     offset += pos + 2;
@@ -1920,6 +1946,8 @@ Must ignore everything below:
         for prefix in [
             "<https://example.test/Rubik's_Cube> has ",
             "Runs when i <n, output ",
+            "Runs when i <img width, output ",
+            "<title> is now set from config.\n\nSee ",
             "Removed the <?php opener.\n\n",
             "Set the <title> from config.\n\n",
             "Removed the <script> tag. ",

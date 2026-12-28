@@ -21,8 +21,9 @@ use crate::api::schema::{AgentFileItem, AgentFileKind};
 use super::external::ExternalFormat;
 use super::file_identity::{ctime_of_metadata, FileIdentity, UnixTimestamp};
 use super::inline_images::{
-    count_byte_run, find_closing_backtick_run, is_escaped, normalize_local_image_path,
-    starts_with_ascii_case_insensitive, uri_autolink, BlockKind, Blocks,
+    count_byte_run, find_closing_backtick_run, html_tag_len, is_escaped,
+    normalize_local_image_path, starts_with_ascii_case_insensitive, uri_autolink, BlockKind,
+    Blocks,
 };
 use super::TranscriptError;
 
@@ -787,7 +788,7 @@ pub(crate) fn extract_reply_file_mentions(markdown: &str) -> Vec<ExtractedMentio
         }
 
         let text = &markdown[..text_end];
-        if let Some(next) = blocks.skip_html_text(text.as_bytes(), i, in_html, true) {
+        if let Some(next) = blocks.skip_html_text(bytes, text_end, i, in_html, true) {
             i = next;
             continue;
         }
@@ -1150,25 +1151,7 @@ fn parse_html_file_tag(markdown: &str, start: usize) -> Option<(Option<Extracted
         return None;
     };
 
-    let limit = (start + MAX_DEST_LEN + 256).min(bytes.len());
-    let mut end = start + tag_prefix_len;
-    let mut quote: Option<u8> = None;
-    while end < limit {
-        let b = bytes[end];
-        if let Some(q) = quote {
-            if b == q {
-                quote = None;
-            }
-        } else if b == b'"' || b == b'\'' {
-            quote = Some(b);
-        } else if b == b'>' {
-            break;
-        }
-        end += 1;
-    }
-    if end >= limit || bytes[end] != b'>' {
-        return None;
-    }
+    let end = start + html_tag_len(rest)? - 1;
     let tag_inner = &markdown[start + tag_prefix_len..end];
     // A missing destination still consumes the tag: a title is not another file.
     let mention = extract_html_attr(tag_inner, attr_name)
@@ -2030,6 +2013,9 @@ mod tests {
         for text in [
             "<https://example.test/Rubik's_Cube> has [report](/tmp/report.pdf) and <https://example.test/Rubik's_Cube>",
             "Runs when i <n, output /tmp/report.pdf -> done",
+            "Runs when i <a and b, output /tmp/report.pdf -> done",
+            "Runs when i <img width, output [report](/tmp/report.pdf) -> done",
+            "<title> is now set from config.\n\nSee [report](/tmp/report.pdf)",
             "Set the page <title> from config.\n\nSee [report](/tmp/report.pdf)",
             "Removed the <?php opener.\n\nSee [report](/tmp/report.pdf)",
             "Removed the <script> tag. See [report](/tmp/report.pdf)",
