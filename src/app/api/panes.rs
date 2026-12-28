@@ -3514,22 +3514,24 @@ mod tests {
         let key_file = format!("{}\nabc/def+ghi/jkl\n{}", pem("BEGIN"), pem("END"));
         let uuid = "1b4e28ba-2fa1-11d2-883f-0016d3cca427";
         let commit = "6fda7166".repeat(5);
+        let lowercase = "4k2m9x8v".repeat(6);
+        let hides = |message: &str, secrets: &[&str]| {
+            let shown = secrets.iter().fold(message.to_owned(), |shown, secret| {
+                shown.replace(secret, "[redacted]")
+            });
+            (message.to_owned(), shown)
+        };
         let hidden = [
-            (
-                format!("401 Incorrect API key provided: sk-proj-{secret}"),
-                "401 Incorrect API key provided: [redacted]".to_owned(),
+            // Keys and logins in no labelled place.
+            hides(&format!("400 unknown account {secret}"), &[&secret]),
+            hides(&format!("bad key csk-{lowercase}"), &[&lowercase]),
+            hides(
+                "session 01JGK3Q8ZV5W7X9Y2B4D6F8H0M saved",
+                &["01JGK3Q8ZV5W7X9Y2B4D6F8H0M"],
             ),
-            (
-                format!("403 for https://me:{secret}@proxy.test/v1?key={secret}&alt=sse"),
-                "403 for https://[redacted]@proxy.test/v1?key=[redacted]&alt=sse".to_owned(),
-            ),
-            (
-                "401 Authorization: Bearer abc-def-123".to_owned(),
-                "401 Authorization: Bearer [redacted]".to_owned(),
-            ),
-            (
-                format!("400 unknown account {secret}"),
-                "400 unknown account [redacted]".to_owned(),
+            hides(
+                &format!("403 for https://me:{secret}@proxy.test/v1?key={secret}&alt=sse"),
+                &[&format!("me:{secret}"), &secret],
             ),
             (
                 format!("400 bad key hf_{letters}"),
@@ -3540,168 +3542,144 @@ mod tests {
                 "400 bad key [redacted credential, 46 chars]".to_owned(),
             ),
             (
-                "login failed: password=hunter2, retry".to_owned(),
-                "login failed: password=[redacted], retry".to_owned(),
-            ),
-            (
-                r#"refused {"secret_access_key": "abc/DEF+ghi/jkl"}"#.to_owned(),
-                r#"refused {"secret_access_key": "[redacted]"}"#.to_owned(),
-            ),
-            (
-                format!("invalid api key: {uuid}"),
-                "invalid api key: [redacted]".to_owned(),
-            ),
-            (
-                "Invalid token: Bearer abc-def-123".to_owned(),
-                "Invalid token: Bearer [redacted]".to_owned(),
-            ),
-            (
-                format!(r#"401 {{"token":"Bearer {commit}"}}"#),
-                r#"401 {"token":"Bearer [redacted]"}"#.to_owned(),
-            ),
-            (
-                "X-Api-Key: Basic dXNlcjpwYXNz".to_owned(),
-                "X-Api-Key: Basic [redacted]".to_owned(),
-            ),
-            (
-                "401 Authorization: Bearer Xk29dkqmslwo".to_owned(),
-                "401 Authorization: Bearer [redacted]".to_owned(),
-            ),
-            (
-                format!("bad key csk-{}", "4k2m9x8v".repeat(6)),
-                "bad key csk-[redacted]".to_owned(),
-            ),
-            (
-                format!("Your API key:\n{uuid}"),
-                "Your API key:\n[redacted]".to_owned(),
-            ),
-            (
-                "unknown key: password=hunter".to_owned(),
-                "unknown key: password=[redacted]".to_owned(),
-            ),
-            (
-                "SECRET_KEY=correcthorsebattery".to_owned(),
-                "SECRET_KEY=[redacted]".to_owned(),
-            ),
-            (
-                "private_key: correct-horse-battery".to_owned(),
-                "private_key: [redacted]".to_owned(),
-            ),
-            (
-                format!("refresh_token={}", &letters[..20]),
-                "refresh_token=[redacted]".to_owned(),
-            ),
-            (
-                "auth-token: horse, sessionKey=horse, signing key: abc-def-123, encryption_key=horse"
-                    .to_owned(),
-                "auth-token: [redacted], sessionKey=[redacted], signing key: [redacted], encryption_key=[redacted]"
-                    .to_owned(),
-            ),
-            (
-                format!("token: QaZw-{}", &letters[4..]),
-                "token: [redacted]".to_owned(),
-            ),
-            (
-                "session 01JGK3Q8ZV5W7X9Y2B4D6F8H0M saved".to_owned(),
-                "session [redacted] saved".to_owned(),
-            ),
-            (
-                "Password:\nhunter2".to_owned(),
-                "Password:\n[redacted]".to_owned(),
-            ),
-            (
-                "Authorization: Basic dXNlcjpwYXNz".to_owned(),
-                "Authorization: Basic [redacted]".to_owned(),
-            ),
-            (
-                format!("Invalid token: Bearer {}", &letters[..20]),
-                "Invalid token: Bearer [redacted]".to_owned(),
-            ),
-            (
-                "sent Bearer abcdef0123456789 and `Basic dXNlcjpwYXNz`".to_owned(),
-                "sent Bearer [redacted] and `Basic [redacted]".to_owned(),
-            ),
-            (
-                "**Password:** hunter2".to_owned(),
-                "**Password:** [redacted]".to_owned(),
-            ),
-            (
-                "**Password:**\nhunter2".to_owned(),
-                "**Password:**\n[redacted]".to_owned(),
-            ),
-            (
-                "**API key**: abc-def-123".to_owned(),
-                "**API key**: [redacted]".to_owned(),
-            ),
-            (
-                "`API_KEY`: `abc-def-123`".to_owned(),
-                "`API_KEY`: `[redacted]".to_owned(),
-            ),
-            (
-                r#"password := "hunter2""#.to_owned(),
-                r#"password := "[redacted]""#.to_owned(),
-            ),
-            (
-                r#"secret => "hunter2""#.to_owned(),
-                r#"secret => "[redacted]""#.to_owned(),
-            ),
-            (
-                r#"SECRET_KEY = "correct horse battery", retry"#.to_owned(),
-                r#"SECRET_KEY = "[redacted]", retry"#.to_owned(),
-            ),
-            (
-                "password: 'correct horse battery'".to_owned(),
-                "password: '[redacted]'".to_owned(),
-            ),
-            (
-                format!("SECRET_KEY_BASE={commit}"),
-                "SECRET_KEY_BASE=[redacted]".to_owned(),
-            ),
-            (
-                format!("sent Bearer {}", &letters[..20]),
-                "sent Bearer [redacted]".to_owned(),
-            ),
-            (
-                format!("**Authorization:** Bearer {}", &letters[..10]),
-                "**Authorization:** Bearer [redacted]".to_owned(),
-            ),
-            (
-                format!("Invalid token:\nAuthorization: Bearer {}", &letters[..10]),
-                "Invalid token:\nAuthorization: Bearer [redacted]".to_owned(),
-            ),
-            (
-                "authorization: https://docs.test/a?key=abc-def-123".to_owned(),
-                "authorization: https://docs.test/a?key=[redacted]".to_owned(),
-            ),
-            (
                 format!("cannot load {key_file} here"),
                 format!(
                     "cannot load [redacted private key, {} chars] here",
                     key_file.len()
                 ),
             ),
+            // Behind a label that is one name, "API key", "secret" or "password".
+            hides(
+                &format!("401 Incorrect API key provided: sk-proj-{secret}"),
+                &[&format!("sk-proj-{secret}")],
+            ),
+            hides("login failed: password=hunter2, retry", &["hunter2"]),
+            hides("unknown key: password=hunter", &["hunter"]),
+            hides(
+                r#"refused {"secret_access_key": "abc/DEF+ghi/jkl"}"#,
+                &["abc/DEF+ghi/jkl"],
+            ),
+            hides(&format!("invalid api key: {uuid}"), &[uuid]),
+            hides(&format!("Your API key:\n{uuid}"), &[uuid]),
+            hides("API key: horse", &["horse"]),
+            hides("Password:\nhunter2", &["hunter2"]),
+            hides("Password:\n```\nhunter2\n```", &["hunter2"]),
+            hides("SECRET_KEY=correcthorsebattery", &["correcthorsebattery"]),
+            hides("private_key: correct-horse-battery", &["correct-horse-battery"]),
+            hides(&format!("refresh_token={}", &letters[..20]), &[&letters[..20]]),
+            hides(
+                "auth-token: horse, sessionKey=horse, signing key: abc-def-123, encryption_key=horse",
+                &["horse", "abc-def-123"],
+            ),
+            hides(&format!("SECRET_KEY_BASE={commit}"), &[&commit]),
+            hides("API_KEY_PROD=abc-def-123", &["abc-def-123"]),
+            // The same labels in Markdown and code.
+            hides("**Password:** hunter2", &["hunter2"]),
+            hides("**Password:**\nhunter2", &["hunter2"]),
+            hides("**API key**: abc-def-123", &["abc-def-123"]),
+            hides("`API_KEY`: `abc-def-123`", &["abc-def-123"]),
+            hides("Password: `correct horse battery`", &["correct horse battery"]),
+            hides(r#"password := "hunter2""#, &["hunter2"]),
+            hides(r#"secret => "hunter2""#, &["hunter2"]),
+            hides("password => hunter2", &["hunter2"]),
+            hides(
+                r#"SECRET_KEY = "correct horse battery", retry"#,
+                &["correct horse battery"],
+            ),
+            hides(r#"password = "correct\" horse", retry"#, &[r#"correct\" horse"#]),
+            hides("password: 'correct horse battery'", &["correct horse battery"]),
+            // Behind the same words with a space.
+            hides("Private key: hunter2", &["hunter2"]),
+            hides("Secret key: s3cr3t", &["s3cr3t"]),
+            hides("Secret key: correct-horse-battery", &["correct-horse-battery"]),
+            hides("Access token = hunter", &["hunter"]),
+            hides(
+                r#""access token": "correct horse battery""#,
+                &["correct horse battery"],
+            ),
+            hides(&format!("Refresh token: {}", &letters[..26]), &[&letters[..26]]),
+            hides("Access token:\nabc12", &["abc12"]),
+            // Behind any other "key" or "token".
+            hides(&format!("token: QaZw-{}", &letters[4..]), &[&format!("QaZw-{}", &letters[4..])]),
+            hides(r#""token": "abc-def-123 expires soon""#, &["abc-def-123"]),
+            // Behind a scheme.
+            hides("401 Authorization: Bearer abc-def-123", &["abc-def-123"]),
+            hides("401 Authorization: Bearer Xk29dkqmslwo", &["Xk29dkqmslwo"]),
+            hides("Authorization: Basic dXNlcjpwYXNz", &["dXNlcjpwYXNz"]),
+            hides("X-Api-Key: Basic dXNlcjpwYXNz", &["dXNlcjpwYXNz"]),
+            hides("Invalid token: Bearer abc-def-123", &["abc-def-123"]),
+            hides(&format!(r#"401 {{"token":"Bearer {commit}"}}"#), &[&commit]),
+            hides(&format!("Invalid token: Bearer {}", &letters[..20]), &[&letters[..20]]),
+            hides(
+                "sent Bearer abcdef0123456789 and `Basic dXNlcjpwYXNz`",
+                &["abcdef0123456789", "dXNlcjpwYXNz`"],
+            ),
+            hides(&format!("sent Bearer {}", &letters[..20]), &[&letters[..20]]),
+            hides(&format!("**Authorization:** Bearer {}", &letters[..10]), &[&letters[..10]]),
+            hides(
+                &format!("Invalid token:\nAuthorization: Bearer {}", &letters[..10]),
+                &[&letters[..10]],
+            ),
+            hides(
+                &format!("Invalid token:\nAuthorization: Basic {}", &letters[..10]),
+                &[&letters[..10]],
+            ),
+            // In a link behind a label.
+            hides("authorization: https://docs.test/a?key=abc-def-123", &["abc-def-123"]),
+            hides("authorization: https://login.test/cb?code=abc-def-123", &["abc-def-123"]),
+            hides("token: https://x.test/hook/abc-def-123", &["abc-def-123"]),
+            hides(
+                "webhook key: https://discord.test/api/webhooks/1234/abcDEF",
+                &["abcDEF"],
+            ),
         ];
         let kept = [
+            // Reasons behind a label.
             "401 invalid x-api-key".to_owned(),
-            "Basic authentication needs the basic subscription".to_owned(),
-            r#"Unrecognized key: "strict""#.to_owned(),
-            "Duplicate key: createdAt".to_owned(),
-            "Unknown key: additionalProperties".to_owned(),
-            "What should be the primary key: id or uuid?".to_owned(),
-            "Enter your API key:\n\nOpen the settings page".to_owned(),
-            "Set up a basic TypeScript project".to_owned(),
-            "a basic JavaScript example and a basic WebSocket server".to_owned(),
-            "Wrote a basic README.md".to_owned(),
-            "Basic setup_script.sh is done".to_owned(),
-            "Duplicate key: email".to_owned(),
-            "Unknown key: Content-Security-Policy-Report-Only".to_owned(),
             "Failed to refresh token: 401 Unauthorized: Your refresh token has already been used"
                 .to_owned(),
             "Failed to refresh token: invalid_grant".to_owned(),
             "Failed to refresh access token: invalid_grant".to_owned(),
+            "Failed to refresh access token: JSONDecodeError".to_owned(),
             "Failed to load private key: No such file or directory".to_owned(),
+            "Failed to load private key: x509: malformed certificate".to_owned(),
+            r#"Unrecognized key: "strict""#.to_owned(),
+            r#"Unexpected token: "line 12 of the file""#.to_owned(),
+            "Duplicate key: email".to_owned(),
+            "Duplicate key: createdAt".to_owned(),
+            "Unknown key: additionalProperties".to_owned(),
+            "Unknown key: Content-Security-Policy-Report-Only".to_owned(),
+            "What should be the primary key: id or uuid?".to_owned(),
+            "monkey: banana".to_owned(),
+            "Enter your API key:\n\nOpen the settings page".to_owned(),
             "authorization: https://github.com/systemd/systemd/blob/v252/src/core/service.c#L4103-L4104"
                 .to_owned(),
+            // Code and field names.
+            "- Rename `From/ToPrivateKey` => `DecodePrivateKey`/`EncodePrivateKey`".to_owned(),
+            "map(key => users2[key])".to_owned(),
+            "tokens.map(token => sha256(token))".to_owned(),
+            "Click `Password:`, then `Open`".to_owned(),
+            "if (e.key === KeyCode.Digit1)".to_owned(),
+            "let key = PublicKey::from_base64(text)".to_owned(),
+            "access_token_expires_at: 2026-12-28T01:44:11Z".to_owned(),
+            r#""refresh_token_expires_in":15897600"#.to_owned(),
+            "password_updated_at: 2026-12-28".to_owned(),
+            "secret_name: prod-db-2026".to_owned(),
+            "api_key_id: 12345678".to_owned(),
+            "password=*** host=localhost".to_owned(),
+            // Ordinary words behind "basic" and "bearer".
+            "Basic authentication needs the basic subscription".to_owned(),
+            "Set up a basic TypeScript project".to_owned(),
+            "a basic JavaScript example and a basic WebSocket server".to_owned(),
+            "Wrote a basic README.md".to_owned(),
+            "Basic setup_script.sh is done".to_owned(),
+            "a basic step-by-step guide".to_owned(),
+            "Authorization: Bearer undefined".to_owned(),
+            r#"format!("Bearer {relay_secret}").as_str()"#.to_owned(),
+            r#"WWW-Authenticate: Bearer resource_metadata="https://docs.test/a""#.to_owned(),
+            "Bearer access_token, Bearer YOUR_API_KEY or Bearer ${API_TOKEN}".to_owned(),
+            "a bearer JavaScript client".to_owned(),
+            // Hashes and paths.
             format!("contract 0x{commit}"),
             "built /nix/store/zxv7n1kq9w2m4r8p5s3d6f0ghjklabci-herdr-0.7.0/bin/herdr".to_owned(),
             format!("pushed {commit} with src/app/api/panes.rs, run {uuid}"),
