@@ -1443,6 +1443,120 @@ fn codex_uninstall_keeps_a_link_that_another_home_follows() {
     let _ = fs::remove_dir_all(base);
 }
 
+#[cfg(unix)]
+#[test]
+fn codex_uninstall_defers_links_when_a_peer_config_is_unreadable() {
+    let _lock = integration_env_lock();
+    let base = unique_base();
+    let [peer, leaves, owner] = ["peer", "leaves", "owner"].map(|name| base.join(name));
+    CODEX_SHARING.create(&base, &[&peer, &leaves], &owner, true);
+    CODEX_SHARING.install(&peer);
+    CODEX_SHARING.install(&leaves);
+    let config = peer.join(CODEX_SHARING.config);
+    let commands = fs::read(&config).unwrap();
+    fs::remove_file(&config).unwrap();
+    // A directory cannot be read as a config, even by root.
+    fs::create_dir(&config).unwrap();
+    let message = CODEX_SHARING.uninstall(&leaves);
+    fs::remove_dir(&config).unwrap();
+    fs::write(&config, commands).unwrap();
+    CODEX_SHARING.check_commands(&peer, Some(&leaves));
+    assert!(message.contains("retry uninstall"), "{message}");
+    fs::write(&config, "{}").unwrap();
+    CODEX_SHARING.uninstall(&leaves);
+    assert!(is_gone(&leaves.join(CODEX_SHARING.script)));
+    clear_integration_path_env();
+    let _ = fs::remove_dir_all(base);
+}
+
+#[cfg(unix)]
+#[test]
+fn codex_uninstall_keeps_user_links_but_removes_the_terminal_script() {
+    let _lock = integration_env_lock();
+    for depth in [2, if cfg!(target_os = "linux") { 40 } else { 3 }] {
+        let base = unique_base();
+        let home = base.join("home");
+        fs::create_dir_all(&home).unwrap();
+        let entry = home.join(CODEX_SHARING.script);
+        let target = base.join("generated");
+        let mut next = target.clone();
+        let mut user_links = Vec::new();
+        for n in 1..depth {
+            let link = base.join(format!("choice-{n}"));
+            std::os::unix::fs::symlink(&next, &link).unwrap();
+            user_links.push(link.clone());
+            next = link;
+        }
+        std::os::unix::fs::symlink(&next, &entry).unwrap();
+        CODEX_SHARING.install(&home);
+        assert!(target.is_file());
+        CODEX_SHARING.uninstall(&home);
+        assert!(is_gone(&entry));
+        assert!(is_gone(&target));
+        assert!(user_links.iter().all(|link| link.is_symlink()));
+        clear_integration_path_env();
+        let _ = fs::remove_dir_all(base);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn codex_uninstall_can_retry_a_failed_target_removal() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let _lock = integration_env_lock();
+    let base = unique_base();
+    let [home, owner] = ["home", "owner"].map(|name| base.join(name));
+    CODEX_SHARING.create(&base, &[&home], &owner, false);
+    CODEX_SHARING.install(&home);
+    let entry = home.join(CODEX_SHARING.script);
+    let target = owner.join(CODEX_SHARING.script);
+    let permissions = fs::metadata(&owner).unwrap().permissions();
+    fs::set_permissions(&owner, fs::Permissions::from_mode(0o555)).unwrap();
+    // Privileged runners can remove the file even here.
+    let can_write = fs::write(owner.join("probe"), "").is_ok();
+    let result = uninstall_target(CODEX_SHARING.target);
+    fs::set_permissions(&owner, permissions).unwrap();
+    if can_write {
+        result.unwrap();
+    } else {
+        assert!(result.is_err());
+        assert!(entry.is_file(), "the retry lost its route to the script");
+        CODEX_SHARING.uninstall(&home);
+    }
+    assert!(is_gone(&entry));
+    assert!(is_gone(&target));
+    clear_integration_path_env();
+    let _ = fs::remove_dir_all(base);
+}
+
+#[cfg(unix)]
+#[test]
+fn claude_uninstall_distinguishes_a_separate_same_named_script() {
+    let _lock = integration_env_lock();
+    let base = unique_base();
+    let home = base.join("home");
+    CLAUDE_SHARING.create(&base, &[&home], &home, false);
+    CLAUDE_SHARING.install(&home);
+    let custom = home.join("custom").join(CLAUDE_HOOK_INSTALL_NAME);
+    fs::create_dir_all(custom.parent().unwrap()).unwrap();
+    fs::write(&custom, "echo custom").unwrap();
+    let file = home.join("settings.json");
+    let mut settings: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    let command = hook_command(&custom, Some("session"));
+    settings["hooks"]["SessionStart"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"hooks":[{"type":"command","command":command}]}));
+    fs::write(&file, settings.to_string()).unwrap();
+    CLAUDE_SHARING.uninstall(&home);
+    assert!(is_gone(&home.join(CLAUDE_SHARING.script)));
+    assert_eq!(fs::read_to_string(custom).unwrap(), "echo custom");
+    assert!(session_start_commands(&file).contains(&command));
+    clear_integration_path_env();
+    let _ = fs::remove_dir_all(base);
+}
+
 /// The uninstall of a script from an older version says which file is left, and
 /// once that is deleted a new install can be uninstalled completely.
 #[cfg(unix)]

@@ -28,6 +28,19 @@ const SHARED_BY_MARKER: &str = "# HERDR_SHARED_BY=";
 const UNLISTED_HOMES_NOTE: &str = "# HERDR_SHARED_BY can lack homes of an older version\n";
 const INCOMPLETE: &str = "# HERDR_SHARED_BY_INCOMPLETE=1\n";
 
+/// The list and the information about its completeness must describe the same file.
+fn participants(path: &Path) -> io::Result<(Vec<PathBuf>, bool)> {
+    let content = match fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), false)),
+        Err(err) => return Err(err),
+    };
+    let users = list_in(&content, SHARED_BY_MARKER);
+    let incomplete =
+        users.is_none() || content.contains(INCOMPLETE) || content.contains(UNLISTED_HOMES_NOTE);
+    Ok((users.unwrap_or_default(), incomplete))
+}
+
 /// Writes the hook script `content` to `hook_path`. `active` are the hooks that
 /// the config file of its home runs until now.
 pub(crate) fn write_session_hook(
@@ -116,9 +129,34 @@ pub(crate) fn uninstall_script(
         running.extend(scripts);
     }
     running.retain(|script| is_same_file(script, hook_path));
-    let used: Vec<PathBuf> = running.iter().flat_map(|script| links(script)).collect();
-    let mut unused = links(hook_path);
-    unused.retain(|file| !used.contains(file));
+    let mut used = HashSet::new();
+    for script in &running {
+        used.extend(links(script)?);
+    }
+    let chain = links(hook_path)?;
+    let keep_entry = chain.first().is_some_and(|file| used.contains(file));
+    for script in active {
+        for listing in std::iter::once(script.clone()).chain(other_hooks(script)) {
+            forget_home(&listing, dir, hook_path, keep_entry)?;
+        }
+    }
+    // Traversal establishes dependencies, not ownership. Only installed entry points
+    // and the generated script itself are ours to remove.
+    let mut owned: HashSet<_> = users
+        .iter()
+        .filter_map(|script| entry_path(script).ok())
+        .collect();
+    if let Some(first) = chain.first() {
+        owned.insert(first.clone());
+    }
+    if let Some(target) = &outside {
+        owned.insert(target.clone());
+    }
+    let unused: Vec<_> = chain
+        .into_iter()
+        .filter(|file| owned.contains(file) && !used.contains(file))
+        .collect();
+    let homes_unknown = outside.is_some() && incomplete;
 
     let keep = |reason: String| -> io::Result<ScriptRemoval> {
         let script = outside.unwrap_or_else(|| hook_path.to_path_buf());
@@ -175,6 +213,16 @@ fn links(script: &Path) -> io::Result<Vec<PathBuf>> {
         chain.push(file);
     }
     Ok(chain)
+}
+
+fn entry_path(path: &Path) -> io::Result<PathBuf> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("missing hook directory"))?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::other("missing hook name"))?;
+    Ok(fs::canonicalize(parent)?.join(name))
 }
 
 /// The scripts that the config home of the script `user` runs, or gets back
@@ -251,7 +299,10 @@ fn home_of<'a>(script: &'a Path, dir: &Path, hook_path: &Path) -> Option<&'a Pat
 
 /// The scripts that `script` took over from, last installed first.
 fn other_hooks(script: &Path) -> Vec<PathBuf> {
-    listed(script, OTHER_HOOKS_MARKER).unwrap_or_default()
+    fs::read_to_string(script)
+        .ok()
+        .and_then(|content| list_in(&content, OTHER_HOOKS_MARKER))
+        .unwrap_or_default()
 }
 
 fn list_in(content: &str, marker: &str) -> Option<Vec<PathBuf>> {
