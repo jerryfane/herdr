@@ -847,7 +847,10 @@ impl AppendScanTarget for SessionRecords {
                         || contains(body, b"github.com\\/"))
             }
             Kind::ToolResult | Kind::ReviewResult if is_shell_result => {
-                contains(body, b"github.com/") || contains(body, b"github.com\\/")
+                contains(body, b"github.com/")
+                    || contains(body, b"github.com\\/")
+                    || memchr::memmem::find(body, b"Reopened pull request ").is_some()
+                    || memchr::memmem::find(body, b" is marked as \\\"ready for review").is_some()
             }
             _ => false,
         };
