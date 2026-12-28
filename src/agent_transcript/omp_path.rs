@@ -104,6 +104,9 @@ impl OmpPathCache {
     }
 
     fn mark_known_written(&mut self, key: PathBuf, now: Instant) {
+        if matches!(self.entries.get(&key), Some(CacheEntry::Missing { .. })) {
+            self.entries.remove(&key);
+        }
         if self.known_written.len() >= MAX_CACHE_ENTRIES && !self.known_written.contains_key(&key) {
             if let Some(oldest) = self
                 .known_written
@@ -160,7 +163,7 @@ pub(crate) fn is_session_known_to_have_content(path: &Path) -> bool {
 /// On `NotFound`, consults the relocation/backoff cache and performs a bounded
 /// single-level sibling scan under the same `sessions/` root.
 pub(crate) fn resolve_omp_session_path(reported: &Path) -> OmpSessionPathResolution {
-    resolve_omp_session_path_with(reported, &CACHE, Instant::now(), None)
+    resolve_omp_session_path_with(reported, &CACHE, Instant::now())
 }
 
 /// Convenience wrapper returning the resolved path if found, or `reported` if
@@ -186,37 +189,48 @@ fn resolve_omp_session_path_with(
     reported: &Path,
     cache: &Mutex<OmpPathCache>,
     now: Instant,
-    scan_counter: Option<&std::sync::atomic::AtomicUsize>,
 ) -> OmpSessionPathResolution {
-    // Hot path: one stat, no lock, no directory scan.
+    // Hot path: one stat, zero directory scans. A successful stat of the
+    // regular file is direct evidence that this path existed, so remember it
+    // and clear any prior pre-creation miss backoff.
     match std::fs::metadata(reported) {
-        Ok(_) => return OmpSessionPathResolution::Existing(reported.to_path_buf()),
+        Ok(meta) => {
+            if meta.is_file() {
+                let mut guard = cache
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.mark_known_written(reported.to_path_buf(), now);
+            }
+            return OmpSessionPathResolution::Existing(reported.to_path_buf());
+        }
         Err(err) if err.kind() != ErrorKind::NotFound => {
             return OmpSessionPathResolution::Existing(reported.to_path_buf());
         }
         Err(_) => {}
     }
 
-    // Check cached relocation or active miss backoff.
-    let (cached_relocated, previous_backoff) = {
+    // Check cached relocation or active miss backoff (only for files never
+    // observed to exist).
+    let (cached_relocated, previous_backoff, known_written) = {
         let mut guard = cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let known = guard.is_known_written(reported);
         match guard.entries.get_mut(reported) {
             Some(CacheEntry::Relocated { path, touched_at }) => {
                 *touched_at = now;
-                (Some(path.clone()), None)
+                (Some(path.clone()), None, known)
             }
             Some(CacheEntry::Missing {
                 scanned_at,
                 backoff,
             }) => {
-                if now.saturating_duration_since(*scanned_at) < *backoff {
+                if !known && now.saturating_duration_since(*scanned_at) < *backoff {
                     return OmpSessionPathResolution::Missing;
                 }
-                (None, Some(*backoff))
+                (None, (!known).then_some(*backoff), known)
             }
-            None => (None, None),
+            None => (None, None, known),
         }
     };
 
@@ -226,16 +240,10 @@ fn resolve_omp_session_path_with(
         }
     }
 
-    if let Some(counter) = scan_counter {
-        counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    }
-
     if let Some(found) = scan_sibling_folders(reported) {
         let mut guard = cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let known =
-            guard.known_written.contains_key(reported) || guard.known_written.contains_key(&found);
         guard.insert(
             reported.to_path_buf(),
             CacheEntry::Relocated {
@@ -243,27 +251,27 @@ fn resolve_omp_session_path_with(
                 touched_at: now,
             },
         );
-        if known {
-            guard.mark_known_written(reported.to_path_buf(), now);
-            guard.mark_known_written(found.clone(), now);
-        }
+        guard.mark_known_written(reported.to_path_buf(), now);
+        guard.mark_known_written(found.clone(), now);
         return OmpSessionPathResolution::Relocated(found);
     }
 
-    let next_backoff = match previous_backoff {
-        Some(prev) => prev.saturating_mul(2).min(MISSING_BACKOFF_MAX),
-        None => MISSING_BACKOFF_INITIAL,
-    };
-    let mut guard = cache
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    guard.insert(
-        reported.to_path_buf(),
-        CacheEntry::Missing {
-            scanned_at: now,
-            backoff: next_backoff,
-        },
-    );
+    if !known_written {
+        let next_backoff = match previous_backoff {
+            Some(prev) => prev.saturating_mul(2).min(MISSING_BACKOFF_MAX),
+            None => MISSING_BACKOFF_INITIAL,
+        };
+        let mut guard = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.insert(
+            reported.to_path_buf(),
+            CacheEntry::Missing {
+                scanned_at: now,
+                backoff: next_backoff,
+            },
+        );
+    }
     OmpSessionPathResolution::Missing
 }
 
@@ -405,7 +413,7 @@ fn read_header_session_id(path: &Path) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     use serde_json::json;
 
@@ -461,11 +469,10 @@ mod tests {
             "sess-1",
         );
         let cache = Mutex::new(OmpPathCache::default());
-        let scans = AtomicUsize::new(0);
 
-        let res = resolve_omp_session_path_with(&path, &cache, Instant::now(), Some(&scans));
+        let res = resolve_omp_session_path_with(&path, &cache, Instant::now());
         assert_eq!(res, OmpSessionPathResolution::Existing(path));
-        assert_eq!(scans.load(Ordering::Relaxed), 0);
+        assert!(cache.lock().unwrap().entries.is_empty());
     }
 
     #[test]
@@ -496,7 +503,7 @@ mod tests {
         .unwrap();
 
         let cache = Mutex::new(OmpPathCache::default());
-        let res = resolve_omp_session_path_with(&reported, &cache, Instant::now(), None);
+        let res = resolve_omp_session_path_with(&reported, &cache, Instant::now());
         assert_eq!(
             res,
             OmpSessionPathResolution::Relocated(std::fs::canonicalize(&newer_match).unwrap())
@@ -525,7 +532,7 @@ mod tests {
         .unwrap();
 
         let cache = Mutex::new(OmpPathCache::default());
-        let res = resolve_omp_session_path_with(&reported, &cache, Instant::now(), None);
+        let res = resolve_omp_session_path_with(&reported, &cache, Instant::now());
         assert_eq!(res, OmpSessionPathResolution::Missing);
     }
 
@@ -561,7 +568,7 @@ mod tests {
         symlink(&outside_file, real_sibling.join(name)).unwrap();
 
         let cache = Mutex::new(OmpPathCache::default());
-        let res = resolve_omp_session_path_with(&reported, &cache, Instant::now(), None);
+        let res = resolve_omp_session_path_with(&reported, &cache, Instant::now());
         assert_eq!(res, OmpSessionPathResolution::Missing);
     }
 
@@ -574,55 +581,88 @@ mod tests {
         let reported = old_dir.join(name);
 
         let cache = Mutex::new(OmpPathCache::default());
-        let scans = AtomicUsize::new(0);
         let t0 = Instant::now();
 
-        // First poll scans once and records a miss.
+        // First poll scans once and records a miss with initial 2s backoff.
         assert_eq!(
-            resolve_omp_session_path_with(&reported, &cache, t0, Some(&scans)),
+            resolve_omp_session_path_with(&reported, &cache, t0),
             OmpSessionPathResolution::Missing
         );
-        assert_eq!(scans.load(Ordering::Relaxed), 1);
 
-        // Repeated polls within the initial 2s backoff do NOT rescan.
+        // Even if a sibling file appears during the 2s backoff, repeated polls
+        // do NOT rescan until the backoff expires.
+        let appeared = tmp.write_session("--tmp-late--", name, "sess-gone");
         assert_eq!(
-            resolve_omp_session_path_with(
-                &reported,
-                &cache,
-                t0 + Duration::from_millis(500),
-                Some(&scans)
-            ),
+            resolve_omp_session_path_with(&reported, &cache, t0 + Duration::from_millis(500)),
             OmpSessionPathResolution::Missing
         );
         assert_eq!(
-            resolve_omp_session_path_with(
-                &reported,
-                &cache,
-                t0 + Duration::from_millis(1500),
-                Some(&scans)
-            ),
+            resolve_omp_session_path_with(&reported, &cache, t0 + Duration::from_millis(1500)),
             OmpSessionPathResolution::Missing
         );
-        assert_eq!(scans.load(Ordering::Relaxed), 1);
 
-        // Once backoff expires (>= 2s), it scans once more and doubles backoff to 4s.
+        // Remove it before t1 so the expiry scan misses again and doubles backoff to 4s.
+        std::fs::remove_file(&appeared).unwrap();
         let t1 = t0 + MISSING_BACKOFF_INITIAL;
         assert_eq!(
-            resolve_omp_session_path_with(&reported, &cache, t1, Some(&scans)),
+            resolve_omp_session_path_with(&reported, &cache, t1),
             OmpSessionPathResolution::Missing
         );
-        assert_eq!(scans.load(Ordering::Relaxed), 2);
 
-        // Poll 3s after t1 is still inside the doubled 4s backoff.
+        // A sibling file placed after t1 is not seen at t1 + 3s (inside 4s backoff),
+        // then IS found once the 4s backoff expires.
+        let appeared_again = tmp.write_session("--tmp-late--", name, "sess-gone");
         assert_eq!(
-            resolve_omp_session_path_with(
-                &reported,
-                &cache,
-                t1 + Duration::from_secs(3),
-                Some(&scans)
-            ),
+            resolve_omp_session_path_with(&reported, &cache, t1 + Duration::from_secs(3)),
             OmpSessionPathResolution::Missing
         );
-        assert_eq!(scans.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            resolve_omp_session_path_with(&reported, &cache, t1 + Duration::from_secs(4)),
+            OmpSessionPathResolution::Relocated(std::fs::canonicalize(&appeared_again).unwrap())
+        );
+    }
+
+    #[test]
+    fn moved_file_found_immediately_after_prior_missing_backoff() {
+        let tmp = TempSessionsRoot::new("move-after-backoff");
+        let name = "2026-10-23T10-00-00-000Z_sess-move-backoff.jsonl";
+        let old_dir = tmp.sessions().join("--tmp-old--");
+        std::fs::create_dir_all(&old_dir).unwrap();
+        let reported = old_dir.join(name);
+
+        let cache = Mutex::new(OmpPathCache::default());
+        let t0 = Instant::now();
+
+        // Client polls the unwritten new chat for ~70s until backoff reaches 30s.
+        let mut t = t0;
+        for step in [0u64, 2, 4, 8, 16, 30] {
+            t += Duration::from_secs(step);
+            assert_eq!(
+                resolve_omp_session_path_with(&reported, &cache, t),
+                OmpSessionPathResolution::Missing
+            );
+        }
+
+        // First turn writes the file; next poll observes it existing at reported.
+        let written = tmp.write_session("--tmp-old--", name, "sess-move-backoff");
+        assert_eq!(written, reported);
+        t += Duration::from_secs(1);
+        assert_eq!(
+            resolve_omp_session_path_with(&reported, &cache, t),
+            OmpSessionPathResolution::Existing(reported.clone())
+        );
+
+        // User runs /move 1s later (well within the old 30s backoff window).
+        let new_dir = tmp.sessions().join("--tmp-moved--");
+        std::fs::create_dir_all(&new_dir).unwrap();
+        let moved = new_dir.join(name);
+        std::fs::rename(&reported, &moved).unwrap();
+
+        t += Duration::from_secs(1);
+        assert_eq!(
+            resolve_omp_session_path_with(&reported, &cache, t),
+            OmpSessionPathResolution::Relocated(std::fs::canonicalize(&moved).unwrap()),
+            "backoff from before the file existed must not delay relocation scan after /move"
+        );
     }
 }

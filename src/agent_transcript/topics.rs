@@ -170,8 +170,7 @@ fn evict_lru_if_full(scans: &mut HashMap<PathBuf, Scan>, cap: usize, incoming: &
 /// topic the session file records whose own session file exists. May read the
 /// whole session file, so never call it from the main loop.
 pub(crate) fn topic_sessions(session: &Path) -> std::io::Result<Vec<AgentTopicSession>> {
-    let resolved = super::omp_path::resolve_omp_session_path_or_original(session);
-    Ok(with_files(&resolved, scan(&resolved)?))
+    Ok(with_files(session, scan(session)?))
 }
 
 /// [`topic_sessions`] for the main loop: `None` when answering would take
@@ -205,12 +204,11 @@ fn with_files(session: &Path, topics: Vec<Topic>) -> Vec<AgentTopicSession> {
 /// The session file of `session`'s topic `id`, when the session file records
 /// that topic.
 pub(super) fn topic_session(session: &Path, id: &str) -> Option<PathBuf> {
-    let resolved = super::omp_path::resolve_omp_session_path_or_original(session);
-    scan(&resolved)
+    scan(session)
         .ok()?
         .iter()
         .any(|topic| topic.id == id)
-        .then(|| super::subagents::child_path(&resolved, id))
+        .then(|| super::subagents::child_path(session, id))
         .flatten()
 }
 

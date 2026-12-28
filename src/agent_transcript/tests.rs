@@ -6102,7 +6102,8 @@ fn omp_moved_session_file_is_found_in_sibling_folder() {
     let new_path = new_dir.join(old_path.file_name().unwrap());
     std::fs::rename(&old_path, &new_path).unwrap();
 
-    let page = read_page(&old_path, &PageRequest::default()).expect("moved session should be read");
+    let resolved = super::omp_path::resolve_omp_session_path_or_original(&old_path);
+    let page = read_page(&resolved, &PageRequest::default()).expect("moved session should be read");
     assert_eq!(user_texts(&page.entries), vec!["hello before move"]);
 }
 
@@ -6159,7 +6160,7 @@ fn omp_new_session_in_agent_with_prior_turns_returns_empty_page_and_relocation_k
         Some("startup".into()),
     );
 
-    // Agent runs multiple turns on old_path: turn end marks old_path as having content.
+    // Agent runs a turn on old_path, then `/move` relocates old_path -> moved_path.
     assert!(terminal
         .set_hook_authority_with_session_ref(
             "herdr:omp".into(),
@@ -6170,26 +6171,21 @@ fn omp_new_session_in_agent_with_prior_turns_returns_empty_page_and_relocation_k
             Some(2),
         )
         .is_some());
-    assert!(!terminal.omp_session_known_to_have_content(&old_path));
     assert!(terminal
         .set_hook_authority_with_session_ref(
             "herdr:omp".into(),
             "omp".into(),
             AgentState::Idle,
             None,
-            Some(old_ref.clone()),
+            Some(old_ref),
             Some(3),
         )
         .is_some());
-    assert!(terminal.omp_session_known_to_have_content(&old_path));
 
-    // Relocating old_path -> moved_path keeps the known-content mark on moved_path.
     assert!(terminal.update_relocated_omp_session_path(&old_path, &moved_path));
-    assert!(terminal.omp_session_known_to_have_content(&moved_path));
-    assert!(!terminal.omp_session_known_to_have_content(&old_path));
 
     // `/new` switches the same agent to a brand-new session path whose file does not exist yet:
-    // the mark resets and reading the new path returns an empty page (no error).
+    // reading the new path returns an empty page (no error).
     let new_ref = AgentSessionRef::path(new_path.display().to_string()).unwrap();
     terminal.set_agent_session_ref_for_session_start(
         "herdr:omp".into(),
@@ -6198,17 +6194,9 @@ fn omp_new_session_in_agent_with_prior_turns_returns_empty_page_and_relocation_k
         Some(4),
         Some("new".into()),
     );
-    assert!(!terminal.omp_session_known_to_have_content(&new_path));
-    assert!(!terminal.omp_session_known_to_have_content(&moved_path));
 
-    let page = read_page(
-        &new_path,
-        &PageRequest {
-            known_written: terminal.omp_session_known_to_have_content(&new_path),
-            ..PageRequest::default()
-        },
-    )
-    .expect("/new session before first turn must be an empty page");
+    let page = read_page(&new_path, &PageRequest::default())
+        .expect("/new session before first turn must be an empty page");
     assert!(page.entries.is_empty());
     assert_eq!(page.session_id, "sess-new");
 }
@@ -6236,9 +6224,10 @@ fn omp_live_after_cursor_continues_across_move() {
     std::fs::write(&new_path, rewritten).unwrap();
     session.path = new_path.clone();
 
-    // Live poll using the old reported path and pre-move `after` cursor succeeds.
+    // Live poll resolving the old reported path at the boundary and using the pre-move `after` cursor succeeds.
+    let resolved = super::omp_path::resolve_omp_session_path_or_original(&old_path);
     let after_move = read_page(
-        &old_path,
+        &resolved,
         &PageRequest {
             after: Some(before_move.after.clone()),
             ..PageRequest::default()
@@ -6247,11 +6236,12 @@ fn omp_live_after_cursor_continues_across_move() {
     .expect("live poll right after move should continue");
     assert!(after_move.entries.is_empty());
 
-    // Subsequent turn written to the new path appears on the next poll via old_path.
+    // Subsequent turn written to the new path appears on the next poll via old_path resolved at the boundary.
     session.user("turn two");
     session.assistant(vec![text("reply two")], "stop");
+    let resolved = super::omp_path::resolve_omp_session_path_or_original(&old_path);
     let next = read_page(
-        &old_path,
+        &resolved,
         &PageRequest {
             after: Some(after_move.after.clone()),
             ..PageRequest::default()
@@ -6259,4 +6249,92 @@ fn omp_live_after_cursor_continues_across_move() {
     )
     .expect("live poll after new turn should deliver new entries");
     assert_eq!(user_texts(&next.entries), vec!["turn two"]);
+}
+
+#[test]
+fn omp_unwritten_topic_returns_empty_page_after_root_session_is_read() {
+    let mut session = Fixture::in_agent_dir("omp-unwritten-topic");
+    session.user("root prompt");
+    session.assistant(vec![text("root reply")], "stop");
+    session.push(json!({
+        "type": "custom",
+        "customType": "vibe-session-lifecycle",
+        "data": {
+            "version": 1,
+            "id": "Plan",
+            "ownerId": "owner",
+            "parentSessionId": "sess-1",
+            "scope": "topics",
+            "action": "spawn",
+            "cli": "good",
+            "agent": "task",
+            "childSessionFile": "Plan.jsonl",
+            "createdAt": 1_000,
+            "title": "Plan"
+        }
+    }));
+
+    // Create the topics directory, but do NOT create Plan.jsonl yet.
+    let topic_path = super::subagents::child_path(&session.path, "Plan").unwrap();
+    std::fs::create_dir_all(topic_path.parent().unwrap()).unwrap();
+    assert!(!topic_path.exists());
+
+    // Reading the root session remembers that the root session has content.
+    let root = read_page(&session.path, &PageRequest::default()).expect("root read");
+    assert_eq!(user_texts(&root.entries), vec!["root prompt"]);
+
+    // Requesting the unwritten topic must return an empty page, never SessionNotFound.
+    let topic_page = read_page(
+        &session.path,
+        &PageRequest {
+            topic: Some("Plan".into()),
+            ..PageRequest::default()
+        },
+    )
+    .expect("unwritten topic must be an empty page even after root was read");
+    assert!(topic_page.entries.is_empty());
+
+    let image_ref = contains_reply_image(
+        &session.path,
+        &ImageScope {
+            topic: Some("Plan".into()),
+            ..ImageScope::default()
+        },
+        Path::new("/tmp/nonexistent.png"),
+    )
+    .expect("unwritten topic image check must return Ok(false), not SessionNotFound");
+    assert!(!image_ref);
+}
+
+#[test]
+fn transcript_functions_take_already_resolved_paths_without_rescanning() {
+    let mut session = Fixture::in_agent_dir("omp-no-double-resolve");
+    session.user("hello");
+    session.assistant(vec![text("world")], "stop");
+
+    let old_path = session.path.clone();
+    let initial = read_page(&old_path, &PageRequest::default()).expect("initial read");
+    assert_eq!(user_texts(&initial.entries), vec!["hello"]);
+
+    // Move the session file to a sibling folder.
+    let sessions_root = old_path.parent().unwrap().parent().unwrap();
+    let new_dir = sessions_root.join("--tmp-moved-once--");
+    std::fs::create_dir_all(&new_dir).unwrap();
+    let new_path = new_dir.join(old_path.file_name().unwrap());
+    std::fs::rename(&old_path, &new_path).unwrap();
+
+    // Calling read_page directly on the unresolved old_path must NOT rescan sibling folders;
+    // resolution belongs solely at the worker boundary.
+    let err = read_page(&old_path, &PageRequest::default())
+        .expect_err("read_page must not resolve moved paths itself");
+    assert_eq!(err.code(), "transcript_unavailable");
+
+    // Resolving once at the boundary finds new_path, and read_page reads it cleanly.
+    let resolved = super::omp_path::resolve_omp_session_path_or_original(&old_path);
+    assert_eq!(
+        std::fs::canonicalize(&resolved).unwrap(),
+        std::fs::canonicalize(&new_path).unwrap()
+    );
+    let page = read_page(&resolved, &PageRequest::default()).expect("resolved read");
+    assert_eq!(user_texts(&page.entries), vec!["hello"]);
 }

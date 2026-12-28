@@ -111,11 +111,12 @@ fn attach_with(
 }
 
 fn lookup(path: &Path, pause: Duration) -> Option<PendingAsk> {
+    let resolved = crate::agent_transcript::omp_path::resolve_omp_session_path_or_original(path);
     for attempt in 0..LOOKUP_TRIES {
         if attempt > 0 {
             std::thread::sleep(pause);
         }
-        match crate::agent_transcript::pending_ask(path) {
+        match crate::agent_transcript::pending_ask(&resolved) {
             Ok(Some(ask)) => return Some(ask),
             Ok(None) => {}
             Err(err) => {
