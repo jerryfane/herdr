@@ -1899,7 +1899,14 @@ struct ChecksEnded {
     grace_ends: Instant,
     /// An old failure can prompt a rerun as soon as the card is opened.
     /// Keep the settled answer, but check once more if the page stays open.
-    recheck_failure: bool,
+    recheck_failure: FailureRecheck,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum FailureRecheck {
+    None,
+    OnOpen,
+    Opened(Instant),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -2118,7 +2125,7 @@ impl PrSlotState {
                 newest_ms,
                 pr_state,
                 grace_ends: now + LATE_CHECK_GRACE.saturating_sub(Duration::from_millis(age_ms)),
-                recheck_failure: false,
+                recheck_failure: FailureRecheck::None,
             });
         }
     }
@@ -2698,10 +2705,10 @@ impl CheckSlot {
             return self.visible_wanted
                 && self.has_recent_open(now)
                 && matches!(&self.kind, SlotKind::PullRequest(pr)
-                    if pr.checks_ended.as_ref().is_some_and(|ended| ended.recheck_failure))
-                && self.attempted.is_some_and(|at| {
-                    now.duration_since(at) >= LATE_CHECK_GRACE.max(min_interval)
-                });
+                if pr.checks_ended.as_ref().is_some_and(|ended| {
+                    matches!(ended.recheck_failure, FailureRecheck::Opened(at)
+                        if now.duration_since(at) >= LATE_CHECK_GRACE.max(min_interval))
+                }));
         }
         self.needs_open_jobs(now)
             || self.attempted.is_none_or(|at| {
@@ -4009,6 +4016,13 @@ impl CiPoller {
             if let Some(open_seq) = page_open_seq {
                 slot.opened_at = Some(now);
                 slot.opened_seq = open_seq;
+                if let SlotKind::PullRequest(pr) = &mut slot.kind {
+                    if let Some(ended) = &mut pr.checks_ended {
+                        if matches!(ended.recheck_failure, FailureRecheck::OnOpen) {
+                            ended.recheck_failure = FailureRecheck::Opened(now);
+                        }
+                    }
+                }
             }
             kept += 1;
             if snapshot {
@@ -4835,7 +4849,7 @@ impl CiPoller {
             pr.checks_ended = None;
         } else if let Some(ended) = &mut pr.checks_ended {
             // Consume the extra poll even if GitHub is unavailable.
-            ended.recheck_failure = false;
+            ended.recheck_failure = FailureRecheck::None;
         }
 
         let start_now = self.clock.now();
@@ -5203,7 +5217,7 @@ impl CiPoller {
                 && fresh_status == Some(TranscriptCiCheckStatus::Failed)
             {
                 if let Some(ended) = &mut pr.checks_ended {
-                    ended.recheck_failure = true;
+                    ended.recheck_failure = FailureRecheck::OnOpen;
                 }
             }
             if slot.finished
@@ -7459,8 +7473,9 @@ mod tests {
     #[test]
     fn an_old_failure_restarted_after_first_view_shows_the_rerun() {
         const START_MS: u64 = 1_765_000_000_000;
-        for rerun in [true, false] {
+        for (rerun, background) in [(true, true), (true, false), (false, false)] {
             let clock = FakeClock::new(START_MS);
+            let delay = if background { 90 } else { 0 };
             let github = clock.clone();
             let (client, calls, _, _) = MockGitHub::build(move |path, _, _| {
                 let now = github.unix_ms();
@@ -7471,7 +7486,7 @@ mod tests {
                 } else if path.ends_with("/status") {
                     ok_json("\"s\"", 4900, json!({"state": "success", "statuses": []}))
                 } else {
-                    let run = match (now - START_MS) / 1000 {
+                    let run = match ((now - START_MS) / 1000).saturating_sub(delay) {
                         30..90 if rerun => json!({"id": 2, "name": "ci", "status": "in_progress"}),
                         90.. if rerun => {
                             json!({"id": 2, "name": "ci", "status": "completed", "conclusion": "success", "completed_at": "2025-12-06T05:48:10Z"})
@@ -7488,7 +7503,21 @@ mod tests {
             let poller = Arc::new(CiPoller::new(client, clock.clone(), false));
             let read =
                 || poller.select_and_build(pr_mentions(1), Some(0), START_MS + 1000)[0].status;
+            if background {
+                let (checks, _) =
+                    poller.select_tallied_background(pr_mentions(1), Some(0), START_MS + 1000);
+                assert_eq!(checks[0].status, TranscriptCiCheckStatus::Failed);
+                clock.advance(Duration::from_secs(delay));
+            }
+            let before_open = calls.load(Ordering::SeqCst);
             assert_eq!(read(), TranscriptCiCheckStatus::Failed);
+            if background {
+                assert_eq!(
+                    calls.load(Ordering::SeqCst),
+                    before_open,
+                    "rechecked on open"
+                );
+            }
             clock.advance(Duration::from_secs(30));
             assert_eq!(read(), TranscriptCiCheckStatus::Failed);
             clock.advance(Duration::from_secs(30));

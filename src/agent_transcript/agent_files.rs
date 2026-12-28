@@ -842,10 +842,9 @@ pub(crate) fn extract_reply_file_mentions(markdown: &str) -> Vec<ExtractedMentio
                 i += 1;
             }
             b'<' if in_html || !is_escaped(bytes, i) => {
-                if let Some((raw_dest, raw_alt, next)) = parse_html_file_tag(text, i) {
-                    if let Some(path) = normalize_link_dest(&raw_dest, true) {
-                        let title = raw_alt.and_then(|alt| clean_label_title(&alt, &path));
-                        out.push(ExtractedMention { path, title });
+                if let Some((mention, next)) = parse_html_file_tag(text, i) {
+                    if let Some(mention) = mention {
+                        out.push(mention);
                     }
                     i = next;
                     continue;
@@ -1129,9 +1128,24 @@ fn parse_markdown_link_or_image(
 }
 
 /// Parse `<img src="...">` or `<a href="...">` starting at `<`.
-fn parse_html_file_tag(markdown: &str, start: usize) -> Option<(String, Option<String>, usize)> {
+fn parse_html_file_tag(markdown: &str, start: usize) -> Option<(Option<ExtractedMention>, usize)> {
     let bytes = markdown.as_bytes();
     let rest = &bytes[start..];
+    if rest
+        .get(..8)
+        .is_some_and(|s| s.eq_ignore_ascii_case(b"<file://"))
+    {
+        let end = 1 + rest[1..]
+            .iter()
+            .take(MAX_DEST_LEN + 1)
+            .position(|&b| b.is_ascii_whitespace() || matches!(b, b'<' | b'>'))?;
+        if rest[end] != b'>' {
+            return None;
+        }
+        let mention = normalize_link_dest(&markdown[start + 1..start + end], true)
+            .map(|path| ExtractedMention { path, title: None });
+        return Some((mention, start + end + 1));
+    }
     let (attr_name, tag_prefix_len) = if rest.len() > 5
         && rest[..4].eq_ignore_ascii_case(b"<img")
         && rest[4].is_ascii_whitespace()
@@ -1166,9 +1180,15 @@ fn parse_html_file_tag(markdown: &str, start: usize) -> Option<(String, Option<S
         return None;
     }
     let tag_inner = &markdown[start + tag_prefix_len..end];
-    let dest = extract_html_attr(tag_inner, attr_name)?;
-    let alt = extract_html_attr(tag_inner, "alt");
-    Some((dest, alt, end + 1))
+    // A missing destination still consumes the tag: a title is not another file.
+    let mention = extract_html_attr(tag_inner, attr_name)
+        .and_then(|dest| normalize_link_dest(&dest, true))
+        .map(|path| {
+            let title =
+                extract_html_attr(tag_inner, "alt").and_then(|alt| clean_label_title(&alt, &path));
+            ExtractedMention { path, title }
+        });
+    Some((mention, end + 1))
 }
 
 fn extract_html_attr(tag_inner: &str, name: &str) -> Option<String> {
@@ -2017,6 +2037,18 @@ mod tests {
 
     /// The same block rules as for pictures: an HTML block has tags but no
     /// Markdown, and nothing in one block hides or joins text of the next.
+    #[test]
+    fn file_autolinks_are_not_tags_and_attributes_are_not_mentions() {
+        let mentions = extract_reply_file_mentions(
+            r#"See <file:///tmp/report.pdf> <a title="/tmp/no.pdf">text</a> <img title="/tmp/no.png"> <file:///tmp/next.pdf#part> <https://example.test/no.pdf>"#,
+        );
+        let paths: Vec<_> = mentions.iter().map(|m| m.path.as_path()).collect();
+        assert_eq!(
+            paths,
+            [Path::new("/tmp/report.pdf"), Path::new("/tmp/next.pdf")]
+        );
+    }
+
     #[test]
     fn mentions_follow_html_blocks() {
         let paths = |reply: &str| -> Vec<String> {

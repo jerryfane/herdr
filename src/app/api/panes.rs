@@ -3789,9 +3789,13 @@ mod tests {
             hides(r#""{""password"":""  hunter2""}""#, &["  hunter2"]),
             hides(r#""{""password"":""a\""b""}""#, &[r#"a\""b"#]),
             hides("| Password | hunter2|enabled |", &["hunter2"]),
+            hides(r"| Password | `mock1\|mock2` | ready |", &[r"mock1\|mock2"]),
+            hides(r#"| Password | "mock1\|mock2" | ready |"#, &[r"mock1\|mock2"]),
             hides("API key (new): https://example.test/shortdemo", &["https://example.test/shortdemo"]),
             hides("pwd=hunter2", &["hunter2"]),
             hides(r#"Authorization: Digest realm="mock", response="abc-def-123""#, &["abc-def-123"]),
+            hides(&format!(r#"Authorization: Digest realm="Internal, response=ordinary", response="{commit}""#), &[&commit]),
+            hides(&format!(r#"Authorization: Digest realm="a\", response=fake", opaque=a==, Response = "{commit}""#), &[&commit]),
         ];
         let kept = [
             // Reasons behind a label.

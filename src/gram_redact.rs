@@ -130,9 +130,29 @@ static SCHEME_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// Digest authenticates with the response parameter, not the first word of the header.
-static DIGEST_RESPONSE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:^|,)[ \t]*response[ \t]*=[ \t]*").expect("static digest parameter regex")
-});
+fn digest_response(params: &str) -> Option<usize> {
+    let mut field = 0;
+    let mut quoted = false;
+    let mut escaped = false;
+    for (i, b) in params.bytes().enumerate() {
+        if escaped {
+            escaped = false;
+        } else if quoted && b == b'\\' {
+            escaped = true;
+        } else if b == b'"' {
+            quoted = !quoted;
+        } else if !quoted && b == b',' {
+            field = i + 1;
+        } else if !quoted && b == b'=' {
+            if field <= i && params[field..i].trim().eq_ignore_ascii_case("response") {
+                return Some(params.len() - params[i + 1..].trim_start().len());
+            }
+            // Only the first '=' in a parameter separates its name from its value.
+            field = params.len();
+        }
+    }
+    None
+}
 
 /// A character of a word in a value, or a credential that [`redact_credentials`] replaced.
 static VALUE_CHAR: LazyLock<String> = LazyLock::new(|| {
@@ -394,9 +414,12 @@ fn value_behind(text: &str, label: &Captures, copied: usize) -> Option<Value> {
         return None;
     }
     let cell_end = if is_cell {
-        text[matched.end()..]
-            .find(['|', '\n'])
-            .map(|n| matched.end() + n)
+        let cell = &text[matched.end()..];
+        cell.match_indices(['|', '\n'])
+            .find(|(i, s)| {
+                *s == "\n" || cell[..*i].bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 0
+            })
+            .map(|(n, _)| matched.end() + n)
     } else {
         None
     };
@@ -491,8 +514,8 @@ fn value_behind(text: &str, label: &Captures, copied: usize) -> Option<Value> {
                     value.start += word.len();
                     if word.trim_end().eq_ignore_ascii_case("digest") {
                         let params = rest[word.len()..].split('\n').next().unwrap_or_default();
-                        if let Some(response) = DIGEST_RESPONSE_RE.find(params) {
-                            value.start += response.end();
+                        if let Some(response) = digest_response(params) {
+                            value.start += response;
                         }
                     }
                     value.has_scheme = true;

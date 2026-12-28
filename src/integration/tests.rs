@@ -1501,6 +1501,49 @@ fn codex_uninstall_keeps_user_links_but_removes_the_terminal_script() {
 
 #[cfg(unix)]
 #[test]
+fn codex_uninstall_retries_installed_intermediate_links() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let _lock = integration_env_lock();
+    for blocked in ["middle", "owner"] {
+        let base = unique_base();
+        let [home, middle, owner] = ["home", "middle", "owner"].map(|name| base.join(name));
+        let script = |dir: &Path| dir.join(CODEX_SHARING.script);
+        CODEX_SHARING.create(&base, &[&middle, &home], &owner, false);
+        fs::remove_file(script(&home)).unwrap();
+        symlink(script(&middle), script(&home)).unwrap();
+        CODEX_SHARING.install(&middle);
+        CODEX_SHARING.install(&home);
+        CODEX_SHARING.uninstall(&middle);
+        CODEX_SHARING.check_commands(&home, Some(&home));
+
+        let dir = base.join(blocked);
+        let mode = fs::metadata(&dir).unwrap().permissions();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let can_write = fs::write(dir.join("probe"), "").is_ok();
+        std::env::set_var(CODEX_SHARING.home_env, &home);
+        let result = uninstall_target(CODEX_SHARING.target);
+        fs::set_permissions(&dir, mode).unwrap();
+        if can_write {
+            result.unwrap();
+        } else {
+            assert!(result.is_err());
+            CODEX_SHARING.uninstall(&home);
+        }
+        for path in [&home, &middle, &owner] {
+            assert!(
+                is_gone(&script(path)),
+                "{blocked}: {} remains",
+                path.display()
+            );
+        }
+        clear_integration_path_env();
+        let _ = fs::remove_dir_all(base);
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn codex_uninstall_can_retry_a_failed_target_removal() {
     use std::os::unix::fs::PermissionsExt;
 

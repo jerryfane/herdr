@@ -814,6 +814,14 @@ impl Blocks {
             self.html_text = Some(HtmlText::Delimited(end));
             return Some(i + start);
         }
+        // The file extractor consumes local URI autolinks, not tags named "file:".
+        if include_links
+            && rest
+                .get(..8)
+                .is_some_and(|s| s.eq_ignore_ascii_case(b"<file://"))
+        {
+            return None;
+        }
         if !rest.get(1).is_some_and(u8::is_ascii_alphabetic) {
             return None;
         }

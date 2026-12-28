@@ -26,7 +26,6 @@ const OTHER_HOOKS_MARKER: &str = "# HERDR_OTHER_HOOKS=";
 const SHARED_BY_MARKER: &str = "# HERDR_SHARED_BY=";
 /// Follows a list that began on a script without one.
 const UNLISTED_HOMES_NOTE: &str = "# HERDR_SHARED_BY can lack homes of an older version\n";
-const INCOMPLETE: &str = "# HERDR_SHARED_BY_INCOMPLETE=1\n";
 
 /// The list and the information about its completeness must describe the same file.
 fn participants(path: &Path) -> io::Result<(Vec<PathBuf>, bool)> {
@@ -36,8 +35,7 @@ fn participants(path: &Path) -> io::Result<(Vec<PathBuf>, bool)> {
         Err(err) => return Err(err),
     };
     let users = list_in(&content, SHARED_BY_MARKER);
-    let incomplete =
-        users.is_none() || content.contains(INCOMPLETE) || content.contains(UNLISTED_HOMES_NOTE);
+    let incomplete = users.is_none() || content.contains(UNLISTED_HOMES_NOTE);
     Ok((users.unwrap_or_default(), incomplete))
 }
 
@@ -67,8 +65,6 @@ pub(crate) fn write_session_hook(
     }
     content.push_str(&note(SHARED_BY_MARKER, &users)?);
     if incomplete {
-        content.push_str(INCOMPLETE);
-        // Older uninstallers recognize the original note.
         content.push_str(UNLISTED_HOMES_NOTE);
     }
     fs::write(hook_path, content)?;
@@ -170,11 +166,7 @@ pub(crate) fn uninstall_script(
             files.join(" and ")
         ));
     }
-    let mut removed = false;
-    // A failed target removal must leave its entry point available for retry.
-    for file in unused.iter().rev() {
-        removed |= remove_file_if_exists(file)?;
-    }
+    let mut removed = remove_unused(&unused)?;
     if !running.is_empty() {
         return keep("another config home uses it".to_string());
     }
@@ -184,6 +176,40 @@ pub(crate) fn uninstall_script(
     } else {
         ScriptRemoval::NotFound
     })
+}
+
+/// The last script holds the list of installed links. Keep it until all installed
+/// intermediates are gone, and preserve the route to that list if removal fails.
+fn remove_unused(files: &[PathBuf]) -> io::Result<bool> {
+    let Some((entry, rest)) = files.split_first() else {
+        return Ok(false);
+    };
+    let Some((last, middle)) = rest.split_last() else {
+        return remove_file_if_exists(entry);
+    };
+    let mut removed = Vec::new();
+    let result = (|| {
+        for link in middle {
+            let target = fs::read_link(link)?;
+            if remove_file_if_exists(link)? {
+                removed.push((link, target));
+            }
+        }
+        remove_file_if_exists(last)
+    })();
+    let last_removed = match result {
+        Ok(done) => done,
+        Err(err) => {
+            for (link, target) in removed.into_iter().rev() {
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(target, link)?;
+                #[cfg(windows)]
+                std::os::windows::fs::symlink_file(target, link)?;
+            }
+            return Err(err);
+        }
+    };
+    Ok(remove_file_if_exists(entry)? || last_removed || !removed.is_empty())
 }
 
 /// The files that `script` leads through: its own path, then what each link
