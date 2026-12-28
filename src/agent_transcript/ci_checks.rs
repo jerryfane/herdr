@@ -1897,6 +1897,9 @@ struct ChecksEnded {
     /// Shows a draft marked ready on GitHub's page, which no mention tells.
     pr_state: Option<PrState>,
     grace_ends: Instant,
+    /// An old failure can prompt a rerun as soon as the card is opened.
+    /// Keep the settled answer, but check once more if the page stays open.
+    recheck_failure: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -2115,6 +2118,7 @@ impl PrSlotState {
                 newest_ms,
                 pr_state,
                 grace_ends: now + LATE_CHECK_GRACE.saturating_sub(Duration::from_millis(age_ms)),
+                recheck_failure: false,
             });
         }
     }
@@ -2687,15 +2691,25 @@ impl CheckSlot {
     }
 
     fn due_with_interval(&self, now: Instant, min_interval: Duration) -> bool {
-        !self.fetching
-            && !self.finished
-            && (self.needs_open_jobs(now)
-                || self.attempted.is_none_or(|at| {
-                    let visible_due =
-                        self.visible_wanted && now.duration_since(self.wanted) < WANTED_FOR;
-                    (visible_due || self.hidden_revalidation_due)
-                        && now.duration_since(at) >= self.refresh_interval().max(min_interval)
-                }))
+        if self.fetching {
+            return false;
+        }
+        if self.finished {
+            return self.visible_wanted
+                && self.has_recent_open(now)
+                && matches!(&self.kind, SlotKind::PullRequest(pr)
+                    if pr.checks_ended.as_ref().is_some_and(|ended| ended.recheck_failure))
+                && self.attempted.is_some_and(|at| {
+                    now.duration_since(at) >= LATE_CHECK_GRACE.max(min_interval)
+                });
+        }
+        self.needs_open_jobs(now)
+            || self.attempted.is_none_or(|at| {
+                let visible_due =
+                    self.visible_wanted && now.duration_since(self.wanted) < WANTED_FOR;
+                (visible_due || self.hidden_revalidation_due)
+                    && now.duration_since(at) >= self.refresh_interval().max(min_interval)
+            })
     }
 
     fn held(&mut self, now: Instant, stale_after: Duration) -> Held {
@@ -4819,6 +4833,9 @@ impl CiPoller {
         // from GitHub's times, so a PR untouched for long settles in this poll.
         if slot.force_meta_refresh {
             pr.checks_ended = None;
+        } else if let Some(ended) = &mut pr.checks_ended {
+            // Consume the extra poll even if GitHub is unavailable.
+            ended.recheck_failure = false;
         }
 
         let start_now = self.clock.now();
@@ -5181,6 +5198,14 @@ impl CiPoller {
                 && !any_no_auth
                 && !slot.force_meta_refresh
                 && (closed_pr_done || open_pr_done);
+            if slot.finished
+                && slot.attempted.is_none()
+                && fresh_status == Some(TranscriptCiCheckStatus::Failed)
+            {
+                if let Some(ended) = &mut pr.checks_ended {
+                    ended.recheck_failure = true;
+                }
+            }
             if slot.finished
                 && pr
                     .combined
@@ -7427,6 +7452,62 @@ mod tests {
             let settled_calls = calls.load(Ordering::SeqCst);
             clock.advance(Duration::from_secs(25));
             assert_eq!(read(), TranscriptCiCheckStatus::Passed);
+            assert_eq!(calls.load(Ordering::SeqCst), settled_calls);
+        }
+    }
+
+    #[test]
+    fn an_old_failure_restarted_after_first_view_shows_the_rerun() {
+        const START_MS: u64 = 1_765_000_000_000;
+        for rerun in [true, false] {
+            let clock = FakeClock::new(START_MS);
+            let github = clock.clone();
+            let (client, calls, _, _) = MockGitHub::build(move |path, _, _| {
+                let now = github.unix_ms();
+                let mut response = if path == "/repos/o/r/pulls/1" {
+                    let mut pr = pr_body("Open PR", "open", false, "aaaa1111");
+                    pr["updated_at"] = json!("2025-12-06T05:30:00Z");
+                    ok_json("\"p\"", 4900, pr)
+                } else if path.ends_with("/status") {
+                    ok_json("\"s\"", 4900, json!({"state": "success", "statuses": []}))
+                } else {
+                    let run = match (now - START_MS) / 1000 {
+                        30..90 if rerun => json!({"id": 2, "name": "ci", "status": "in_progress"}),
+                        90.. if rerun => {
+                            json!({"id": 2, "name": "ci", "status": "completed", "conclusion": "success", "completed_at": "2025-12-06T05:48:10Z"})
+                        }
+                        _ => {
+                            json!({"id": 1, "name": "ci", "status": "completed", "conclusion": "failure", "completed_at": "2025-12-06T05:36:40Z"})
+                        }
+                    };
+                    ok_json("\"c\"", 4900, json!({"check_runs": [run]}))
+                }?;
+                response.date_ms = Some(now);
+                Ok(response)
+            });
+            let poller = Arc::new(CiPoller::new(client, clock.clone(), false));
+            let read =
+                || poller.select_and_build(pr_mentions(1), Some(0), START_MS + 1000)[0].status;
+            assert_eq!(read(), TranscriptCiCheckStatus::Failed);
+            clock.advance(Duration::from_secs(30));
+            assert_eq!(read(), TranscriptCiCheckStatus::Failed);
+            clock.advance(Duration::from_secs(30));
+            let result = if rerun {
+                assert_eq!(read(), TranscriptCiCheckStatus::Running);
+                for _ in 0..3 {
+                    clock.advance(Duration::from_secs(30));
+                    assert_eq!(read(), TranscriptCiCheckStatus::Passed);
+                }
+                TranscriptCiCheckStatus::Passed
+            } else {
+                assert_eq!(read(), TranscriptCiCheckStatus::Failed);
+                TranscriptCiCheckStatus::Failed
+            };
+            let settled_calls = calls.load(Ordering::SeqCst);
+            for _ in 0..4 {
+                clock.advance(Duration::from_secs(30));
+                assert_eq!(read(), result);
+            }
             assert_eq!(calls.load(Ordering::SeqCst), settled_calls);
         }
     }
