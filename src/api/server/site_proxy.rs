@@ -5,10 +5,11 @@
 //! discovery never runs on the app main loop, and background polling runs only
 //! while at least one client subscribes to `site.list_changed`.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -22,7 +23,7 @@ use crate::api::schema::{
     SitePaneQueryParams, SitePaneTarget, SiteScheme, SiteSource, SiteWsFrame, SiteWsOpenParams,
     SuccessResponse,
 };
-use crate::api::transport::ApiStream;
+use crate::api::transport::{ApiStream, ApiStreamRead};
 use crate::api::ApiRequestSender;
 use crate::platform::{self, LoopbackListener, PaneSiteQuery};
 
@@ -48,6 +49,8 @@ const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 const MAX_WS_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const MAX_WS_LINE_BYTES: usize = 6 * 1024 * 1024;
 const MAX_RESPONSE_HEADER_BYTES: usize = 64 * 1024;
+const MAX_INTERIM_RESPONSES: usize = 16;
+const WS_MAX_DRAIN_PER_TURN: usize = 64;
 const MAX_CHUNK_LINE_BYTES: usize = 4 * 1024;
 const MAX_TRAILER_LINES: usize = 64;
 const MAX_TRAILER_BYTES: usize = 16 * 1024;
@@ -90,6 +93,12 @@ impl Default for ProxyTimeouts {
 /// Returns `Some((code, message))` to terminate the tunnel immediately.
 pub(crate) type SiteStreamGuard<'a> = &'a mut dyn FnMut(bool) -> Option<(String, String)>;
 
+type ProxyError = (Cow<'static, str>, String);
+
+fn proxy_err(code: &'static str, message: impl Into<String>) -> ProxyError {
+    (Cow::Borrowed(code), message.into())
+}
+
 #[derive(Debug, Clone)]
 struct SiteRecord {
     id: String,
@@ -120,25 +129,19 @@ impl SiteRecord {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum SiteKey {
-    Discovered {
-        pane_id: String,
-        pid: u32,
-        start_time_token: u64,
-        addr: IpAddr,
-        port: u16,
-    },
-    OwnerPort {
-        pane_id: String,
-        port: u16,
-    },
+struct DiscoveredSiteKey {
+    pane_id: String,
+    pid: u32,
+    start_time_token: u64,
+    addr: IpAddr,
+    port: u16,
 }
 
 #[derive(Default)]
 struct RegistryState {
     revision: u64,
     by_id: HashMap<String, SiteRecord>,
-    id_by_key: HashMap<SiteKey, String>,
+    id_by_key: HashMap<DiscoveredSiteKey, String>,
     owner_ports: HashMap<(String, u16), String>,
     tunnels: HashMap<String, Vec<Arc<AtomicBool>>>,
     http_per_pane: HashMap<String, usize>,
@@ -232,7 +235,7 @@ impl SiteRegistry {
             if !listener.addr.is_loopback() || listener.port == 0 {
                 continue;
             }
-            let key = SiteKey::Discovered {
+            let key = DiscoveredSiteKey {
                 pane_id: pane_id.to_string(),
                 pid: listener.pid,
                 start_time_token: listener.start_time_token,
@@ -265,17 +268,11 @@ impl SiteRegistry {
         }
 
         // Remove stale discovered entries for this pane.
-        let stale_keys: Vec<(SiteKey, String)> = guard
+        let stale_keys: Vec<(DiscoveredSiteKey, String)> = guard
             .id_by_key
             .iter()
-            .filter_map(|(k, id)| match k {
-                SiteKey::Discovered { pane_id: p, .. }
-                    if p == pane_id && !live_keys.contains(k) =>
-                {
-                    Some((k.clone(), id.clone()))
-                }
-                _ => None,
-            })
+            .filter(|(k, _)| k.pane_id == pane_id && !live_keys.contains(k))
+            .map(|(k, id)| (k.clone(), id.clone()))
             .collect();
         for (key, id) in stale_keys {
             guard.id_by_key.remove(&key);
@@ -332,13 +329,6 @@ impl SiteRegistry {
         };
         let info = rec.to_info();
         guard.by_id.insert(id.clone(), rec);
-        guard.id_by_key.insert(
-            SiteKey::OwnerPort {
-                pane_id: pane_id.to_string(),
-                port,
-            },
-            id.clone(),
-        );
         guard.owner_ports.insert((pane_id.to_string(), port), id);
         guard.revision = guard.revision.saturating_add(1);
         Ok((info, guard.revision))
@@ -359,10 +349,6 @@ impl SiteRegistry {
             if rec.pane_id == pane_id && rec.source == SiteSource::OwnerPort {
                 guard.by_id.remove(site_id);
                 guard.owner_ports.remove(&(pane_id.to_string(), rec.port));
-                guard.id_by_key.remove(&SiteKey::OwnerPort {
-                    pane_id: pane_id.to_string(),
-                    port: rec.port,
-                });
                 guard.revision = guard.revision.saturating_add(1);
             }
         }
@@ -385,7 +371,7 @@ impl SiteRegistry {
             if let Some(rec) = guard.by_id.remove(&site_id) {
                 removed_any = true;
                 if let (Some(pid), Some(start)) = (rec.pid, rec.start_time_token) {
-                    guard.id_by_key.remove(&SiteKey::Discovered {
+                    guard.id_by_key.remove(&DiscoveredSiteKey {
                         pane_id: rec.pane_id.clone(),
                         pid,
                         start_time_token: start,
@@ -394,11 +380,7 @@ impl SiteRegistry {
                     });
                 }
                 if rec.source == SiteSource::OwnerPort {
-                    guard.owner_ports.remove(&(rec.pane_id.clone(), rec.port));
-                    guard.id_by_key.remove(&SiteKey::OwnerPort {
-                        pane_id: rec.pane_id,
-                        port: rec.port,
-                    });
+                    guard.owner_ports.remove(&(rec.pane_id, rec.port));
                 }
             }
             closed += cancel_tunnels_locked(&mut guard, &site_id);
@@ -406,11 +388,7 @@ impl SiteRegistry {
         let prev_owner_len = guard.owner_ports.len();
         guard.owner_ports.retain(|(p, _), _| p != pane_id);
         let prev_key_len = guard.id_by_key.len();
-        guard.id_by_key.retain(|k, _| match k {
-            SiteKey::Discovered { pane_id: p, .. } | SiteKey::OwnerPort { pane_id: p, .. } => {
-                p != pane_id
-            }
-        });
+        guard.id_by_key.retain(|k, _| k.pane_id != pane_id);
         if removed_any
             || guard.owner_ports.len() != prev_owner_len
             || guard.id_by_key.len() != prev_key_len
@@ -433,7 +411,7 @@ impl SiteRegistry {
         let mut guard = self.lock();
         if let Some(rec) = guard.by_id.remove(site_id) {
             if let (Some(pid), Some(start)) = (rec.pid, rec.start_time_token) {
-                guard.id_by_key.remove(&SiteKey::Discovered {
+                guard.id_by_key.remove(&DiscoveredSiteKey {
                     pane_id: rec.pane_id.clone(),
                     pid,
                     start_time_token: start,
@@ -533,6 +511,15 @@ impl BodyMemoryLease<'_> {
         guard.inflight_body_bytes += additional;
         self.bytes = self.bytes.saturating_add(additional);
         Ok(())
+    }
+
+    fn release_all(&mut self) {
+        if self.bytes == 0 {
+            return;
+        }
+        let mut guard = self.registry.lock();
+        guard.inflight_body_bytes = guard.inflight_body_bytes.saturating_sub(self.bytes);
+        self.bytes = 0;
     }
 }
 
@@ -638,6 +625,10 @@ impl WatchInterestState {
         }
     }
 
+    fn has_subscribers(&self) -> bool {
+        self.all_panes > 0 || !self.by_pane.is_empty()
+    }
+
     fn filter(&self) -> WatchFilter {
         if self.all_panes > 0 {
             WatchFilter::All
@@ -649,23 +640,9 @@ impl WatchInterestState {
     }
 }
 
-static SITE_WATCH_SUBSCRIBERS: AtomicUsize = AtomicUsize::new(0);
-static SITE_WATCH_STATE: LazyLock<Mutex<WatchInterestState>> =
-    LazyLock::new(|| Mutex::new(WatchInterestState::default()));
-static WATCHER_WAKE: LazyLock<(Mutex<bool>, Condvar)> =
-    LazyLock::new(|| (Mutex::new(false), Condvar::new()));
+static SITE_WATCH_STATE: LazyLock<(Mutex<WatchInterestState>, Condvar)> =
+    LazyLock::new(|| (Mutex::new(WatchInterestState::default()), Condvar::new()));
 static WATCHER_STARTED: AtomicBool = AtomicBool::new(false);
-
-pub(crate) fn site_watch_subscribed() -> bool {
-    SITE_WATCH_SUBSCRIBERS.load(Ordering::Relaxed) > 0
-}
-
-fn current_watch_filter() -> WatchFilter {
-    SITE_WATCH_STATE
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .filter()
-}
 
 pub(crate) struct SiteWatchInterest {
     pane_id: Option<String>,
@@ -673,14 +650,9 @@ pub(crate) struct SiteWatchInterest {
 
 impl SiteWatchInterest {
     pub(crate) fn new(pane_id: Option<String>) -> Self {
-        {
-            let mut state = SITE_WATCH_STATE.lock().unwrap_or_else(|p| p.into_inner());
-            state.add(pane_id.as_deref());
-        }
-        SITE_WATCH_SUBSCRIBERS.fetch_add(1, Ordering::SeqCst);
-        let (lock, cvar) = &*WATCHER_WAKE;
-        let mut active = lock.lock().unwrap_or_else(|p| p.into_inner());
-        *active = true;
+        let (lock, cvar) = &*SITE_WATCH_STATE;
+        let mut state = lock.lock().unwrap_or_else(|p| p.into_inner());
+        state.add(pane_id.as_deref());
         cvar.notify_all();
         Self { pane_id }
     }
@@ -688,11 +660,9 @@ impl SiteWatchInterest {
 
 impl Drop for SiteWatchInterest {
     fn drop(&mut self) {
-        {
-            let mut state = SITE_WATCH_STATE.lock().unwrap_or_else(|p| p.into_inner());
-            state.remove(self.pane_id.as_deref());
-        }
-        SITE_WATCH_SUBSCRIBERS.fetch_sub(1, Ordering::SeqCst);
+        let (lock, _) = &*SITE_WATCH_STATE;
+        let mut state = lock.lock().unwrap_or_else(|p| p.into_inner());
+        state.remove(self.pane_id.as_deref());
     }
 }
 
@@ -758,18 +728,18 @@ pub(crate) fn ensure_site_watcher_started(
         let mut last_snapshots: HashMap<String, Vec<(u16, Option<u32>, SiteSource)>> =
             HashMap::new();
         while running.load(Ordering::Relaxed) {
-            let filter = current_watch_filter();
-            if filter == WatchFilter::None {
-                // Park completely when nobody has a browser tab open: ZERO scans.
-                let (lock, cvar) = &*WATCHER_WAKE;
-                let mut active = lock.lock().unwrap_or_else(|p| p.into_inner());
-                while !site_watch_subscribed() && running.load(Ordering::Relaxed) {
-                    *active = false;
+            let filter = {
+                let (lock, cvar) = &*SITE_WATCH_STATE;
+                let mut state = lock.lock().unwrap_or_else(|p| p.into_inner());
+                while !state.has_subscribers() && running.load(Ordering::Relaxed) {
                     let (guard, _) = cvar
-                        .wait_timeout(active, Duration::from_secs(5))
+                        .wait_timeout(state, Duration::from_secs(5))
                         .unwrap_or_else(|p| p.into_inner());
-                    active = guard;
+                    state = guard;
                 }
+                state.filter()
+            };
+            if filter == WatchFilter::None {
                 continue;
             }
 
@@ -914,7 +884,7 @@ pub(crate) fn handle_site_http(
             result: ResponseResult::SiteHttp(resp),
         })
         .unwrap_or_else(|_| "{}".to_string()),
-        Err((code, msg)) => error_response_json(request_id, code, msg),
+        Err((code, msg)) => error_response_json(request_id, &code, msg),
     }
 }
 
@@ -1094,29 +1064,7 @@ where
 
 fn validate_http_method(method: &str) -> Result<&str, (&'static str, String)> {
     let trimmed = method.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > 24
-        || !trimmed.bytes().all(|b| {
-            b.is_ascii_alphanumeric()
-                || matches!(
-                    b,
-                    b'!' | b'#'
-                        | b'$'
-                        | b'%'
-                        | b'&'
-                        | b'\''
-                        | b'*'
-                        | b'+'
-                        | b'-'
-                        | b'.'
-                        | b'^'
-                        | b'_'
-                        | b'`'
-                        | b'|'
-                        | b'~'
-                )
-        })
-    {
+    if trimmed.is_empty() || trimmed.len() > 24 || !trimmed.bytes().all(is_http_token_byte) {
         return Err(("invalid_request", "invalid HTTP method".into()));
     }
     Ok(trimmed)
@@ -1238,62 +1186,27 @@ struct ParsedResponseHead {
     chunked: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn read_http_response_head(
     reader: &mut BufReader<TcpStream>,
     port: u16,
+    request_path: &str,
     cancel: &AtomicBool,
     running: &AtomicBool,
     guard: &mut Option<SiteStreamGuard<'_>>,
+    client_gone: &mut dyn FnMut() -> bool,
     header_timeout: Duration,
     poll_step: Duration,
-) -> Result<ParsedResponseHead, (&'static str, String)> {
+) -> Result<ParsedResponseHead, ProxyError> {
     let deadline = Instant::now() + header_timeout;
     let step = poll_step.min(header_timeout).max(Duration::from_millis(10));
     let _ = reader.get_ref().set_read_timeout(Some(step));
     let mut remaining_header_bytes = MAX_RESPONSE_HEADER_BYTES;
     let mut line = String::new();
 
-    // Status line (bounded before allocating)
-    let n = read_bounded_line_polling(
-        reader,
-        &mut line,
-        remaining_header_bytes,
-        cancel,
-        running,
-        guard,
-        Some(deadline),
-        "timed out waiting for response headers",
-        "response headers exceeded 64 KiB",
-    )?;
-    if n == 0 {
-        return Err((
-            "site_upstream_failed",
-            "upstream closed before sending headers".into(),
-        ));
-    }
-    remaining_header_bytes = remaining_header_bytes.saturating_sub(n);
-    let mut parts = line.trim_end_matches(['\r', '\n']).splitn(3, ' ');
-    let version = parts.next().unwrap_or("");
-    let status_str = parts.next().unwrap_or("");
-    if !version.starts_with("HTTP/1.") {
-        return Err((
-            "site_upstream_failed",
-            "upstream did not speak HTTP/1.x".into(),
-        ));
-    }
-    let status = status_str
-        .parse::<u16>()
-        .map_err(|_| ("site_upstream_failed", "invalid HTTP status code".into()))?;
-
-    let mut headers = Vec::new();
-    let mut content_length = None;
-    let mut saw_content_length = false;
-    let mut saw_transfer_encoding = false;
-    let mut chunked = false;
-    let mut external_redirect = None;
-
-    loop {
+    for _ in 0..=MAX_INTERIM_RESPONSES {
         line.clear();
+        // Status line (bounded before allocating)
         let n = read_bounded_line_polling(
             reader,
             &mut line,
@@ -1301,105 +1214,158 @@ fn read_http_response_head(
             cancel,
             running,
             guard,
+            client_gone,
             Some(deadline),
-            "timed out reading response headers",
+            "timed out waiting for response headers",
             "response headers exceeded 64 KiB",
         )?;
         if n == 0 {
-            break;
-        }
-        remaining_header_bytes = remaining_header_bytes.saturating_sub(n);
-        let trimmed = line.trim_end_matches(['\r', '\n']);
-        if trimmed.is_empty() {
-            break;
-        }
-        let Some((name, val)) = trimmed.split_once(':') else {
-            continue;
-        };
-        let name_trimmed = name.trim();
-        let val_trimmed = val.trim();
-        // Validate header name & value strictly BEFORE strip/framing checks (audit #3).
-        if !header_safe(name_trimmed, val_trimmed) {
-            return Err((
+            return Err(proxy_err(
                 "site_upstream_failed",
-                "upstream sent invalid HTTP header name or value".into(),
+                "upstream closed before sending headers",
             ));
         }
-        let lower = name_trimmed.to_ascii_lowercase();
-        if lower == "content-length" {
-            if saw_content_length {
-                return Err((
+        remaining_header_bytes = remaining_header_bytes.saturating_sub(n);
+        let mut parts = line.trim_end_matches(['\r', '\n']).splitn(3, ' ');
+        let version = parts.next().unwrap_or("");
+        let status_str = parts.next().unwrap_or("");
+        if !version.starts_with("HTTP/1.") {
+            return Err(proxy_err(
+                "site_upstream_failed",
+                "upstream did not speak HTTP/1.x",
+            ));
+        }
+        let status = status_str
+            .parse::<u16>()
+            .map_err(|_| proxy_err("site_upstream_failed", "invalid HTTP status code"))?;
+
+        let mut headers = Vec::new();
+        let mut content_length = None;
+        let mut saw_content_length = false;
+        let mut saw_transfer_encoding = false;
+        let mut chunked = false;
+        let mut external_redirect = None;
+
+        loop {
+            line.clear();
+            let n = read_bounded_line_polling(
+                reader,
+                &mut line,
+                remaining_header_bytes,
+                cancel,
+                running,
+                guard,
+                client_gone,
+                Some(deadline),
+                "timed out reading response headers",
+                "response headers exceeded 64 KiB",
+            )?;
+            if n == 0 {
+                break;
+            }
+            remaining_header_bytes = remaining_header_bytes.saturating_sub(n);
+            let trimmed = line.trim_end_matches(['\r', '\n']);
+            if trimmed.is_empty() {
+                break;
+            }
+            let Some((name, val)) = trimmed.split_once(':') else {
+                continue;
+            };
+            let name_trimmed = name.trim();
+            let val_trimmed = val.trim();
+            // Validate header name & value strictly BEFORE strip/framing checks (audit #3).
+            if !header_safe(name_trimmed, val_trimmed) {
+                return Err(proxy_err(
                     "site_upstream_failed",
-                    "upstream sent duplicate Content-Length headers".into(),
+                    "upstream sent invalid HTTP header name or value",
                 ));
             }
-            saw_content_length = true;
-            let len = val_trimmed.parse::<u64>().map_err(|_| {
-                (
-                    "site_upstream_failed",
-                    "upstream sent invalid Content-Length header".into(),
-                )
-            })?;
-            content_length = Some(len);
-        } else if lower == "transfer-encoding" {
-            if saw_transfer_encoding {
-                return Err((
-                    "site_upstream_failed",
-                    "upstream sent duplicate Transfer-Encoding headers".into(),
-                ));
+            let lower = name_trimmed.to_ascii_lowercase();
+            if lower == "content-length" {
+                if saw_content_length {
+                    return Err(proxy_err(
+                        "site_upstream_failed",
+                        "upstream sent duplicate Content-Length headers",
+                    ));
+                }
+                saw_content_length = true;
+                let len = val_trimmed.parse::<u64>().map_err(|_| {
+                    proxy_err(
+                        "site_upstream_failed",
+                        "upstream sent invalid Content-Length header",
+                    )
+                })?;
+                content_length = Some(len);
+            } else if lower == "transfer-encoding" {
+                if saw_transfer_encoding {
+                    return Err(proxy_err(
+                        "site_upstream_failed",
+                        "upstream sent duplicate Transfer-Encoding headers",
+                    ));
+                }
+                saw_transfer_encoding = true;
+                if val_trimmed.eq_ignore_ascii_case("chunked") {
+                    chunked = true;
+                } else {
+                    return Err(proxy_err(
+                        "site_upstream_failed",
+                        "upstream sent unsupported Transfer-Encoding header",
+                    ));
+                }
+                continue;
+            } else if matches!(lower.as_str(), "connection" | "keep-alive") {
+                continue;
             }
-            saw_transfer_encoding = true;
-            if val_trimmed.eq_ignore_ascii_case("chunked") {
-                chunked = true;
-            } else {
-                return Err((
-                    "site_upstream_failed",
-                    "upstream sent unsupported Transfer-Encoding header".into(),
-                ));
+
+            if (300..=399).contains(&status) && lower == "location" {
+                match rewrite_redirect_location(val_trimmed, port, request_path) {
+                    RedirectOutcome::SameSite(rewritten) => {
+                        headers.push(SiteHeader {
+                            name: name_trimmed.to_string(),
+                            value: rewritten,
+                        });
+                    }
+                    RedirectOutcome::External(ext) => {
+                        external_redirect = Some(ext);
+                    }
+                    RedirectOutcome::Blocked => {
+                        // Non-http(s) scheme (e.g. herdr://, javascript:, file://) is dropped.
+                    }
+                }
+                continue;
             }
-            continue;
-        } else if matches!(lower.as_str(), "connection" | "keep-alive") {
+
+            headers.push(SiteHeader {
+                name: name_trimmed.to_string(),
+                value: val_trimmed.to_string(),
+            });
+        }
+
+        if saw_content_length && saw_transfer_encoding {
+            return Err(proxy_err(
+                "site_upstream_failed",
+                "upstream sent conflicting Content-Length and Transfer-Encoding headers",
+            ));
+        }
+
+        // Skip 1xx interim responses (e.g. 100 Continue, 103 Early Hints) other than 101 Switching Protocols.
+        if (100..=199).contains(&status) && status != 101 {
             continue;
         }
 
-        if (300..=399).contains(&status) && lower == "location" {
-            match rewrite_redirect_location(val_trimmed, port) {
-                RedirectOutcome::SameSite(rewritten) => {
-                    headers.push(SiteHeader {
-                        name: name_trimmed.to_string(),
-                        value: rewritten,
-                    });
-                }
-                RedirectOutcome::External(ext) => {
-                    external_redirect = Some(ext);
-                }
-                RedirectOutcome::Blocked => {
-                    // Non-http(s) scheme (e.g. herdr://, javascript:, file://) is dropped.
-                }
-            }
-            continue;
-        }
-
-        headers.push(SiteHeader {
-            name: name_trimmed.to_string(),
-            value: val_trimmed.to_string(),
+        return Ok(ParsedResponseHead {
+            status,
+            headers,
+            external_redirect,
+            content_length,
+            chunked,
         });
     }
 
-    if saw_content_length && saw_transfer_encoding {
-        return Err((
-            "site_upstream_failed",
-            "upstream sent conflicting Content-Length and Transfer-Encoding headers".into(),
-        ));
-    }
-
-    Ok(ParsedResponseHead {
-        status,
-        headers,
-        external_redirect,
-        content_length,
-        chunked,
-    })
+    Err(proxy_err(
+        "site_upstream_failed",
+        "upstream sent too many 1xx interim responses",
+    ))
 }
 
 enum RedirectOutcome {
@@ -1412,57 +1378,157 @@ fn is_safe_same_site_relative_path(path: &str) -> bool {
     path.starts_with('/') && !path.starts_with("//") && !path.starts_with("/\\")
 }
 
-/// Never follow 3xx redirects. Same-site redirects to `localhost:<port>`,
-/// `127.0.0.1:<port>`, or `[::1]:<port>` are rewritten to a relative path;
-/// cross-origin `http://` / `https://` URLs are returned as `External`; any
-/// other scheme (`herdr://`, `javascript:`, `file://`, `tel:`, `//evil`,
-/// `/\evil`) is blocked so clients never open custom URL schemes or open
-/// redirects (audit #4, attack #11).
-fn rewrite_redirect_location(location: &str, port: u16) -> RedirectOutcome {
-    let trimmed = location.trim();
-    if trimmed.is_empty() || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
-        return RedirectOutcome::Blocked;
-    }
-    if trimmed.starts_with('/') {
-        return if is_safe_same_site_relative_path(trimmed) {
-            RedirectOutcome::SameSite(trimmed.to_string())
+/// RFC 3986 §5.2.4 `remove_dot_segments`.
+fn remove_dot_segments(path: &str) -> String {
+    let mut input = path;
+    let mut output: Vec<&str> = Vec::new();
+    let mut trailing_slash = false;
+    while !input.is_empty() {
+        if let Some(rest) = input.strip_prefix("../") {
+            input = rest;
+        } else if let Some(rest) = input.strip_prefix("./") {
+            input = rest;
+        } else if input.starts_with("/./") {
+            input = &input[2..];
+        } else if input == "/." {
+            input = "/";
+        } else if input.starts_with("/../") {
+            input = &input[3..];
+            output.pop();
+        } else if input == "/.." {
+            input = "/";
+            output.pop();
+        } else if input == "." || input == ".." {
+            input = "";
         } else {
-            RedirectOutcome::Blocked
-        };
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    let prefixes = [
-        format!("http://localhost:{port}"),
-        format!("http://127.0.0.1:{port}"),
-        format!("http://[::1]:{port}"),
-    ];
-    for prefix in &prefixes {
-        if let Some(rest) = lower.strip_prefix(prefix) {
-            if rest.is_empty() {
-                return RedirectOutcome::SameSite("/".to_string());
-            }
-            if rest.starts_with('\\') {
-                return RedirectOutcome::Blocked;
-            }
-            if rest.starts_with('/') || rest.starts_with('?') || rest.starts_with('#') {
-                let original_rest = &trimmed[prefix.len()..];
-                let normalized = if original_rest.starts_with('/') {
-                    original_rest.to_string()
-                } else {
-                    format!("/{original_rest}")
-                };
-                return if is_safe_same_site_relative_path(&normalized) {
-                    RedirectOutcome::SameSite(normalized)
-                } else {
-                    RedirectOutcome::Blocked
-                };
+            let leading_slash = input.starts_with('/');
+            let after_leading = if leading_slash { &input[1..] } else { input };
+            let seg_end = after_leading
+                .find('/')
+                .map(|i| i + usize::from(leading_slash))
+                .unwrap_or(input.len());
+            let seg = &input[..seg_end];
+            input = &input[seg_end..];
+            if seg == "/" {
+                trailing_slash = true;
+            } else {
+                trailing_slash = false;
+                output.push(seg);
             }
         }
     }
-    if lower.starts_with("http://") || lower.starts_with("https://") {
-        RedirectOutcome::External(trimmed.to_string())
+    let mut result = String::with_capacity(path.len().max(1));
+    for seg in output {
+        result.push_str(seg);
+    }
+    if trailing_slash {
+        result.push('/');
+    }
+    if result.is_empty() {
+        result.push('/');
+    }
+    result
+}
+
+/// Resolves a scheme-less RFC 3986 relative reference against `request_path`.
+fn resolve_relative_reference(relative: &str, request_path: &str) -> Option<String> {
+    let base_no_frag = request_path.split('#').next().unwrap_or("/");
+    let (base_path, base_query) = match base_no_frag.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (base_no_frag, None),
+    };
+    let (rel_no_frag, rel_frag) = match relative.split_once('#') {
+        Some((before, frag)) => (before, Some(frag)),
+        None => (relative, None),
+    };
+    let (rel_path, rel_query) = match rel_no_frag.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (rel_no_frag, None),
+    };
+
+    let (target_path, target_query) = if rel_path.is_empty() {
+        (remove_dot_segments(base_path), rel_query.or(base_query))
+    } else if rel_path.starts_with('/') {
+        (remove_dot_segments(rel_path), rel_query)
     } else {
-        RedirectOutcome::Blocked
+        let base_dir = match base_path.rfind('/') {
+            Some(idx) => &base_path[..=idx],
+            None => "/",
+        };
+        let merged = format!("{base_dir}{rel_path}");
+        (remove_dot_segments(&merged), rel_query)
+    };
+
+    let mut out = target_path;
+    if let Some(q) = target_query {
+        out.push('?');
+        out.push_str(q);
+    }
+    if let Some(f) = rel_frag {
+        out.push('#');
+        out.push_str(f);
+    }
+    is_safe_same_site_relative_path(&out).then_some(out)
+}
+
+/// Never follow 3xx redirects. Same-site redirects to `localhost:<port>`,
+/// `127.0.0.1:<port>`, or `[::1]:<port>` and RFC 3986 scheme-less relative
+/// references are rewritten to a normalized relative path; cross-origin
+/// `http://` / `https://` URLs are returned as `External`; any other scheme
+/// (`herdr://`, `javascript:`, `file://`, `tel:`, `//evil`, `/\evil`) is
+/// blocked so clients never open custom URL schemes or open redirects
+/// (audit #4, attack #11).
+fn rewrite_redirect_location(location: &str, port: u16, request_path: &str) -> RedirectOutcome {
+    let trimmed = location.trim();
+    if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return RedirectOutcome::Blocked;
+    }
+    if trimmed.starts_with("//") || trimmed.starts_with("/\\") || trimmed.starts_with('\\') {
+        return RedirectOutcome::Blocked;
+    }
+    // Check if the reference has a scheme (':' before any '/', '?', '#', or '\\').
+    if let Some(delim_idx) = trimmed.find([':', '/', '?', '#', '\\']) {
+        if trimmed.as_bytes()[delim_idx] == b':' {
+            let lower = trimmed.to_ascii_lowercase();
+            let prefixes = [
+                format!("http://localhost:{port}"),
+                format!("http://127.0.0.1:{port}"),
+                format!("http://[::1]:{port}"),
+            ];
+            for prefix in &prefixes {
+                if let Some(rest) = lower.strip_prefix(prefix) {
+                    if rest.is_empty() {
+                        return RedirectOutcome::SameSite("/".to_string());
+                    }
+                    if rest.starts_with('\\') {
+                        return RedirectOutcome::Blocked;
+                    }
+                    if rest.starts_with('/') || rest.starts_with('?') || rest.starts_with('#') {
+                        let original_rest = &trimmed[prefix.len()..];
+                        let normalized = if original_rest.starts_with('/') {
+                            original_rest.to_string()
+                        } else {
+                            format!("/{original_rest}")
+                        };
+                        return if is_safe_same_site_relative_path(&normalized) {
+                            RedirectOutcome::SameSite(normalized)
+                        } else {
+                            RedirectOutcome::Blocked
+                        };
+                    }
+                }
+            }
+            return if lower.starts_with("http://") || lower.starts_with("https://") {
+                RedirectOutcome::External(trimmed.to_string())
+            } else {
+                RedirectOutcome::Blocked
+            };
+        }
+    }
+
+    match resolve_relative_reference(trimmed, request_path) {
+        Some(resolved) => RedirectOutcome::SameSite(resolved),
+        None => RedirectOutcome::Blocked,
     }
 }
 
@@ -1490,7 +1556,7 @@ fn execute_site_http<F>(
     registry: &SiteRegistry,
     params: &SiteHttpParams,
     pane_lookup: F,
-) -> Result<SiteHttpResponse, (&'static str, String)>
+) -> Result<SiteHttpResponse, ProxyError>
 where
     F: Fn(&str) -> Result<SitePaneTarget, (&'static str, String)>,
 {
@@ -1513,19 +1579,22 @@ fn execute_site_http_with_timeouts<F>(
     running: &AtomicBool,
     guard: &mut Option<SiteStreamGuard<'_>>,
     timeouts: ProxyTimeouts,
-) -> Result<SiteHttpResponse, (&'static str, String)>
+) -> Result<SiteHttpResponse, ProxyError>
 where
     F: Fn(&str) -> Result<SitePaneTarget, (&'static str, String)>,
 {
-    let method = validate_http_method(&params.method)?;
-    let path = validate_http_path(&params.path)?;
+    let method = validate_http_method(&params.method).map_err(|(c, m)| proxy_err(c, m))?;
+    let path = validate_http_path(&params.path).map_err(|(c, m)| proxy_err(c, m))?;
     let req_body = match &params.body_base64 {
         Some(b64) if !b64.is_empty() => {
             let decoded = base64::engine::general_purpose::STANDARD
                 .decode(b64)
-                .map_err(|_| ("invalid_request", "invalid body_base64".into()))?;
+                .map_err(|_| proxy_err("invalid_request", "invalid body_base64"))?;
             if decoded.len() > MAX_REQUEST_BODY_BYTES {
-                return Err(("site_body_too_large", "request body exceeds 10 MiB".into()));
+                return Err(proxy_err(
+                    "site_body_too_large",
+                    "request body exceeds 10 MiB",
+                ));
             }
             decoded
         }
@@ -1537,15 +1606,20 @@ where
         .unwrap_or(DEFAULT_HTTP_MAX_BODY_BYTES)
         .min(HARD_HTTP_MAX_BODY_BYTES);
 
-    let _mem_lease = registry.reserve_body_bytes(req_body.len().saturating_add(max_body))?;
-    let lease = registry.acquire_tunnel(&params.pane_id, &params.site_id, false)?;
+    let _mem_lease = registry
+        .reserve_body_bytes(req_body.len().saturating_add(max_body))
+        .map_err(|(c, m)| proxy_err(c, m))?;
+    let lease = registry
+        .acquire_tunnel(&params.pane_id, &params.site_id, false)
+        .map_err(|(c, m)| proxy_err(c, m))?;
     let (record, mut upstream) = reverify_and_connect(
         registry,
         &params.pane_id,
         &params.site_id,
         &pane_lookup,
         timeouts.connect,
-    )?;
+    )
+    .map_err(|(c, m)| proxy_err(c, m))?;
     write_http_request(
         &mut upstream,
         method,
@@ -1553,15 +1627,18 @@ where
         record.port,
         &params.headers,
         &req_body,
-    )?;
+    )
+    .map_err(|(c, m)| proxy_err(c, m))?;
 
     let mut reader = BufReader::new(upstream);
     let head = read_http_response_head(
         &mut reader,
         record.port,
+        path,
         &lease.cancel,
         running,
         guard,
+        &mut || false,
         timeouts.header_total,
         timeouts.poll_step,
     )?;
@@ -1575,15 +1652,10 @@ where
             .min(timeouts.http_body_total)
             .max(Duration::from_millis(10));
         let _ = reader.get_ref().set_read_timeout(Some(step));
-        let mut emit = |chunk: &[u8]| -> Result<bool, (&'static str, String)> {
-            let remaining = max_body.saturating_sub(body.len());
-            if chunk.len() > remaining {
-                body.extend_from_slice(&chunk[..remaining]);
-                truncated = true;
-                return Ok(false);
-            }
-            body.extend_from_slice(chunk);
-            Ok(true)
+        let mut sink = BufferedBodySink {
+            body: &mut body,
+            max_body,
+            truncated: &mut truncated,
         };
         stream_http_body_inner(
             &mut reader,
@@ -1593,7 +1665,7 @@ where
             running,
             guard,
             Some(body_deadline),
-            &mut emit,
+            &mut sink,
         )?;
     }
 
@@ -1858,9 +1930,11 @@ where
     let head = match read_http_response_head(
         &mut reader,
         record.port,
+        path,
         &lease.cancel,
         running,
         guard,
+        &mut || is_api_stream_closed(stream),
         timeouts.header_total,
         timeouts.poll_step,
     ) {
@@ -1894,35 +1968,18 @@ where
     let mut truncated = false;
 
     if !response_has_no_body(method, head.status) {
-        // Short read timeout so we can observe cancellation / revocation even
-        // during slow SSE streams.
+        // Short read timeout so we can observe cancellation, revocation, or client
+        // disconnect even during quiet SSE streams.
         let _ = reader
             .get_ref()
             .set_read_timeout(Some(Duration::from_millis(250)));
-        let mut emit = |chunk: &[u8]| -> Result<bool, (&'static str, String)> {
-            if !running.load(Ordering::Relaxed) || lease.is_cancelled() {
-                return Err(("site_closed", "site closed".into()));
-            }
-            let slice = if let Some(cap) = max_bytes {
-                let rem = cap.saturating_sub(bytes_sent) as usize;
-                if chunk.len() > rem {
-                    truncated = true;
-                    &chunk[..rem]
-                } else {
-                    chunk
-                }
-            } else {
-                chunk
-            };
-            if !slice.is_empty() {
-                let evt = SiteHttpStreamEvent::Chunk {
-                    data_base64: base64::engine::general_purpose::STANDARD.encode(slice),
-                };
-                write_json_line_allow_disconnect(stream, &evt)
-                    .map_err(|e| ("site_closed", e.to_string()))?;
-                bytes_sent = bytes_sent.saturating_add(slice.len() as u64);
-            }
-            Ok(!truncated)
+        let mut sink = StreamBodySink {
+            stream,
+            max_bytes,
+            bytes_sent: &mut bytes_sent,
+            truncated: &mut truncated,
+            running,
+            cancel: &lease.cancel,
         };
 
         if let Err((code, msg)) = stream_http_body_inner(
@@ -1933,13 +1990,13 @@ where
             running,
             guard,
             None,
-            &mut emit,
+            &mut sink,
         ) {
             let _ = write_json_line_allow_disconnect(
                 stream,
                 &SiteHttpStreamEvent::Error {
                     error: ErrorBody {
-                        code: code.into(),
+                        code: code.into_owned(),
                         message: msg,
                     },
                 },
@@ -1958,8 +2015,79 @@ where
     Ok(())
 }
 
+fn is_api_stream_closed(stream: &mut ApiStream) -> bool {
+    matches!(stream.peer_closed(), Ok(true) | Err(_))
+}
+
+trait HttpBodySink {
+    fn emit(&mut self, chunk: &[u8]) -> Result<bool, ProxyError>;
+    fn is_client_gone(&mut self) -> bool {
+        false
+    }
+}
+
+struct BufferedBodySink<'a> {
+    body: &'a mut Vec<u8>,
+    max_body: usize,
+    truncated: &'a mut bool,
+}
+
+impl HttpBodySink for BufferedBodySink<'_> {
+    fn emit(&mut self, chunk: &[u8]) -> Result<bool, ProxyError> {
+        let remaining = self.max_body.saturating_sub(self.body.len());
+        if chunk.len() > remaining {
+            self.body.extend_from_slice(&chunk[..remaining]);
+            *self.truncated = true;
+            return Ok(false);
+        }
+        self.body.extend_from_slice(chunk);
+        Ok(true)
+    }
+}
+
+struct StreamBodySink<'a> {
+    stream: &'a mut ApiStream,
+    max_bytes: Option<u64>,
+    bytes_sent: &'a mut u64,
+    truncated: &'a mut bool,
+    running: &'a AtomicBool,
+    cancel: &'a AtomicBool,
+}
+
+impl HttpBodySink for StreamBodySink<'_> {
+    fn emit(&mut self, chunk: &[u8]) -> Result<bool, ProxyError> {
+        if !self.running.load(Ordering::Relaxed) || self.cancel.load(Ordering::SeqCst) {
+            return Err(proxy_err("site_closed", "site closed"));
+        }
+        let slice = if let Some(cap) = self.max_bytes {
+            let rem = cap.saturating_sub(*self.bytes_sent) as usize;
+            if chunk.len() > rem {
+                *self.truncated = true;
+                &chunk[..rem]
+            } else {
+                chunk
+            }
+        } else {
+            chunk
+        };
+        if !slice.is_empty() {
+            let evt = SiteHttpStreamEvent::Chunk {
+                data_base64: base64::engine::general_purpose::STANDARD.encode(slice),
+            };
+            write_json_line_allow_disconnect(self.stream, &evt)
+                .map_err(|e| proxy_err("site_closed", e.to_string()))?;
+            *self.bytes_sent = self.bytes_sent.saturating_add(slice.len() as u64);
+        }
+        Ok(!*self.truncated)
+    }
+
+    fn is_client_gone(&mut self) -> bool {
+        is_api_stream_closed(self.stream)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn stream_http_body_inner<F>(
+fn stream_http_body_inner<S: HttpBodySink>(
     reader: &mut BufReader<TcpStream>,
     chunked: bool,
     content_length: Option<u64>,
@@ -1967,11 +2095,8 @@ fn stream_http_body_inner<F>(
     running: &AtomicBool,
     guard: &mut Option<SiteStreamGuard<'_>>,
     deadline: Option<Instant>,
-    emit: &mut F,
-) -> Result<(), (&'static str, String)>
-where
-    F: FnMut(&[u8]) -> Result<bool, (&'static str, String)>,
-{
+    sink: &mut S,
+) -> Result<(), ProxyError> {
     let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
     if chunked {
         let mut size_line = String::new();
@@ -1984,6 +2109,7 @@ where
                 cancel,
                 running,
                 guard,
+                &mut || sink.is_client_gone(),
                 deadline,
                 "timed out reading chunked response",
                 "chunk size line exceeded 4 KiB",
@@ -1998,7 +2124,7 @@ where
                 .unwrap_or("")
                 .trim();
             let mut remaining = u64::from_str_radix(size_hex, 16)
-                .map_err(|_| ("site_upstream_failed", "invalid chunked encoding".into()))?;
+                .map_err(|_| proxy_err("site_upstream_failed", "invalid chunked encoding"))?;
             if remaining == 0 {
                 // Consume trailing headers/CRLF within bounded line and byte budgets.
                 let mut trailer_lines = 0usize;
@@ -2014,6 +2140,7 @@ where
                         cancel,
                         running,
                         guard,
+                        &mut || sink.is_client_gone(),
                         deadline,
                         "timed out reading chunked trailers",
                         "chunked trailers exceeded limit",
@@ -2024,9 +2151,9 @@ where
                     trailer_lines += 1;
                     trailer_bytes = trailer_bytes.saturating_add(n);
                     if trailer_lines > MAX_TRAILER_LINES {
-                        return Err((
+                        return Err(proxy_err(
                             "site_upstream_failed",
-                            "chunked trailers exceeded limit".into(),
+                            "chunked trailers exceeded limit",
                         ));
                     }
                 }
@@ -2034,16 +2161,23 @@ where
             }
             while remaining > 0 {
                 let want = (remaining as usize).min(buf.len());
-                let read =
-                    read_polling(reader, &mut buf[..want], cancel, running, guard, deadline)?;
+                let read = read_polling(
+                    reader,
+                    &mut buf[..want],
+                    cancel,
+                    running,
+                    guard,
+                    &mut || sink.is_client_gone(),
+                    deadline,
+                )?;
                 if read == 0 {
-                    return Err((
+                    return Err(proxy_err(
                         "site_upstream_failed",
-                        "unexpected EOF in chunked body".into(),
+                        "unexpected EOF in chunked body",
                     ));
                 }
                 remaining -= read as u64;
-                if !emit(&buf[..read])? {
+                if !sink.emit(&buf[..read])? {
                     return Ok(());
                 }
             }
@@ -2056,6 +2190,7 @@ where
                 cancel,
                 running,
                 guard,
+                &mut || sink.is_client_gone(),
                 deadline,
                 "timed out reading chunk terminator",
                 "chunk terminator exceeded 4 KiB",
@@ -2067,12 +2202,20 @@ where
     if let Some(mut remaining) = content_length {
         while remaining > 0 {
             let want = (remaining as usize).min(buf.len());
-            let read = read_polling(reader, &mut buf[..want], cancel, running, guard, deadline)?;
+            let read = read_polling(
+                reader,
+                &mut buf[..want],
+                cancel,
+                running,
+                guard,
+                &mut || sink.is_client_gone(),
+                deadline,
+            )?;
             if read == 0 {
                 break;
             }
             remaining -= read as u64;
-            if !emit(&buf[..read])? {
+            if !sink.emit(&buf[..read])? {
                 return Ok(());
             }
         }
@@ -2080,11 +2223,19 @@ where
     }
 
     loop {
-        let read = read_polling(reader, &mut buf, cancel, running, guard, deadline)?;
+        let read = read_polling(
+            reader,
+            &mut buf,
+            cancel,
+            running,
+            guard,
+            &mut || sink.is_client_gone(),
+            deadline,
+        )?;
         if read == 0 {
             break;
         }
-        if !emit(&buf[..read])? {
+        if !sink.emit(&buf[..read])? {
             return Ok(());
         }
     }
@@ -2095,21 +2246,27 @@ fn check_stream_alive(
     cancel: &AtomicBool,
     running: &AtomicBool,
     guard: &mut Option<SiteStreamGuard<'_>>,
-) -> Result<(), (&'static str, String)> {
+) -> Result<(), ProxyError> {
     if !running.load(Ordering::Relaxed) || cancel.load(Ordering::SeqCst) {
-        return Err(("site_closed", "site closed".into()));
+        return Err(proxy_err("site_closed", "site closed"));
     }
     if let Some(check) = guard.as_mut() {
         if let Some((code, msg)) = check(false) {
-            return Err((
-                if code == "guest_revoked" {
-                    "guest_revoked"
-                } else {
-                    "site_closed"
-                },
-                msg,
-            ));
+            return Err((Cow::Owned(code), msg));
         }
+    }
+    Ok(())
+}
+
+fn check_stream_alive_with_client(
+    cancel: &AtomicBool,
+    running: &AtomicBool,
+    guard: &mut Option<SiteStreamGuard<'_>>,
+    client_gone: &mut dyn FnMut() -> bool,
+) -> Result<(), ProxyError> {
+    check_stream_alive(cancel, running, guard)?;
+    if client_gone() {
+        return Err(proxy_err("site_closed", "client disconnected"));
     }
     Ok(())
 }
@@ -2120,15 +2277,16 @@ fn read_polling(
     cancel: &AtomicBool,
     running: &AtomicBool,
     guard: &mut Option<SiteStreamGuard<'_>>,
+    client_gone: &mut dyn FnMut() -> bool,
     deadline: Option<Instant>,
-) -> Result<usize, (&'static str, String)> {
+) -> Result<usize, ProxyError> {
     loop {
-        check_stream_alive(cancel, running, guard)?;
+        check_stream_alive_with_client(cancel, running, guard, client_gone)?;
         if let Some(dl) = deadline {
             if Instant::now() >= dl {
-                return Err((
+                return Err(proxy_err(
                     "site_upstream_timeout",
-                    "timed out reading response body".into(),
+                    "timed out reading response body",
                 ));
             }
         }
@@ -2148,7 +2306,7 @@ fn read_polling(
             {
                 continue;
             }
-            Err(e) => return Err(("site_upstream_failed", e.to_string())),
+            Err(e) => return Err(proxy_err("site_upstream_failed", e.to_string())),
         }
     }
 }
@@ -2161,17 +2319,18 @@ fn read_bounded_line_polling(
     cancel: &AtomicBool,
     running: &AtomicBool,
     guard: &mut Option<SiteStreamGuard<'_>>,
+    client_gone: &mut dyn FnMut() -> bool,
     deadline: Option<Instant>,
     timeout_msg: &str,
     overflow_msg: &str,
-) -> Result<usize, (&'static str, String)> {
+) -> Result<usize, ProxyError> {
     let mut buf = Vec::new();
     let mut total = 0usize;
     loop {
-        check_stream_alive(cancel, running, guard)?;
+        check_stream_alive_with_client(cancel, running, guard, client_gone)?;
         if let Some(dl) = deadline {
             if Instant::now() >= dl {
-                return Err(("site_upstream_timeout", timeout_msg.into()));
+                return Err(proxy_err("site_upstream_timeout", timeout_msg));
             }
         }
         match reader.fill_buf() {
@@ -2180,7 +2339,7 @@ fn read_bounded_line_polling(
                 if let Some(nl_pos) = avail.iter().position(|&b| b == b'\n') {
                     let take = nl_pos + 1;
                     if total.saturating_add(take) > max_bytes {
-                        return Err(("site_upstream_failed", overflow_msg.into()));
+                        return Err(proxy_err("site_upstream_failed", overflow_msg));
                     }
                     buf.extend_from_slice(&avail[..take]);
                     total += take;
@@ -2189,7 +2348,7 @@ fn read_bounded_line_polling(
                 }
                 let take = avail.len();
                 if total.saturating_add(take) > max_bytes {
-                    return Err(("site_upstream_failed", overflow_msg.into()));
+                    return Err(proxy_err("site_upstream_failed", overflow_msg));
                 }
                 buf.extend_from_slice(avail);
                 total += take;
@@ -2205,13 +2364,13 @@ fn read_bounded_line_polling(
             {
                 continue;
             }
-            Err(e) => return Err(("site_upstream_failed", e.to_string())),
+            Err(e) => return Err(proxy_err("site_upstream_failed", e.to_string())),
         }
     }
     let text = String::from_utf8(buf).map_err(|_| {
-        (
+        proxy_err(
             "site_upstream_failed",
-            "upstream sent non-UTF-8 HTTP framing line".into(),
+            "upstream sent non-UTF-8 HTTP framing line",
         )
     })?;
     out.push_str(&text);
@@ -2349,9 +2508,11 @@ where
     let head = match read_http_response_head(
         &mut upstream_reader,
         record.port,
+        path,
         &lease.cancel,
         running,
         guard,
+        &mut || is_api_stream_closed(stream),
         timeouts.header_total,
         timeouts.poll_step,
     ) {
@@ -2391,44 +2552,49 @@ where
         },
     )?;
 
-    let mut upstream_writer = match upstream_reader.get_ref().try_clone() {
-        Ok(w) => w,
-        Err(err) => {
-            let _ = write_json_line_allow_disconnect(
-                stream,
-                &SiteWsFrame::Error {
-                    error: ErrorBody {
-                        code: "site_upstream_failed".into(),
-                        message: err.to_string(),
-                    },
-                },
-            );
+    let initial_ws_bytes = upstream_reader.buffer().to_vec();
+    let mut upstream = upstream_reader.into_inner();
+    if let Err(err) = upstream.set_nonblocking(true) {
+        let _ = write_ws_error(stream, "site_upstream_failed", &err.to_string(), running);
+        return Ok(());
+    }
+    if let Err(err) = stream.set_polling(true) {
+        let _ = upstream.shutdown(std::net::Shutdown::Both);
+        return Err(err);
+    }
+
+    let mut decoder = match WsFrameDecoder::new(initial_ws_bytes, registry) {
+        Ok(d) => d,
+        Err((code, msg)) => {
+            let _ = write_ws_error(stream, &code, &msg, running);
+            let _ = stream.set_polling(false);
+            let _ = upstream.shutdown(std::net::Shutdown::Both);
             return Ok(());
         }
     };
-    let _ = upstream_reader
-        .get_ref()
-        .set_read_timeout(Some(timeouts.poll_step));
-
-    let read_mode = begin_channel_reads(stream)?;
-    let active_flag = Arc::new(AtomicBool::new(true));
-    let mut client_lines = LineReader::new();
+    let mut client_reader = NonBlockingLineReader::new();
     let mut last_activity = Instant::now();
     let mut last_reverify = Instant::now();
+    let mut idle_backoff = Duration::from_millis(1);
     let socket_path = crate::api::socket_path().to_string_lossy().into_owned();
 
-    loop {
+    'ws: loop {
         if !running.load(Ordering::Relaxed) || lease.is_cancelled() {
-            let _ = write_ws_error(stream, "site_closed", "site closed");
+            let _ = write_ws_error(stream, "site_closed", "site closed", running);
             break;
         }
         if last_activity.elapsed() > timeouts.ws_idle {
-            let _ = write_ws_error(stream, "site_upstream_timeout", "WebSocket idle timeout");
+            let _ = write_ws_error(
+                stream,
+                "site_upstream_timeout",
+                "WebSocket idle timeout",
+                running,
+            );
             break;
         }
         if let Some(check) = guard.as_mut() {
             if let Some((code, msg)) = check(false) {
-                let _ = write_ws_error(stream, &code, &msg);
+                let _ = write_ws_error(stream, &code, &msg, running);
                 break;
             }
         }
@@ -2459,96 +2625,130 @@ where
             });
             if !still_valid {
                 registry.invalidate_site(&params.site_id);
-                let _ = write_ws_error(stream, "site_closed", "site process exited or pane closed");
-                break;
-            }
-        }
-
-        // 1. Poll upstream WebSocket frame.
-        match read_ws_frame(&mut upstream_reader, registry) {
-            Ok(WsReadOutcome::Frame(frame, _frame_mem)) => {
-                if is_ws_data_frame(&frame) {
-                    last_activity = Instant::now();
-                }
-                let is_close = matches!(frame, SiteWsFrame::Close { .. });
-                if write_json_line_allow_disconnect(stream, &frame).is_err() {
-                    break;
-                }
-                if is_close {
-                    break;
-                }
-            }
-            Ok(WsReadOutcome::Timeout) => {}
-            Ok(WsReadOutcome::Eof) => {
-                let _ = write_json_line_allow_disconnect(
+                let _ = write_ws_error(
                     stream,
-                    &SiteWsFrame::Close {
-                        code: Some(1000),
-                        reason: None,
-                    },
+                    "site_closed",
+                    "site process exited or pane closed",
+                    running,
                 );
                 break;
             }
-            Err((code, msg)) => {
-                let _ = write_ws_error(stream, code, &msg);
-                break;
+        }
+
+        let mut made_progress = false;
+
+        // 1. Drain all ready upstream WebSocket frames (bounded per turn for full-duplex fairness).
+        for _ in 0..WS_MAX_DRAIN_PER_TURN {
+            if !running.load(Ordering::Relaxed) || lease.is_cancelled() {
+                let _ = write_ws_error(stream, "site_closed", "site closed", running);
+                break 'ws;
+            }
+            if let Some(check) = guard.as_mut() {
+                if let Some((code, msg)) = check(false) {
+                    let _ = write_ws_error(stream, &code, &msg, running);
+                    break 'ws;
+                }
+            }
+            match decoder.poll_next(&mut upstream, registry) {
+                Ok(WsDecodeOutcome::Frame(frame, _frame_mem)) => {
+                    made_progress = true;
+                    if is_ws_data_frame(&frame) {
+                        last_activity = Instant::now();
+                    }
+                    let is_close = matches!(frame, SiteWsFrame::Close { .. });
+                    if write_ws_json_line(stream, &frame, running).is_err() {
+                        break 'ws;
+                    }
+                    if is_close {
+                        break 'ws;
+                    }
+                }
+                Ok(WsDecodeOutcome::Pending) => break,
+                Ok(WsDecodeOutcome::Eof) => {
+                    let _ = write_ws_json_line(
+                        stream,
+                        &SiteWsFrame::Close {
+                            code: Some(1000),
+                            reason: None,
+                        },
+                        running,
+                    );
+                    break 'ws;
+                }
+                Err((code, msg)) => {
+                    let _ = write_ws_error(stream, &code, &msg, running);
+                    break 'ws;
+                }
             }
         }
 
-        // 2. Poll client NDJSON frame (short timeout so upstream frames and guards stay responsive).
-        match client_lines.read_line_guarded(
-            stream,
-            read_mode,
-            running,
-            &active_flag,
-            MAX_WS_LINE_BYTES,
-            timeouts.poll_step,
-            Duration::from_secs(5),
-            Some(timeouts.poll_step),
-            "site.ws frame",
-            &mut || true,
-        ) {
-            Ok(Some(line)) => {
-                if let Some(check) = guard.as_mut() {
-                    if let Some((code, msg)) = check(true) {
-                        let _ = write_ws_error(stream, &code, &msg);
-                        break;
-                    }
-                }
-                let frame: SiteWsFrame = match serde_json::from_str(&line) {
-                    Ok(f) => f,
-                    Err(_) => {
-                        let _ =
-                            write_ws_error(stream, "invalid_request", "invalid WebSocket frame");
-                        break;
-                    }
-                };
-                if is_ws_data_frame(&frame) {
-                    last_activity = Instant::now();
-                }
-                let is_close = matches!(frame, SiteWsFrame::Close { .. });
-                if let Err((code, msg)) =
-                    write_ws_client_frame(&mut upstream_writer, &frame, registry)
-                {
-                    let _ = write_ws_error(stream, code, &msg);
-                    break;
-                }
-                if is_close {
-                    break;
-                }
+        // 2. Drain all ready client NDJSON frames (bounded per turn for full-duplex fairness).
+        for _ in 0..WS_MAX_DRAIN_PER_TURN {
+            if !running.load(Ordering::Relaxed) || lease.is_cancelled() {
+                let _ = write_ws_error(stream, "site_closed", "site closed", running);
+                break 'ws;
             }
-            Ok(None) => break,
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-                ) => {}
-            Err(_) => break,
+            match client_reader.poll_line(stream, MAX_WS_LINE_BYTES) {
+                Ok(WsClientRead::Line(line)) => {
+                    made_progress = true;
+                    if let Some(check) = guard.as_mut() {
+                        if let Some((code, msg)) = check(true) {
+                            let _ = write_ws_error(stream, &code, &msg, running);
+                            break 'ws;
+                        }
+                    }
+                    let frame: SiteWsFrame = match serde_json::from_str(&line) {
+                        Ok(f) => f,
+                        Err(_) => {
+                            let _ = write_ws_error(
+                                stream,
+                                "invalid_request",
+                                "invalid WebSocket frame",
+                                running,
+                            );
+                            break 'ws;
+                        }
+                    };
+                    if is_ws_data_frame(&frame) {
+                        last_activity = Instant::now();
+                    }
+                    let is_close = matches!(frame, SiteWsFrame::Close { .. });
+                    if let Err((code, msg)) = write_ws_client_frame(
+                        &mut upstream,
+                        &frame,
+                        registry,
+                        running,
+                        &lease.cancel,
+                    ) {
+                        let _ = write_ws_error(stream, &code, &msg, running);
+                        break 'ws;
+                    }
+                    if is_close {
+                        break 'ws;
+                    }
+                }
+                Ok(WsClientRead::Pending) => break,
+                Ok(WsClientRead::Closed) => break 'ws,
+                Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
+                    let _ =
+                        write_ws_error(stream, "site_body_too_large", &err.to_string(), running);
+                    break 'ws;
+                }
+                Err(_) => break 'ws,
+            }
+        }
+
+        if made_progress {
+            idle_backoff = Duration::from_millis(1);
+        } else {
+            let max_step = timeouts.poll_step.max(Duration::from_millis(1));
+            std::thread::sleep(idle_backoff.min(max_step));
+            idle_backoff = (idle_backoff * 2).min(max_step);
         }
     }
 
-    end_channel_reads(stream, read_mode);
-    let _ = upstream_writer.shutdown(std::net::Shutdown::Both);
+    let _ = stream.set_polling(false);
+    let _ = upstream.shutdown(std::net::Shutdown::Both);
     Ok(())
 }
 
@@ -2566,8 +2766,28 @@ fn site_error_resp(
     }
 }
 
-fn write_ws_error(stream: &mut ApiStream, code: &str, message: &str) -> std::io::Result<()> {
-    write_json_line_allow_disconnect(
+fn write_ws_json_line<T: serde::Serialize>(
+    stream: &mut ApiStream,
+    value: &T,
+    running: &Arc<AtomicBool>,
+) -> std::io::Result<()> {
+    let mut encoded = serde_json::to_string(value)
+        .map_err(|err| std::io::Error::other(format!("failed to encode json: {err}")))?;
+    encoded.push('\n');
+    stream.write_all_with_deadline(
+        encoded.as_bytes(),
+        Instant::now() + HEADER_READ_TIMEOUT,
+        Some(running),
+    )
+}
+
+fn write_ws_error(
+    stream: &mut ApiStream,
+    code: &str,
+    message: &str,
+    running: &Arc<AtomicBool>,
+) -> std::io::Result<()> {
+    write_ws_json_line(
         stream,
         &SiteWsFrame::Error {
             error: ErrorBody {
@@ -2575,6 +2795,7 @@ fn write_ws_error(stream: &mut ApiStream, code: &str, message: &str) -> std::io:
                 message: message.into(),
             },
         },
+        running,
     )
 }
 
@@ -2582,146 +2803,407 @@ fn is_ws_data_frame(frame: &SiteWsFrame) -> bool {
     matches!(frame, SiteWsFrame::Text { .. } | SiteWsFrame::Binary { .. })
 }
 
-enum WsReadOutcome<'a> {
+enum WsClientRead {
+    Line(String),
+    Pending,
+    Closed,
+}
+
+struct NonBlockingLineReader {
+    pending: Vec<u8>,
+    scratch: Vec<u8>,
+}
+
+impl NonBlockingLineReader {
+    fn new() -> Self {
+        Self {
+            pending: Vec::new(),
+            scratch: vec![0u8; STREAM_CHUNK_BYTES],
+        }
+    }
+
+    fn take_complete_line(&mut self, max_bytes: usize) -> std::io::Result<Option<String>> {
+        let Some(nl) = self.pending.iter().position(|&b| b == b'\n') else {
+            return Ok(None);
+        };
+        let rest = self.pending.split_off(nl + 1);
+        let line_bytes = std::mem::replace(&mut self.pending, rest);
+        if line_bytes.len().saturating_sub(1) > max_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "WebSocket client line exceeds cap",
+            ));
+        }
+        String::from_utf8(line_bytes)
+            .map(Some)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    }
+
+    fn poll_line(
+        &mut self,
+        stream: &mut ApiStream,
+        max_bytes: usize,
+    ) -> std::io::Result<WsClientRead> {
+        if let Some(line) = self.take_complete_line(max_bytes)? {
+            return Ok(WsClientRead::Line(line));
+        }
+        loop {
+            match stream.poll_read(&mut self.scratch)? {
+                ApiStreamRead::Data(n) => {
+                    self.pending.extend_from_slice(&self.scratch[..n]);
+                    if let Some(line) = self.take_complete_line(max_bytes)? {
+                        return Ok(WsClientRead::Line(line));
+                    }
+                    if self.pending.len() > max_bytes {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "WebSocket client line exceeds cap",
+                        ));
+                    }
+                }
+                ApiStreamRead::Pending => return Ok(WsClientRead::Pending),
+                ApiStreamRead::Closed => return Ok(WsClientRead::Closed),
+            }
+        }
+    }
+}
+
+enum WsDecodeOutcome<'a> {
     Frame(SiteWsFrame, BodyMemoryLease<'a>),
-    Timeout,
+    Pending,
     Eof,
 }
 
-fn read_ws_frame<'a>(
-    reader: &mut BufReader<TcpStream>,
-    registry: &'a SiteRegistry,
-) -> Result<WsReadOutcome<'a>, (&'static str, String)> {
-    let mut header = [0u8; 2];
-    match reader.read(&mut header[..1]) {
-        Ok(0) => return Ok(WsReadOutcome::Eof),
-        Ok(1) => {}
-        Ok(_) => {}
-        Err(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::WouldBlock
-                    | std::io::ErrorKind::TimedOut
-                    | std::io::ErrorKind::Interrupted
-            ) =>
-        {
-            return Ok(WsReadOutcome::Timeout);
-        }
-        Err(e) => return Err(("site_upstream_failed", e.to_string())),
-    }
-    reader
-        .read_exact(&mut header[1..2])
-        .map_err(|e| ("site_upstream_failed", e.to_string()))?;
+/// Stateful RFC 6455 frame decoder that preserves partial frames across polls,
+/// reassembles fragmented data messages up to `MAX_WS_FRAME_BYTES`, and allows
+/// control frames (Ping/Pong/Close) between fragments.
+struct WsFrameDecoder<'a> {
+    raw_buf: Vec<u8>,
+    raw_pos: usize,
+    frag_opcode: Option<u8>,
+    frag_payload: Vec<u8>,
+    frag_mem_lease: BodyMemoryLease<'a>,
+}
 
-    let opcode = header[0] & 0x0f;
-    let masked = (header[1] & 0x80) != 0;
-    let len_byte = header[1] & 0x7f;
-    let payload_len: usize = if len_byte < 126 {
-        len_byte as usize
-    } else if len_byte == 126 {
-        let mut ext = [0u8; 2];
-        reader
-            .read_exact(&mut ext)
-            .map_err(|e| ("site_upstream_failed", e.to_string()))?;
-        u16::from_be_bytes(ext) as usize
+impl<'a> WsFrameDecoder<'a> {
+    fn new(initial_bytes: Vec<u8>, registry: &'a SiteRegistry) -> Result<Self, ProxyError> {
+        let frag_mem_lease = registry
+            .reserve_body_bytes(0)
+            .map_err(|(c, m)| proxy_err(c, m))?;
+        Ok(Self {
+            raw_buf: initial_bytes,
+            raw_pos: 0,
+            frag_opcode: None,
+            frag_payload: Vec::new(),
+            frag_mem_lease,
+        })
+    }
+
+    fn available(&self) -> &[u8] {
+        &self.raw_buf[self.raw_pos..]
+    }
+
+    fn compact_if_needed(&mut self) {
+        if self.raw_pos == self.raw_buf.len() {
+            self.raw_buf.clear();
+            self.raw_pos = 0;
+        } else if self.raw_pos >= STREAM_CHUNK_BYTES {
+            self.raw_buf.drain(..self.raw_pos);
+            self.raw_pos = 0;
+        }
+    }
+
+    fn poll_next(
+        &mut self,
+        upstream: &mut TcpStream,
+        registry: &'a SiteRegistry,
+    ) -> Result<WsDecodeOutcome<'a>, ProxyError> {
+        let mut read_buf = [0u8; STREAM_CHUNK_BYTES];
+        loop {
+            if let Some(frame) = self.try_decode_buffered(registry)? {
+                return Ok(frame);
+            }
+            match upstream.read(&mut read_buf) {
+                Ok(0) => {
+                    if self.raw_pos < self.raw_buf.len() || self.frag_opcode.is_some() {
+                        return Err(proxy_err(
+                            "site_upstream_failed",
+                            "upstream closed mid-WebSocket frame",
+                        ));
+                    }
+                    return Ok(WsDecodeOutcome::Eof);
+                }
+                Ok(n) => {
+                    self.raw_buf.extend_from_slice(&read_buf[..n]);
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::TimedOut
+                            | std::io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    return Ok(WsDecodeOutcome::Pending);
+                }
+                Err(e) => return Err(proxy_err("site_upstream_failed", e.to_string())),
+            }
+        }
+    }
+
+    fn try_decode_buffered(
+        &mut self,
+        registry: &'a SiteRegistry,
+    ) -> Result<Option<WsDecodeOutcome<'a>>, ProxyError> {
+        loop {
+            let avail = self.available();
+            if avail.len() < 2 {
+                return Ok(None);
+            }
+            let b0 = avail[0];
+            let b1 = avail[1];
+            let fin = (b0 & 0x80) != 0;
+            let opcode = b0 & 0x0f;
+            let masked = (b1 & 0x80) != 0;
+            let len_byte = b1 & 0x7f;
+
+            let (mut header_len, payload_len): (usize, usize) = if len_byte < 126 {
+                (2, len_byte as usize)
+            } else if len_byte == 126 {
+                if avail.len() < 4 {
+                    return Ok(None);
+                }
+                (4, u16::from_be_bytes([avail[2], avail[3]]) as usize)
+            } else {
+                if avail.len() < 10 {
+                    return Ok(None);
+                }
+                let len64 = u64::from_be_bytes([
+                    avail[2], avail[3], avail[4], avail[5], avail[6], avail[7], avail[8], avail[9],
+                ]);
+                if len64 > MAX_WS_FRAME_BYTES as u64 {
+                    return Err(proxy_err(
+                        "site_body_too_large",
+                        "WebSocket frame exceeds 4 MiB",
+                    ));
+                }
+                (10, len64 as usize)
+            };
+
+            if payload_len > MAX_WS_FRAME_BYTES {
+                return Err(proxy_err(
+                    "site_body_too_large",
+                    "WebSocket frame exceeds 4 MiB",
+                ));
+            }
+            let mask_offset = header_len;
+            if masked {
+                header_len += 4;
+            }
+
+            let is_control = opcode >= 0x8;
+            match opcode {
+                0x0 => {
+                    if self.frag_opcode.is_none() {
+                        return Err(proxy_err(
+                            "site_upstream_failed",
+                            "unexpected WebSocket continuation frame",
+                        ));
+                    }
+                    if self.frag_payload.len().saturating_add(payload_len) > MAX_WS_FRAME_BYTES {
+                        return Err(proxy_err(
+                            "site_body_too_large",
+                            "fragmented WebSocket message exceeds 4 MiB",
+                        ));
+                    }
+                }
+                0x1 | 0x2 => {
+                    if self.frag_opcode.is_some() {
+                        return Err(proxy_err(
+                            "site_upstream_failed",
+                            "interleaved WebSocket data frame during fragmented message",
+                        ));
+                    }
+                }
+                0x8..=0xA => {
+                    if !fin || payload_len > 125 {
+                        return Err(proxy_err(
+                            "site_upstream_failed",
+                            "invalid WebSocket control frame",
+                        ));
+                    }
+                }
+                _ => {
+                    return Err(proxy_err(
+                        "site_upstream_failed",
+                        format!("unsupported WebSocket opcode {opcode:#x}"),
+                    ));
+                }
+            }
+
+            let total_len = header_len.saturating_add(payload_len);
+            if avail.len() < total_len {
+                // Reject early if the declared payload alone exceeds aggregate memory cap.
+                let _probe = registry
+                    .reserve_body_bytes(payload_len)
+                    .map_err(|(c, m)| proxy_err(c, m))?;
+                return Ok(None);
+            }
+
+            let mask_key = masked.then(|| {
+                [
+                    avail[mask_offset],
+                    avail[mask_offset + 1],
+                    avail[mask_offset + 2],
+                    avail[mask_offset + 3],
+                ]
+            });
+
+            let mem_lease = registry
+                .reserve_body_bytes(payload_len)
+                .map_err(|(c, m)| proxy_err(c, m))?;
+            let mut payload = avail[header_len..total_len].to_vec();
+            self.raw_pos += total_len;
+            self.compact_if_needed();
+
+            if let Some(k) = mask_key {
+                for (i, b) in payload.iter_mut().enumerate() {
+                    *b ^= k[i & 3];
+                }
+            }
+
+            if is_control {
+                let frame = match opcode {
+                    0x8 => {
+                        let (code, reason) = if payload.len() >= 2 {
+                            let code = u16::from_be_bytes([payload[0], payload[1]]);
+                            let reason = String::from_utf8_lossy(&payload[2..]).into_owned();
+                            (Some(code), (!reason.is_empty()).then_some(reason))
+                        } else {
+                            (None, None)
+                        };
+                        SiteWsFrame::Close { code, reason }
+                    }
+                    0x9 => SiteWsFrame::Ping {
+                        data_base64: (!payload.is_empty())
+                            .then(|| base64::engine::general_purpose::STANDARD.encode(&payload)),
+                    },
+                    _ => SiteWsFrame::Pong {
+                        data_base64: (!payload.is_empty())
+                            .then(|| base64::engine::general_purpose::STANDARD.encode(&payload)),
+                    },
+                };
+                return Ok(Some(WsDecodeOutcome::Frame(frame, mem_lease)));
+            }
+
+            if opcode == 0x0 {
+                drop(mem_lease);
+                self.frag_mem_lease
+                    .grow(payload.len())
+                    .map_err(|(c, m)| proxy_err(c, m))?;
+                self.frag_payload.extend_from_slice(&payload);
+                if !fin {
+                    continue;
+                }
+                let final_opcode = self.frag_opcode.take().unwrap_or(0x2);
+                let assembled = std::mem::take(&mut self.frag_payload);
+                self.frag_mem_lease.release_all();
+                let out_lease = registry
+                    .reserve_body_bytes(assembled.len())
+                    .map_err(|(c, m)| proxy_err(c, m))?;
+                let frame = build_ws_data_frame(final_opcode, assembled)?;
+                return Ok(Some(WsDecodeOutcome::Frame(frame, out_lease)));
+            }
+
+            if !fin {
+                drop(mem_lease);
+                self.frag_mem_lease
+                    .grow(payload.len())
+                    .map_err(|(c, m)| proxy_err(c, m))?;
+                self.frag_opcode = Some(opcode);
+                self.frag_payload = payload;
+                continue;
+            }
+
+            let frame = build_ws_data_frame(opcode, payload)?;
+            return Ok(Some(WsDecodeOutcome::Frame(frame, mem_lease)));
+        }
+    }
+}
+
+fn build_ws_data_frame(opcode: u8, payload: Vec<u8>) -> Result<SiteWsFrame, ProxyError> {
+    if opcode == 0x1 {
+        let text = String::from_utf8(payload).map_err(|_| {
+            proxy_err(
+                "site_upstream_failed",
+                "invalid UTF-8 in WebSocket text frame",
+            )
+        })?;
+        Ok(SiteWsFrame::Text { data: text })
     } else {
-        let mut ext = [0u8; 8];
-        reader
-            .read_exact(&mut ext)
-            .map_err(|e| ("site_upstream_failed", e.to_string()))?;
-        let len64 = u64::from_be_bytes(ext);
-        if len64 > MAX_WS_FRAME_BYTES as u64 {
-            return Err((
-                "site_body_too_large",
-                "WebSocket frame exceeds 4 MiB".into(),
+        Ok(SiteWsFrame::Binary {
+            data_base64: base64::engine::general_purpose::STANDARD.encode(&payload),
+        })
+    }
+}
+
+fn write_all_nonblocking(
+    writer: &mut TcpStream,
+    bytes: &[u8],
+    timeout: Duration,
+    running: &AtomicBool,
+    cancel: &AtomicBool,
+) -> Result<(), ProxyError> {
+    let deadline = Instant::now() + timeout;
+    let mut written = 0usize;
+    while written < bytes.len() {
+        if !running.load(Ordering::Relaxed) || cancel.load(Ordering::SeqCst) {
+            return Err(proxy_err("site_closed", "site closed"));
+        }
+        if Instant::now() >= deadline {
+            return Err(proxy_err(
+                "site_upstream_timeout",
+                "timed out writing WebSocket frame to upstream",
             ));
         }
-        len64 as usize
-    };
-    if payload_len > MAX_WS_FRAME_BYTES {
-        return Err((
-            "site_body_too_large",
-            "WebSocket frame exceeds 4 MiB".into(),
-        ));
-    }
-
-    let mask_key = if masked {
-        let mut k = [0u8; 4];
-        reader
-            .read_exact(&mut k)
-            .map_err(|e| ("site_upstream_failed", e.to_string()))?;
-        Some(k)
-    } else {
-        None
-    };
-
-    let mem_lease = registry.reserve_body_bytes(payload_len)?;
-    let mut payload = vec![0u8; payload_len];
-    if payload_len > 0 {
-        reader
-            .read_exact(&mut payload)
-            .map_err(|e| ("site_upstream_failed", e.to_string()))?;
-    }
-    if let Some(k) = mask_key {
-        for (i, b) in payload.iter_mut().enumerate() {
-            *b ^= k[i & 3];
-        }
-    }
-
-    let frame = match opcode {
-        0x1 => {
-            let text = String::from_utf8(payload).map_err(|_| {
-                (
+        match writer.write(&bytes[written..]) {
+            Ok(0) => {
+                return Err(proxy_err(
                     "site_upstream_failed",
-                    "invalid UTF-8 in WebSocket text frame".into(),
-                )
-            })?;
-            SiteWsFrame::Text { data: text }
+                    "upstream closed while writing WebSocket frame",
+                ));
+            }
+            Ok(n) => written += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(e) => return Err(proxy_err("site_upstream_failed", e.to_string())),
         }
-        0x2 => SiteWsFrame::Binary {
-            data_base64: base64::engine::general_purpose::STANDARD.encode(&payload),
-        },
-        0x8 => {
-            let (code, reason) = if payload.len() >= 2 {
-                let code = u16::from_be_bytes([payload[0], payload[1]]);
-                let reason = String::from_utf8_lossy(&payload[2..]).into_owned();
-                (Some(code), (!reason.is_empty()).then_some(reason))
-            } else {
-                (None, None)
-            };
-            SiteWsFrame::Close { code, reason }
-        }
-        0x9 => SiteWsFrame::Ping {
-            data_base64: (!payload.is_empty())
-                .then(|| base64::engine::general_purpose::STANDARD.encode(&payload)),
-        },
-        0xA => SiteWsFrame::Pong {
-            data_base64: (!payload.is_empty())
-                .then(|| base64::engine::general_purpose::STANDARD.encode(&payload)),
-        },
-        _ => return Ok(WsReadOutcome::Timeout),
-    };
-    Ok(WsReadOutcome::Frame(frame, mem_lease))
+    }
+    Ok(())
 }
 
 fn write_ws_client_frame(
     writer: &mut TcpStream,
     frame: &SiteWsFrame,
     registry: &SiteRegistry,
-) -> Result<(), (&'static str, String)> {
+    running: &AtomicBool,
+    cancel: &AtomicBool,
+) -> Result<(), ProxyError> {
     let (opcode, payload): (u8, Vec<u8>) = match frame {
         SiteWsFrame::Text { data } => (0x1, data.as_bytes().to_vec()),
         SiteWsFrame::Binary { data_base64 } => {
             let bytes = base64::engine::general_purpose::STANDARD
                 .decode(data_base64)
-                .map_err(|_| ("invalid_request", "invalid binary data_base64".into()))?;
+                .map_err(|_| proxy_err("invalid_request", "invalid binary data_base64"))?;
             (0x2, bytes)
         }
         SiteWsFrame::Ping { data_base64 } => {
             let bytes = match data_base64 {
                 Some(b64) => base64::engine::general_purpose::STANDARD
                     .decode(b64)
-                    .map_err(|_| ("invalid_request", "invalid ping data_base64".into()))?,
+                    .map_err(|_| proxy_err("invalid_request", "invalid ping data_base64"))?,
                 None => Vec::new(),
             };
             (0x9, bytes)
@@ -2730,7 +3212,7 @@ fn write_ws_client_frame(
             let bytes = match data_base64 {
                 Some(b64) => base64::engine::general_purpose::STANDARD
                     .decode(b64)
-                    .map_err(|_| ("invalid_request", "invalid pong data_base64".into()))?,
+                    .map_err(|_| proxy_err("invalid_request", "invalid pong data_base64"))?,
                 None => Vec::new(),
             };
             (0xA, bytes)
@@ -2746,20 +3228,22 @@ fn write_ws_client_frame(
             (0x8, out)
         }
         SiteWsFrame::Error { .. } => {
-            return Err((
+            return Err(proxy_err(
                 "invalid_request",
-                "clients may not send error frames".into(),
+                "clients may not send error frames",
             ));
         }
     };
 
     if payload.len() > MAX_WS_FRAME_BYTES {
-        return Err((
+        return Err(proxy_err(
             "site_body_too_large",
-            "WebSocket frame exceeds 4 MiB".into(),
+            "WebSocket frame exceeds 4 MiB",
         ));
     }
-    let _mem_lease = registry.reserve_body_bytes(payload.len())?;
+    let _mem_lease = registry
+        .reserve_body_bytes(payload.len())
+        .map_err(|(c, m)| proxy_err(c, m))?;
 
     let mut mask = [0u8; 4];
     let _ = getrandom::getrandom(&mut mask);
@@ -2779,10 +3263,7 @@ fn write_ws_client_frame(
     for (i, b) in payload.iter().enumerate() {
         wire.push(b ^ mask[i & 3]);
     }
-    writer
-        .write_all(&wire)
-        .and_then(|()| writer.flush())
-        .map_err(|e| ("site_upstream_failed", e.to_string()))
+    write_all_nonblocking(writer, &wire, HEADER_READ_TIMEOUT, running, cancel)
 }
 
 /// RFC 6455 Sec-WebSocket-Accept = Base64(SHA-1(key + GUID)).
@@ -2863,6 +3344,7 @@ fn now_unix_ms() -> u64 {
 mod tests {
     use super::*;
     use std::net::TcpListener;
+    use std::sync::atomic::AtomicUsize;
 
     /// Helper: start a one-shot HTTP server on loopback returning `raw_response`.
     fn spawn_raw_http_server(raw_response: Vec<u8>) -> (u16, std::thread::JoinHandle<()>) {
@@ -2965,7 +3447,7 @@ mod tests {
     #[test]
     fn attack_8_redirects_never_followed_and_cross_origin_marked_external() {
         // Test redirect classification directly for cross-origin, different-port, and same-site.
-        match rewrite_redirect_location("http://169.254.169.254/latest/meta-data", 5173) {
+        match rewrite_redirect_location("http://169.254.169.254/latest/meta-data", 5173, "/") {
             RedirectOutcome::External(url) => {
                 assert_eq!(url, "http://169.254.169.254/latest/meta-data");
             }
@@ -2973,7 +3455,7 @@ mod tests {
                 panic!("metadata IP must be external")
             }
         }
-        match rewrite_redirect_location("http://127.0.0.1:6379/secret", 5173) {
+        match rewrite_redirect_location("http://127.0.0.1:6379/secret", 5173, "/") {
             RedirectOutcome::External(url) => {
                 assert_eq!(url, "http://127.0.0.1:6379/secret");
             }
@@ -2981,7 +3463,7 @@ mod tests {
                 panic!("other localhost port must be external")
             }
         }
-        match rewrite_redirect_location("http://localhost:5173/dashboard?tab=1", 5173) {
+        match rewrite_redirect_location("http://localhost:5173/dashboard?tab=1", 5173, "/") {
             RedirectOutcome::SameSite(path) => {
                 assert_eq!(path, "/dashboard?tab=1");
             }
@@ -2989,7 +3471,7 @@ mod tests {
                 panic!("same-site localhost redirect must rewrite")
             }
         }
-        match rewrite_redirect_location("http://127.0.0.1:5173/login", 5173) {
+        match rewrite_redirect_location("http://127.0.0.1:5173/login", 5173, "/") {
             RedirectOutcome::SameSite(path) => assert_eq!(path, "/login"),
             RedirectOutcome::External(_) | RedirectOutcome::Blocked => {
                 panic!("same-site 127.0.0.1 redirect must rewrite")
@@ -3005,7 +3487,7 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    rewrite_redirect_location(bad, 5173),
+                    rewrite_redirect_location(bad, 5173, "/"),
                     RedirectOutcome::Blocked
                 ),
                 "non-http(s) redirect {bad} must be blocked"
@@ -3927,14 +4409,14 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    rewrite_redirect_location(bad, 5173),
+                    rewrite_redirect_location(bad, 5173, "/"),
                     RedirectOutcome::Blocked
                 ),
                 "open redirect {bad} must be blocked"
             );
         }
         assert!(matches!(
-            rewrite_redirect_location("/ok/path?x=1", 5173),
+            rewrite_redirect_location("/ok/path?x=1", 5173, "/"),
             RedirectOutcome::SameSite(ref s) if s == "/ok/path?x=1"
         ));
     }
@@ -4227,5 +4709,689 @@ mod tests {
             raw_req.contains("x-custom: allowed"),
             "safe custom header should pass through: {raw_req}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fix_2_quiet_http_stream_releases_slot_when_client_disconnects() {
+        let listener = test_site_listener();
+        let port = listener.local_addr().unwrap().port();
+        let stop_server = Arc::new(AtomicBool::new(false));
+        let stop_server_bg = stop_server.clone();
+        let sse_server = std::thread::spawn(move || {
+            if let Ok((mut conn, _)) = listener.accept() {
+                let mut req = [0u8; 4096];
+                let _ = conn.read(&mut req);
+                let _ = conn.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: hello\n\n",
+                );
+                let _ = conn.flush();
+                // Stay quiet until the test finishes.
+                let _ = conn.set_read_timeout(Some(Duration::from_millis(50)));
+                let mut sink = [0u8; 16];
+                while !stop_server_bg.load(Ordering::Relaxed) {
+                    match conn.read(&mut sink) {
+                        Ok(0) => break,
+                        Ok(_) => {}
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                            ) => {}
+                        Err(_) => break,
+                    }
+                }
+            }
+        });
+
+        let registry = Arc::new(SiteRegistry::new());
+        let (site, _) = registry.open_owner_port("w1:p1", port).expect("open port");
+        let (client_unix, server_unix) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut api_stream = ApiStream::Local(crate::ipc::LocalStream::from(
+            interprocess::os::unix::uds_local_socket::Stream::from(server_unix),
+        ));
+        let running = Arc::new(AtomicBool::new(true));
+        let running_bg = running.clone();
+        let reg_bg = registry.clone();
+        let site_id = site.id.clone();
+
+        let proxy_thread = std::thread::spawn(move || {
+            let mut no_guard: Option<SiteStreamGuard<'_>> = None;
+            let _ = serve_site_http_stream_with_timeouts(
+                &reg_bg,
+                &mut api_stream,
+                "sse1".into(),
+                SiteHttpStreamParams {
+                    pane_id: "w1:p1".into(),
+                    site_id,
+                    method: "GET".into(),
+                    path: "/events".into(),
+                    headers: vec![],
+                    body_base64: None,
+                    stream_body: false,
+                    max_body_bytes: None,
+                    download: false,
+                },
+                |_| {
+                    Ok(SitePaneTarget {
+                        pane_id: "w1:p1".into(),
+                        shell_pid: None,
+                        site_token: None,
+                    })
+                },
+                &running_bg,
+                &mut no_guard,
+                ProxyTimeouts::default(),
+            );
+        });
+
+        let mut reader = BufReader::new(client_unix);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let open: SuccessResponse = serde_json::from_str(&line).unwrap();
+        assert!(matches!(
+            open.result,
+            ResponseResult::SiteHttpStreamOpened { status: 200, .. }
+        ));
+
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        let chunk: SiteHttpStreamEvent = serde_json::from_str(&line).unwrap();
+        assert!(matches!(chunk, SiteHttpStreamEvent::Chunk { .. }));
+        assert_eq!(registry.lock().http_total, 1);
+
+        // Client leaves the quiet stream.
+        drop(reader);
+
+        let deadline = Instant::now() + Duration::from_millis(1200);
+        while Instant::now() < deadline && registry.lock().http_total > 0 {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let remaining_slots = registry.lock().http_total;
+
+        // Clean up background threads even on assertion failure.
+        running.store(false, Ordering::SeqCst);
+        stop_server.store(true, Ordering::SeqCst);
+        let _ = proxy_thread.join();
+        let _ = sse_server.join();
+
+        assert_eq!(
+            remaining_slots, 0,
+            "quiet site.http.stream must release its slot within ~1s after client disconnects"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fix_3_ws_delivers_100_queued_frames_well_under_one_second() {
+        let listener = test_site_listener();
+        let port = listener.local_addr().unwrap().port();
+        let ws_server = std::thread::spawn(move || {
+            if let Ok((mut conn, _)) = listener.accept() {
+                let mut req = [0u8; 4096];
+                let n = conn.read(&mut req).unwrap_or(0);
+                let text = String::from_utf8_lossy(&req[..n]);
+                let key = text
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("sec-websocket-key")
+                            .then(|| v.trim().to_string())
+                    })
+                    .unwrap();
+                let accept = ws_accept_key(&key);
+                let resp = format!(
+                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                );
+                let _ = conn.write_all(resp.as_bytes());
+                for i in 0..100u32 {
+                    let payload = format!("msg-{i}");
+                    let mut frame = vec![0x81, payload.len() as u8];
+                    frame.extend_from_slice(payload.as_bytes());
+                    let _ = conn.write_all(&frame);
+                }
+                let _ = conn.write_all(&[0x88, 0x00]); // Close
+                let _ = conn.flush();
+            }
+        });
+
+        let registry = Arc::new(SiteRegistry::new());
+        let (site, _) = registry.open_owner_port("w1:p1", port).expect("open port");
+        let (client_unix, server_unix) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut api_stream = ApiStream::Local(crate::ipc::LocalStream::from(
+            interprocess::os::unix::uds_local_socket::Stream::from(server_unix),
+        ));
+        let running = Arc::new(AtomicBool::new(true));
+        let reg_bg = registry.clone();
+        let site_id = site.id.clone();
+
+        let proxy_thread = std::thread::spawn(move || {
+            let mut no_guard: Option<SiteStreamGuard<'_>> = None;
+            serve_site_ws_with_timeouts(
+                &reg_bg,
+                &mut api_stream,
+                "ws_burst".into(),
+                SiteWsOpenParams {
+                    pane_id: "w1:p1".into(),
+                    site_id,
+                    path: "/ws".into(),
+                    headers: vec![],
+                    subprotocols: vec![],
+                },
+                |_| {
+                    Ok(SitePaneTarget {
+                        pane_id: "w1:p1".into(),
+                        shell_pid: None,
+                        site_token: None,
+                    })
+                },
+                &running,
+                &mut no_guard,
+                ProxyTimeouts::default(),
+            )
+            .unwrap();
+        });
+
+        let mut reader = BufReader::new(client_unix);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let open: SuccessResponse = serde_json::from_str(&line).unwrap();
+        assert!(matches!(open.result, ResponseResult::SiteWsOpened { .. }));
+
+        let started = Instant::now();
+        let mut received = Vec::new();
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).unwrap();
+            if n == 0 {
+                break;
+            }
+            let frame: SiteWsFrame = serde_json::from_str(&line).unwrap();
+            match frame {
+                SiteWsFrame::Text { data } => received.push(data),
+                SiteWsFrame::Close { .. } => break,
+                other => panic!("unexpected ws frame: {other:?}"),
+            }
+        }
+        let elapsed = started.elapsed();
+        let _ = proxy_thread.join();
+        let _ = ws_server.join();
+
+        assert_eq!(received.len(), 100);
+        assert_eq!(received[0], "msg-0");
+        assert_eq!(received[99], "msg-99");
+        assert_eq!(registry.lock().ws_total, 0);
+        eprintln!("MEASURED_WS_100_FRAMES_MS={}", elapsed.as_millis());
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "100 queued WS frames took {} ms (must be < 1000 ms)",
+            elapsed.as_millis()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fix_4_ws_reassembles_fragments_interleaved_control_and_mid_frame_pause() {
+        let listener = test_site_listener();
+        let port = listener.local_addr().unwrap().port();
+        let ws_server = std::thread::spawn(move || {
+            if let Ok((mut conn, _)) = listener.accept() {
+                let mut req = [0u8; 4096];
+                let n = conn.read(&mut req).unwrap_or(0);
+                let text = String::from_utf8_lossy(&req[..n]);
+                let key = text
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("sec-websocket-key")
+                            .then(|| v.trim().to_string())
+                    })
+                    .unwrap();
+                let accept = ws_accept_key(&key);
+                let resp = format!(
+                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                );
+                let _ = conn.write_all(resp.as_bytes());
+
+                // 1. Fragmented text frame: FIN=0 opcode=1 "abc", interleaved Ping "hi", FIN=1 opcode=0 "def".
+                let _ = conn.write_all(&[0x01, 3, b'a', b'b', b'c']);
+                let _ = conn.write_all(&[0x89, 2, b'h', b'i']);
+                let _ = conn.write_all(&[0x80, 3, b'd', b'e', b'f']);
+                let _ = conn.flush();
+
+                // 2. Partial frame paused > poll_step (250 ms).
+                let _ = conn.write_all(&[0x81, 5]);
+                let _ = conn.flush();
+                std::thread::sleep(Duration::from_millis(250));
+                let _ = conn.write_all(b"hello");
+                let _ = conn.write_all(&[0x88, 0x00]); // Close
+                let _ = conn.flush();
+            }
+        });
+
+        let registry = Arc::new(SiteRegistry::new());
+        let (site, _) = registry.open_owner_port("w1:p1", port).expect("open port");
+        let (client_unix, server_unix) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut api_stream = ApiStream::Local(crate::ipc::LocalStream::from(
+            interprocess::os::unix::uds_local_socket::Stream::from(server_unix),
+        ));
+        let running = Arc::new(AtomicBool::new(true));
+        let reg_bg = registry.clone();
+        let site_id = site.id.clone();
+
+        let proxy_thread = std::thread::spawn(move || {
+            let mut no_guard: Option<SiteStreamGuard<'_>> = None;
+            serve_site_ws_with_timeouts(
+                &reg_bg,
+                &mut api_stream,
+                "ws_frag".into(),
+                SiteWsOpenParams {
+                    pane_id: "w1:p1".into(),
+                    site_id,
+                    path: "/ws".into(),
+                    headers: vec![],
+                    subprotocols: vec![],
+                },
+                |_| {
+                    Ok(SitePaneTarget {
+                        pane_id: "w1:p1".into(),
+                        shell_pid: None,
+                        site_token: None,
+                    })
+                },
+                &running,
+                &mut no_guard,
+                ProxyTimeouts {
+                    poll_step: Duration::from_millis(50),
+                    ..ProxyTimeouts::default()
+                },
+            )
+            .unwrap();
+        });
+
+        let mut reader = BufReader::new(client_unix);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let open: SuccessResponse = serde_json::from_str(&line).unwrap();
+        assert!(matches!(open.result, ResponseResult::SiteWsOpened { .. }));
+
+        let mut frames = Vec::new();
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).unwrap();
+            if n == 0 {
+                break;
+            }
+            let frame: SiteWsFrame = serde_json::from_str(&line).unwrap();
+            let is_end = matches!(frame, SiteWsFrame::Close { .. } | SiteWsFrame::Error { .. });
+            frames.push(frame);
+            if is_end {
+                break;
+            }
+        }
+        let _ = proxy_thread.join();
+        let _ = ws_server.join();
+
+        assert_eq!(registry.lock().ws_total, 0);
+        assert!(
+            frames
+                .iter()
+                .any(|f| matches!(f, SiteWsFrame::Ping { data_base64: Some(b) } if b == "aGk=")),
+            "interleaved Ping must arrive: {frames:?}"
+        );
+        assert!(
+            frames
+                .iter()
+                .any(|f| matches!(f, SiteWsFrame::Text { data } if data == "abcdef")),
+            "fragmented text must be reassembled as 'abcdef': {frames:?}"
+        );
+        assert!(
+            frames
+                .iter()
+                .any(|f| matches!(f, SiteWsFrame::Text { data } if data == "hello")),
+            "stalled partial frame must arrive as 'hello': {frames:?}"
+        );
+        assert!(
+            !frames
+                .iter()
+                .any(|f| matches!(f, SiteWsFrame::Error { .. })),
+            "must not error on fragmented or paused frames: {frames:?}"
+        );
+    }
+
+    #[test]
+    fn fix_5_relative_redirects_and_1xx_interim_responses() {
+        let registry = SiteRegistry::new();
+
+        // 5a. Relative redirect `index.php` from `/app/sub/page?old=1`.
+        let (port_rel, h_rel) = spawn_raw_http_server(
+            b"HTTP/1.1 302 Found\r\nLocation: index.php\r\nContent-Length: 0\r\n\r\n".to_vec(),
+        );
+        let (site_rel, _) = registry.open_owner_port("w1:p1", port_rel).unwrap();
+        let resp_rel = execute_site_http(
+            &registry,
+            &SiteHttpParams {
+                pane_id: "w1:p1".into(),
+                site_id: site_rel.id,
+                method: "GET".into(),
+                path: "/app/sub/page?old=1".into(),
+                headers: vec![],
+                body_base64: None,
+                max_body_bytes: None,
+            },
+            |_| {
+                Ok(SitePaneTarget {
+                    pane_id: "w1:p1".into(),
+                    shell_pid: None,
+                    site_token: None,
+                })
+            },
+        )
+        .expect("relative redirect should succeed");
+        let _ = h_rel.join();
+        assert_eq!(resp_rel.status, 302);
+        let loc = resp_rel
+            .headers
+            .iter()
+            .find(|h| h.name.eq_ignore_ascii_case("location"))
+            .map(|h| h.value.as_str());
+        assert_eq!(
+            loc,
+            Some("/app/sub/index.php"),
+            "relative Location must resolve against request path"
+        );
+
+        // Additional RFC 3986 relative reference cases: ?query, ../, empty, #frag, and blocked schemes.
+        for (rel, base, expected) in [
+            ("?page=2", "/app/sub/page?old=1", "/app/sub/page?page=2"),
+            ("../other", "/app/sub/page?old=1", "/app/other"),
+            ("../../top", "/app/sub/page", "/top"),
+            ("", "/app/sub/page?old=1", "/app/sub/page?old=1"),
+            ("#sec", "/app/sub/page?old=1", "/app/sub/page?old=1#sec"),
+            ("./sibling", "/app/sub/page", "/app/sub/sibling"),
+            (".", "/app/sub/page", "/app/sub/"),
+            ("..", "/app/sub/page", "/app/"),
+        ] {
+            match rewrite_redirect_location(rel, 5173, base) {
+                RedirectOutcome::SameSite(got) => {
+                    assert_eq!(got, expected, "rel={rel:?} base={base:?}");
+                }
+                RedirectOutcome::External(_) | RedirectOutcome::Blocked => {
+                    panic!("expected SameSite({expected}) for rel={rel:?} base={base:?}");
+                }
+            }
+        }
+        for blocked in [
+            "javascript:alert(1)",
+            "herdr://open",
+            "file:///etc/passwd",
+            "data:text/html,hi",
+            "//evil.example/x",
+            "/\\evil.example/x",
+            "\\evil.example/x",
+        ] {
+            assert!(
+                matches!(
+                    rewrite_redirect_location(blocked, 5173, "/app/sub/page"),
+                    RedirectOutcome::Blocked
+                ),
+                "scheme/open-redirect {blocked:?} must remain Blocked"
+            );
+        }
+
+        // 5b. 103 Early Hints before 200 OK must be skipped.
+        let (port_1xx, h_1xx) = spawn_raw_http_server(
+            b"HTTP/1.1 103 Early Hints\r\nLink: </app.css>; rel=preload\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec(),
+        );
+        let (site_1xx, _) = registry.open_owner_port("w1:p1", port_1xx).unwrap();
+        let resp_1xx = execute_site_http(
+            &registry,
+            &SiteHttpParams {
+                pane_id: "w1:p1".into(),
+                site_id: site_1xx.id,
+                method: "GET".into(),
+                path: "/".into(),
+                headers: vec![],
+                body_base64: None,
+                max_body_bytes: None,
+            },
+            |_| {
+                Ok(SitePaneTarget {
+                    pane_id: "w1:p1".into(),
+                    shell_pid: None,
+                    site_token: None,
+                })
+            },
+        )
+        .expect("103 + 200 should return final 200");
+        let _ = h_1xx.join();
+        assert_eq!(resp_1xx.status, 200, "103 Early Hints must be skipped");
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(&resp_1xx.body_base64)
+                .unwrap(),
+            b"ok"
+        );
+    }
+
+    #[test]
+    fn fix_9_check_stream_alive_preserves_non_guest_guard_codes() {
+        let cancel = AtomicBool::new(false);
+        let running = AtomicBool::new(true);
+        for expected in [
+            "guest_revoked",
+            "guest_forbidden",
+            "guest_paused",
+            "owner_paused",
+            "owner_scope_changed",
+            "owner_not_granted",
+        ] {
+            let mut guard_fn = |_: bool| -> Option<(String, String)> {
+                Some((expected.to_string(), format!("denied: {expected}")))
+            };
+            let mut guard: Option<SiteStreamGuard<'_>> = Some(&mut guard_fn);
+            let err = check_stream_alive(&cancel, &running, &mut guard)
+                .expect_err("guard denial must return error");
+            assert_eq!(
+                err.0, expected,
+                "guard error code {expected} must not be flattened to site_closed"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fix_2_live_quiet_http_stream_stays_alive_across_poll_steps() {
+        let listener = test_site_listener();
+        let port = listener.local_addr().unwrap().port();
+        let sse_server = std::thread::spawn(move || {
+            if let Ok((mut conn, _)) = listener.accept() {
+                let mut req = [0u8; 4096];
+                let _ = conn.read(&mut req);
+                let _ = conn.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: first\n\n",
+                );
+                let _ = conn.flush();
+                // Stay quiet longer than one 250ms poll step, then send a second event.
+                std::thread::sleep(Duration::from_millis(400));
+                let _ = conn.write_all(b"data: second\n\n");
+                let _ = conn.flush();
+            }
+        });
+
+        let registry = Arc::new(SiteRegistry::new());
+        let (site, _) = registry.open_owner_port("w1:p1", port).expect("open port");
+        let (client_unix, server_unix) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut api_stream = ApiStream::Local(crate::ipc::LocalStream::from(
+            interprocess::os::unix::uds_local_socket::Stream::from(server_unix),
+        ));
+        let running = Arc::new(AtomicBool::new(true));
+        let reg_bg = registry.clone();
+        let site_id = site.id.clone();
+
+        let proxy_thread = std::thread::spawn(move || {
+            let mut no_guard: Option<SiteStreamGuard<'_>> = None;
+            let _ = serve_site_http_stream_with_timeouts(
+                &reg_bg,
+                &mut api_stream,
+                "sse_live".into(),
+                SiteHttpStreamParams {
+                    pane_id: "w1:p1".into(),
+                    site_id,
+                    method: "GET".into(),
+                    path: "/events".into(),
+                    headers: vec![],
+                    body_base64: None,
+                    stream_body: false,
+                    max_body_bytes: None,
+                    download: false,
+                },
+                |_| {
+                    Ok(SitePaneTarget {
+                        pane_id: "w1:p1".into(),
+                        shell_pid: None,
+                        site_token: None,
+                    })
+                },
+                &running,
+                &mut no_guard,
+                ProxyTimeouts::default(),
+            );
+        });
+
+        let mut reader = BufReader::new(client_unix);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let open: SuccessResponse = serde_json::from_str(&line).unwrap();
+        assert!(matches!(
+            open.result,
+            ResponseResult::SiteHttpStreamOpened { status: 200, .. }
+        ));
+
+        let mut received = Vec::new();
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).unwrap();
+            if n == 0 {
+                break;
+            }
+            let evt: SiteHttpStreamEvent = serde_json::from_str(&line).unwrap();
+            match evt {
+                SiteHttpStreamEvent::Chunk { data_base64 } => {
+                    received.extend(
+                        base64::engine::general_purpose::STANDARD
+                            .decode(data_base64)
+                            .unwrap(),
+                    );
+                }
+                SiteHttpStreamEvent::End { .. } => break,
+                SiteHttpStreamEvent::Error { error } => {
+                    panic!("live quiet stream must not error: {error:?}");
+                }
+            }
+        }
+        let _ = proxy_thread.join();
+        let _ = sse_server.join();
+        assert_eq!(received, b"data: first\n\ndata: second\n\n");
+        assert_eq!(registry.lock().http_total, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fix_4_ws_fragmented_message_over_4mib_rejected_and_slot_released() {
+        let listener = test_site_listener();
+        let port = listener.local_addr().unwrap().port();
+        let ws_server = std::thread::spawn(move || {
+            if let Ok((mut conn, _)) = listener.accept() {
+                let mut req = [0u8; 4096];
+                let n = conn.read(&mut req).unwrap_or(0);
+                let text = String::from_utf8_lossy(&req[..n]);
+                let key = text
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("sec-websocket-key")
+                            .then(|| v.trim().to_string())
+                    })
+                    .unwrap();
+                let accept = ws_accept_key(&key);
+                let resp = format!(
+                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                );
+                let _ = conn.write_all(resp.as_bytes());
+                // First fragment: 3 MiB (FIN=0, opcode=2 binary).
+                let first_len: u64 = 3 * 1024 * 1024;
+                let mut hdr1 = vec![0x02, 127];
+                hdr1.extend_from_slice(&first_len.to_be_bytes());
+                let _ = conn.write_all(&hdr1);
+                let chunk = vec![0x41u8; 64 * 1024];
+                for _ in 0..(first_len as usize / chunk.len()) {
+                    if conn.write_all(&chunk).is_err() {
+                        return;
+                    }
+                }
+                // Second fragment: 2 MiB (FIN=1, opcode=0 continuation) -> total 5 MiB > 4 MiB cap!
+                let second_len: u64 = 2 * 1024 * 1024;
+                let mut hdr2 = vec![0x80, 127];
+                hdr2.extend_from_slice(&second_len.to_be_bytes());
+                let _ = conn.write_all(&hdr2);
+                let _ = conn.flush();
+            }
+        });
+
+        let registry = Arc::new(SiteRegistry::new());
+        let (site, _) = registry.open_owner_port("w1:p1", port).expect("open port");
+        let (client_unix, server_unix) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut api_stream = ApiStream::Local(crate::ipc::LocalStream::from(
+            interprocess::os::unix::uds_local_socket::Stream::from(server_unix),
+        ));
+        let running = Arc::new(AtomicBool::new(true));
+        let reg_bg = registry.clone();
+        let site_id = site.id.clone();
+
+        let proxy_thread = std::thread::spawn(move || {
+            let mut no_guard: Option<SiteStreamGuard<'_>> = None;
+            let _ = serve_site_ws_with_timeouts(
+                &reg_bg,
+                &mut api_stream,
+                "ws_cap".into(),
+                SiteWsOpenParams {
+                    pane_id: "w1:p1".into(),
+                    site_id,
+                    path: "/ws".into(),
+                    headers: vec![],
+                    subprotocols: vec![],
+                },
+                |_| {
+                    Ok(SitePaneTarget {
+                        pane_id: "w1:p1".into(),
+                        shell_pid: None,
+                        site_token: None,
+                    })
+                },
+                &running,
+                &mut no_guard,
+                ProxyTimeouts::default(),
+            );
+        });
+
+        let mut reader = BufReader::new(client_unix);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let open: SuccessResponse = serde_json::from_str(&line).unwrap();
+        assert!(matches!(open.result, ResponseResult::SiteWsOpened { .. }));
+
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        let frame: SiteWsFrame = serde_json::from_str(&line).unwrap();
+        let _ = proxy_thread.join();
+        let _ = ws_server.join();
+
+        assert!(
+            matches!(frame, SiteWsFrame::Error { ref error } if error.code == "site_body_too_large"),
+            "fragmented message > 4 MiB must fail with site_body_too_large, got {frame:?}"
+        );
+        assert_eq!(registry.lock().ws_total, 0);
+        assert_eq!(registry.lock().inflight_body_bytes, 0);
     }
 }
