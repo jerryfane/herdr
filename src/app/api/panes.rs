@@ -3683,6 +3683,34 @@ mod tests {
             hides("access token (new): hunter2", &["hunter2"]),
             hides("| Password | hunter2 |", &["hunter2"]),
             hides("password=hun&ter2", &["hun&ter2"]),
+            // Behind names of two labels and more.
+            hides(r#"{ secretAccessKey: "changeme" }"#, &["changeme"]),
+            hides(r#""accessTokenSecret": "horse""#, &["horse"]),
+            hides("privateKeyPassword=changeit", &["changeit"]),
+            hides("privateKeyPassphrase: horse", &["horse"]),
+            hides("SECRETACCESSKEY=horse", &["horse"]),
+            hides("private-keyPassword=horse", &["horse"]),
+            hides("api key_password=horse", &["horse"]),
+            hides("apiKeyCredential=hunter2", &["hunter2"]),
+            hides("awsSecretAccessKey=horse, MYAPP.apiKey2Secret=horse", &["horse"]),
+            // With a sign in front, or a `&` behind it.
+            hides(r#""{""password"":""$ecret99x""}""#, &["$ecret99x"]),
+            hides(r#"{""token"":""-abc12345def""}"#, &["-abc12345def"]),
+            hides(
+                &format!("https://x.test/?token={letters}&debug"),
+                &[&format!("{letters}&debug")],
+            ),
+            hides("secret: `&hunter22`", &["&hunter22"]),
+            hides("private key: correct-horse-battery&foo", &["correct-horse-battery&foo"]),
+            // In a cell, or behind a label with a note.
+            hides("| API key | abcd/EFGH12 | src/auth.rs |", &["abcd/EFGH12"]),
+            hides("password (new): horse and more", &["horse"]),
+            hides("API key (new): horse", &["horse"]),
+            hides("API key (new): hunter2 was refused", &["hunter2"]),
+            // Words in place of the reason of an error.
+            hides("password: correct horse battery", &["correct"]),
+            hides("Access token: hunter2 was refused", &["hunter2"]),
+            hides("Failed to refresh access token: E401", &["E401"]),
         ];
         let kept = [
             // Reasons behind a label.
@@ -3698,6 +3726,8 @@ mod tests {
             "Failed to refresh access token: http2 stream error".to_owned(),
             "Failed to refresh access token: sign-in-required".to_owned(),
             "Failed to refresh access token: OpenAIError".to_owned(),
+            "Failed to load the private key: PKCS#8 parsing error".to_owned(),
+            "Error refreshing OAuth access token: http2 stream error".to_owned(),
             r#"Unrecognized key: "strict""#.to_owned(),
             r#"Unexpected token: "line 12 of the file""#.to_owned(),
             "Duplicate key: email".to_owned(),
@@ -3722,6 +3752,17 @@ mod tests {
             "secret_name: prod-db-2026".to_owned(),
             "api_key_id: 12345678".to_owned(),
             "password=*** host=localhost".to_owned(),
+            "secretKeyBase: horse, tokenExpiresAt: 12345678, apiKeyId: 12345678".to_owned(),
+            r#"let password = ""; // or `password=""` in code"#.to_owned(),
+            // What tables, lists and notes say about a key.
+            "| password | varchar(255) | not null |".to_owned(),
+            "| Password | OAuth2 |".to_owned(),
+            "| Private key | RSA-2048 |".to_owned(),
+            "| Session token | 24h |".to_owned(),
+            "| password | src/auth/password.rs:42 | done |".to_owned(),
+            "Private key:\n- ed25519 only".to_owned(),
+            "API key (optional): press Enter".to_owned(),
+            "the API key (see docs): it is required".to_owned(),
             // Ordinary words behind "basic" and "bearer".
             "Basic authentication needs the basic subscription".to_owned(),
             "Set up a basic TypeScript project".to_owned(),

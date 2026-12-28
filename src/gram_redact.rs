@@ -64,16 +64,22 @@ static URL_USERINFO_RE: LazyLock<Regex> = LazyLock::new(|| {
 /// A key or token of one of these kinds is a secret, unlike a bare "key" or "token".
 const SECRET_KINDS: &str = "access|secret|private|auth|refresh|session|signing|encryption";
 
-/// The quotes around a label or a value, for use in a regex class.
+/// The last word of the name of a key, a secret only behind one of the [`SECRET_KINDS`].
+const KEY_WORDS: &str = "key|token";
+
+/// Words that name a secret on their own.
+const SECRET_WORDS: &str = "secret|password|passphrase|passwd";
+
+/// The quotes around a label or a value, as characters of a regex class.
 const QUOTES: &str = r#""'"#;
 
-/// Markdown signs and the backslash of an escaped quote, for use in a regex class.
+/// Markdown signs and the backslash of an escaped quote, as characters of a regex class.
 const MARKS: &str = r"\\*_`";
 
 /// A label with the sign behind it, or a scheme without a label. The kind of the label is
 /// the group that matched:
 /// - `name`: always names a secret: "API key", "secret", "password", or one of the
-///   [`SECRET_KINDS`] written as one name (`refresh_token`, `secret_access_key`)
+///   [`SECRET_KINDS`] written as one name (`refresh_token`, `secretAccessKey`)
 /// - `phrase`: one of the [`SECRET_KINDS`] with a space, or "credential". The reason of an
 ///   error can follow it too, above all behind `failed` (`Failed to refresh access token: …`)
 /// - `about`: a field that describes a secret (`access_token_expires_at`)
@@ -83,26 +89,27 @@ const MARKS: &str = r"\\*_`";
 /// - `bearer` or `basic`: a scheme without a label
 /// - none: the end of any other label (`Duplicate key`)
 ///
+/// `word` is the last part of a `name` that is one of the [`SECRET_WORDS`]. A `note` in
+/// brackets can stand behind the label (`API key (optional): …`).
 /// `=>` and `==` (`code`) and `::` (`path`) also stand in code that only mentions a key.
 /// A `cell` ends a table cell.
 static LABEL_RE: LazyLock<Regex> = LazyLock::new(|| {
-    let name = format!(
-        r"api[\ _-]?(?:key|token)|(?:{SECRET_KINDS})[_-]?(?:key|token)|secret|pass(?:word|phrase|wd)"
-    );
+    let key = format!(r"api[\ _-]?(?:{KEY_WORDS})|(?:{SECRET_KINDS})[_-]?(?:{KEY_WORDS})");
+    let name = format!("{key}|{SECRET_WORDS}");
     Regex::new(&format!(
         r#"(?xi)
-        (?: (?P<name>(?:[a-z0-9_]+_)?(?:{name})(?:[{MARKS}{QUOTES}]*\])?)
+        (?: (?P<name>(?:api\ )?[a-z0-9_-]*(?:{key}|(?P<word>{SECRET_WORDS}))(?:[{MARKS}{QUOTES}]*\])?)
           | (?P<failed>(?:(?:failed|unable)\ to|cannot|could\ not)\ [a-z]+\ )?
-            (?P<phrase>(?:{SECRET_KINDS})\ (?:key|token)|credentials?)
+            (?P<phrase>(?:{SECRET_KINDS})\ (?:{KEY_WORDS})|[a-z0-9_-]*credentials?)
           | (?P<about>(?:{name})
               (?:_(?:[a-z0-9_]+_)?(?:at|name)|(?-i:(?:[A-Z][A-Za-z0-9]*)?(?:At|Name))))
           | (?P<number>(?:{name})
               (?:_(?:[a-z0-9_]+_)?(?:id|in)|(?-i:(?:[A-Z][A-Za-z0-9]*)?(?:Id|In))))
           | (?P<longer>(?:{name})(?:_|(?-i:[A-Z]))[a-z0-9_]+)
-          | (?P<authorization>authorization) | key | token )
-        (?:\s+provided|[\ \t]+\([^():=\n]*\))? [{MARKS}{QUOTES}]* \s*
+          | (?P<authorization>authorization) | {KEY_WORDS} )
+        (?:\s+provided|[\ \t]+(?P<note>\([^():=\n]*\)))? [{MARKS}{QUOTES}]* \s*
         (?: (?P<code>=>|={{2,3}}) | (?P<path>::) | (?P<assign>:?=) | : | (?P<cell>\|) )
-        | \b(?:(?P<bearer>bearer)|(?P<basic>basic))\s"#
+        | (?-u:\b)(?:(?P<bearer>bearer)|(?P<basic>basic))\s"#
     ))
     .expect("static label regex is valid")
 });
@@ -123,16 +130,17 @@ static SCHEME_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// A character of a word in a value, or a credential that [`redact_credentials`] replaced.
-const VALUE_CHAR: &str =
-    r#"(?:\[redacted\ (?:credential|private\ key),\ [0-9]+\ chars\]|[^\s"'&,])"#;
+static VALUE_CHAR: LazyLock<String> = LazyLock::new(|| {
+    format!(r"(?:\[redacted\ (?:credential|private\ key),\ [0-9]+\ chars\]|[^\s{QUOTES}&,])")
+});
 
 /// The first word of a value, up to a `&`.
 static VALUE_WORD_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(&format!("(?x)^{VALUE_CHAR}+")).expect("static value word regex is valid")
+    Regex::new(&format!("(?x)^{}+", *VALUE_CHAR)).expect("static value word regex is valid")
 });
 
 static LINK_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(&format!("(?x)^(?i:https?)://(?:{VALUE_CHAR}|[&,])+"))
+    Regex::new(&format!("(?x)^(?i:https?)://(?:{}|[&,])+", *VALUE_CHAR))
         .expect("static link regex is valid")
 });
 
@@ -162,10 +170,31 @@ static PATH_CALL_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 /// A name for a secret in place of the secret (`${API_TOKEN}`, `DecodePrivateKey`).
 static SECRET_NAME_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"^\W*(?:[A-Za-z_]+_(?i:key|token|secret|password)|[A-Za-z]+(?:Key|Token|Secret|Password))\W*$",
-    )
+    let words = format!("{KEY_WORDS}|{SECRET_WORDS}");
+    let capitalized: Vec<String> = words
+        .split('|')
+        .map(|word| word[..1].to_ascii_uppercase() + &word[1..])
+        .collect();
+    let capitalized = capitalized.join("|");
+    Regex::new(&format!(
+        r"^\W*(?:[A-Za-z_]+_(?i:{words})|[A-Za-z]+(?:{capitalized}))\W*$"
+    ))
     .expect("static secret name regex is valid")
+});
+
+/// What a text says about a key or a password in place of it: the type of a column, a time,
+/// an algorithm or a format, or a line of a file.
+static DETAIL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        r"(?x)^(?:
+            (?i:n?(?:var)?char2?|(?:var)?binary|string)\([0-9]+\)
+          | [0-9]{{1,3}}(?:ms|s|m|min|h|d)
+          | (?i:oauth2|http2|pkcs\#?[0-9]{{1,2}}|rsa-?[0-9]{{4}}|aes-?(?:128|192|256)
+              |sha-?(?:1|256|384|512)|md5|[hre]s256|ed25519|x25519|x509|argon2(?:id?)?|base64|utf-?8)
+          | (?:[A-Za-z_.-]{{1,20}}/)+[A-Za-z_-]{{1,20}}\.[a-z]{{1,5}}(?::[0-9]{{1,5}}){{0,2}}
+        )[{MARKS}.:;]*$"
+    ))
+    .expect("static detail regex is valid")
 });
 
 /// The name of a type (`JavaScript`).
@@ -262,7 +291,7 @@ fn hide_labelled(text: &str) -> String {
         let is = |group: &str| label.name(group).is_some();
         let same_line = !text[label.get_match().start()..value.start].contains('\n');
         let in_judged = value.start < judged;
-        let hides_all = is("name") && same_line && !is("cell");
+        let hides_all = is("name") && same_line && !is("cell") && (is("word") || !is("note"));
         // A link is no value unless a scheme sends it: each label in it has its own value.
         let has_scheme = value.has_scheme || is("bearer") || is("basic");
         let is_link = !has_scheme && LINK_RE.is_match(&text[value.start..value.end]);
@@ -338,7 +367,9 @@ fn value_behind(text: &str, label: &Captures, copied: usize) -> Option<Value> {
     let before = &text[..matched.start()];
     // `| Password | … |` is a table, `|key| …` a closure.
     let is_cell = matched.as_str().ends_with(" |")
-        && before.trim_end_matches([' ', '*', '_', '`']).ends_with('|');
+        && before
+            .trim_end_matches(|c| c == ' ' || MARKS.contains(c))
+            .ends_with('|');
     if label.name("cell").is_some() && !is_cell {
         return None;
     }
@@ -370,8 +401,13 @@ fn value_behind(text: &str, label: &Captures, copied: usize) -> Option<Value> {
                 value.start += opening;
                 continue;
             }
-            // Two quotes are an empty value, or the quotes of a CSV field.
-            if opening == 2 && !rest[opening..].starts_with(|c: char| c.is_alphanumeric()) {
+            // Two quotes are an empty value if the text ends or goes on behind them, also after
+            // the sign that closes a statement or code (`password="";`). Else they are the
+            // quotes of a CSV field.
+            let behind =
+                rest[opening..].trim_start_matches(|c| ";:./".contains(c) || MARKS.contains(c));
+            let is_end = |c: char| c.is_whitespace() || ",)]}>".contains(c);
+            if opening == 2 && behind.chars().next().is_none_or(is_end) {
                 return None;
             }
             let content = rest[opening..].trim_start();
@@ -381,7 +417,8 @@ fn value_behind(text: &str, label: &Captures, copied: usize) -> Option<Value> {
             value.quote = Some(quote);
             continue;
         }
-        if value.quote.is_none() && rest.starts_with([',', '&']) {
+        let is_next = rest.starts_with(',') || (rest.starts_with('&') && !gap.ends_with('`'));
+        if value.quote.is_none() && is_next {
             return None;
         }
         if value.quote.is_none() && gap.ends_with('`') {
@@ -445,7 +482,7 @@ fn quoted_len(content: &str, quote: u8, level: usize) -> usize {
 fn word_len(value: &str) -> usize {
     let word = |at: usize| VALUE_WORD_RE.find(&value[at..]).map(|word| word.as_str());
     let mut len = word(0).map_or(0, str::len);
-    while len > 0 && value[len..].starts_with('&') {
+    while value[len..].starts_with('&') {
         match word(len + 1) {
             Some(part) if !part.contains('=') => len += 1 + part.len(),
             _ => break,
@@ -457,7 +494,7 @@ fn word_len(value: &str) -> usize {
 /// Whether `found`, the text of `value`, is a secret behind `label`. `rest` follows it.
 fn is_secret(label: &Captures, found: &str, value: &Value, same_line: bool, rest: &str) -> bool {
     let is = |group: &str| label.name(group).is_some();
-    let is_string = matches!(value.quote, Some('"' | '\''));
+    let is_string = value.quote.is_some_and(|quote| QUOTES.contains(quote));
     let is_path = is("path") || (!is("name") && found.contains("::"));
     let is_code = !is_string
         && ((is("code") && EXPRESSION_RE.is_match(found))
@@ -466,16 +503,25 @@ fn is_secret(label: &Captures, found: &str, value: &Value, same_line: bool, rest
     if is_code || is("about") {
         return false;
     }
+    let more_words = rest
+        .strip_prefix(' ')
+        .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_alphabetic()));
+    // `API key (optional): press Enter`: a key is one word, a password can be more.
+    let is_text = is("note") && !is("word") && more_words;
+    if is("name") && same_line && !is("cell") && !is_text {
+        return true;
+    }
+    if DETAIL_RE.is_match(found) && is_words(found) {
+        return false;
+    }
     if is("name") {
-        return (same_line && !is("cell"))
-            || mixes_letters_and_digits(found)
-            || !is_ordinary(found);
+        return mixes_letters_and_digits(found) || !is_ordinary(found);
     }
     if is("basic") {
         return looks_like_key(found) || is_basic_login(found);
     }
     // The signs that close a value count, so a shorter one in code is a key too.
-    let closed = found.len() + rest.len() - rest.trim_start_matches(['`', '\\']).len();
+    let closed = found.len() + rest.len() - rest.trim_start_matches(|c| MARKS.contains(c)).len();
     if looks_like_key(found) || (closed >= 8 && found.contains(|c: char| c.is_ascii_digit())) {
         return !is("number") || mixes_letters_and_digits(found);
     }
@@ -486,7 +532,7 @@ fn is_secret(label: &Captures, found: &str, value: &Value, same_line: bool, rest
         // `Bearer realm="…"`: the name of a parameter, not a value.
         let is_parameter = found.ends_with('=')
             && rest
-                .strip_prefix(['"', '\''])
+                .strip_prefix(|c| QUOTES.contains(c))
                 .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_alphanumeric()));
         // Without a label, "bearer" also stands in front of names.
         let is_name =
@@ -500,9 +546,6 @@ fn is_secret(label: &Captures, found: &str, value: &Value, same_line: bool, rest
         return false;
     }
     // The reason why something failed, unless it is one word that can be a password.
-    let more_words = rest
-        .strip_prefix(' ')
-        .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_alphabetic()));
     let is_reason = is("failed") && same_line && (more_words || !mixes_letters_and_digits(found));
     !is_reason && !is_ordinary(found)
 }
@@ -532,7 +575,9 @@ fn looks_like_key(value: &str) -> bool {
     (value.len() >= 8 && value.contains(|c: char| c.is_ascii_digit()))
         || (value.len() >= 32
             && value
-                .split(|c: char| c.is_whitespace() || "-_+/=\"'".contains(c))
+                .split(|c: char| {
+                    c.is_whitespace() || [QUOTES, MARKS, "-+/=&,"].iter().any(|set| set.contains(c))
+                })
                 .any(|run| run.len() >= 24 && run.chars().all(|c| c.is_ascii_alphanumeric())))
 }
 
@@ -548,8 +593,9 @@ fn looks_like_auth_value(value: &str) -> bool {
 /// reason (`401`, `invalid_grant`, `x509:`), and neither a key nor a password: words joined
 /// by two or more hyphens are a password, and so is a word with digits in it.
 fn is_ordinary(value: &str) -> bool {
-    let is_passphrase = value.matches('-').count() >= 2
-        && value.chars().all(|c| c.is_ascii_lowercase() || c == '-');
+    let is_passphrase = value.split(['&', '`']).any(|part| {
+        part.matches('-').count() >= 2 && part.chars().all(|c| c.is_ascii_lowercase() || c == '-')
+    });
     let is_base64 = value.len() >= 8 && (value.contains('+') || value.ends_with('='));
     is_words(value)
         && !looks_like_key(value)
