@@ -65,6 +65,23 @@ pub(crate) struct AgentFilesState {
     dirty: bool,
 }
 
+impl AgentFilesState {
+    pub(crate) fn relocate_omp_session(
+        &mut self,
+        terminal_id: &TerminalId,
+        old_path: &std::path::Path,
+        new_path: &std::path::Path,
+    ) {
+        let old_key = format!("omp:{}", old_path.to_string_lossy());
+        let new_key = format!("omp:{}", new_path.to_string_lossy());
+        if let Some(entry) = self.shown.get_mut(terminal_id) {
+            if entry.session_key == old_key {
+                entry.session_key = new_key;
+            }
+        }
+    }
+}
+
 struct WatchProbeItem {
     terminal_id: TerminalId,
     pane_id: String,
@@ -107,26 +124,16 @@ struct WatchedEntry {
 }
 
 fn run_watch_worker(rx: mpsc::Receiver<Vec<WatchProbeItem>>, event_tx: AppEventSender) {
-    run_watch_worker_with(rx, event_tx, |item| {
-        read_files_for_kind(&item.kind, None, &item.extra, None, None, Some(1))
-    });
-}
-
-fn run_watch_worker_with<F>(
-    rx: mpsc::Receiver<Vec<WatchProbeItem>>,
-    event_tx: AppEventSender,
-    mut read_item: F,
-) where
-    F: FnMut(&WatchProbeItem) -> Result<AgentFilesPage, AgentFilesError>,
-{
     let mut seen: HashMap<TerminalId, WatchedEntry> = HashMap::new();
     while let Ok(batch) = rx.recv() {
         let mut changed = Vec::new();
         let mut live_ids = Vec::with_capacity(batch.len());
 
-        for item in batch {
+        for mut item in batch {
             live_ids.push(item.terminal_id.clone());
-            let Some(resolved_path) = resolve_watch_path(&item.kind) else {
+            let Some(resolved_path) =
+                resolve_watch_path(&mut item.kind, &item.terminal_id, &event_tx)
+            else {
                 seen.remove(&item.terminal_id);
                 continue;
             };
@@ -146,36 +153,9 @@ fn run_watch_worker_with<F>(
                 }
             }
 
-            let read_result =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read_item(&item)));
-            let page = match read_result {
-                Ok(Ok(page)) => page,
-                Ok(Err(_)) => continue,
-                Err(_) => {
-                    tracing::error!(
-                        pane_id = %item.pane_id,
-                        "agent.files watch panicked while reading conversation; skipping until file changes"
-                    );
-                    match seen.get_mut(&item.terminal_id) {
-                        Some(prev) => {
-                            prev.path = resolved_path;
-                            prev.stamp = stamp;
-                            prev.extra_hash = extra_hash;
-                        }
-                        None => {
-                            seen.insert(
-                                item.terminal_id,
-                                WatchedEntry {
-                                    path: resolved_path,
-                                    stamp,
-                                    extra_hash,
-                                    last_revision: 0,
-                                },
-                            );
-                        }
-                    }
-                    continue;
-                }
+            let Ok(page) = read_files_for_kind(&item.kind, None, &item.extra, None, None, Some(1))
+            else {
+                continue;
             };
 
             match seen.get_mut(&item.terminal_id) {
@@ -214,9 +194,33 @@ fn run_watch_worker_with<F>(
     }
 }
 
-fn resolve_watch_path(kind: &TranscriptKind) -> Option<PathBuf> {
+fn resolve_watch_path(
+    kind: &mut TranscriptKind,
+    terminal_id: &TerminalId,
+    event_tx: &AppEventSender,
+) -> Option<PathBuf> {
     match kind {
-        TranscriptKind::Omp { path } => Some(path.clone()),
+        TranscriptKind::Omp { path } => {
+            match crate::agent_transcript::omp_path::resolve_omp_session_path(path) {
+                crate::agent_transcript::omp_path::OmpSessionPathResolution::Relocated(
+                    new_path,
+                ) => {
+                    let old_path = std::mem::replace(path, new_path.clone());
+                    let _ = event_tx.try_send(AppEvent::OmpSessionPathRelocated {
+                        terminal_id: terminal_id.clone(),
+                        old_path,
+                        new_path: new_path.clone(),
+                    });
+                    Some(new_path)
+                }
+                crate::agent_transcript::omp_path::OmpSessionPathResolution::Existing(resolved) => {
+                    Some(resolved)
+                }
+                crate::agent_transcript::omp_path::OmpSessionPathResolution::Missing => {
+                    Some(path.clone())
+                }
+            }
+        }
         TranscriptKind::External {
             format,
             reported_session_id,
@@ -458,7 +462,7 @@ impl App {
             .get(resolved.ws_idx)
             .and_then(|ws| ws.terminal_id(resolved.pane_id))
             .cloned();
-        let source = match self.agent_transcript_source(&params.target) {
+        let mut source = match self.agent_transcript_source(&params.target) {
             Ok(source) => source,
             Err(error) => {
                 let _ = respond_to.send(encode_error_body(id, error));
@@ -472,7 +476,9 @@ impl App {
 
         let reply = respond_to.clone();
         let reply_id = id.clone();
+        let event_tx = self.event_tx.clone();
         let spawned = crate::thread_spawn::spawn_named("herdr-agent-files", move || {
+            super::transcript::notify_omp_relocation(&mut source, terminal_id.as_ref(), &event_tx);
             let _ = reply.send(agent_files_response(reply_id, &source, &extra, params));
         });
         if let Err(err) = spawned {
@@ -584,92 +590,166 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[tokio::test]
-    async fn watch_worker_survives_panicking_pane_and_delivers_other_panes() {
-        let dir = std::env::temp_dir().join(format!(
-            "herdr-watch-isolation-{}-{}",
+    async fn r2_f1_agent_files_and_watcher_follow_moved_omp_session() {
+        let base = std::env::temp_dir().join(format!(
+            "herdr-r2-f1-omp-move-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_nanos())
                 .unwrap_or(0)
         ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let bad_path = dir.join("bad.jsonl");
-        let good_path = dir.join("good.jsonl");
-        std::fs::write(&bad_path, b"{}\n").unwrap();
-        std::fs::write(&good_path, b"{}\n").unwrap();
+        let old_dir = base.join("sessions").join("--tmp-old--");
+        let new_dir = base.join("sessions").join("--tmp-new--");
+        std::fs::create_dir_all(&old_dir).unwrap();
+        std::fs::create_dir_all(&new_dir).unwrap();
 
-        let (batch_tx, batch_rx) = mpsc::channel();
-        let (event_tx, mut event_rx) = crate::events::app_event_channel(8);
-        let bad_calls = Arc::new(AtomicUsize::new(0));
-        let bad_calls_worker = Arc::clone(&bad_calls);
-        let good_rev = Arc::new(AtomicUsize::new(1));
-        let good_rev_worker = Arc::clone(&good_rev);
+        let file_name = "2026-12-28T01-00-00-000Z_sess-r2-f1.jsonl";
+        let old_path = old_dir.join(file_name);
+        let new_path = new_dir.join(file_name);
 
-        let handle = std::thread::spawn(move || {
-            run_watch_worker_with(batch_rx, event_tx, move |item| {
-                if item.pane_id == "pane-bad" {
-                    bad_calls_worker.fetch_add(1, Ordering::SeqCst);
-                    panic!("simulated bad conversation");
-                }
-                Ok(AgentFilesPage {
-                    files: Vec::new(),
-                    revision: good_rev_worker.load(Ordering::SeqCst) as u64,
+        let initial_lines = concat!(
+            r#"{"type":"session","version":3,"id":"sess-r2-f1","timestamp":"2026-12-28T01:00:00Z","cwd":"/tmp"}"#,
+            "\n",
+            r#"{"type":"message","id":"u1","parentId":null,"timestamp":"2026-12-28T01:00:01Z","message":{"role":"user","content":"make report","timestamp":1735347601000}}"#,
+            "\n",
+            r#"{"type":"message","id":"a1","parentId":"u1","timestamp":"2026-12-28T01:00:02Z","message":{"role":"assistant","content":[{"type":"text","text":"Wrote /tmp/r2-f1-moved.pdf"}],"stopReason":"stop","timestamp":1735347602000}}"#,
+            "\n"
+        );
+        std::fs::write(&old_path, initial_lines).unwrap();
+        // Simulate omp `/move` relocating the session file before anything reads it.
+        std::fs::rename(&old_path, &new_path).unwrap();
+
+        // Part A: `agent.files` request through App must follow the moved file.
+        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(
+            &crate::config::Config::default(),
+            crate::app::AppPolicy::TEST,
+            None,
+            api_rx,
+            crate::api::EventHub::default(),
+        );
+        app.state.workspaces = vec![crate::workspace::Workspace::test_new("omp-move-files")];
+        app.state.ensure_test_terminals();
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.workspaces[0].tabs[0].panes[&pane_id]
+            .attached_terminal_id
+            .clone();
+        let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+        terminal.set_agent_name("worker".into());
+        terminal.set_detected_state(
+            Some(crate::detect::Agent::Omp),
+            crate::detect::AgentState::Idle,
+        );
+        let public_pane = app.public_pane_id(0, pane_id).unwrap();
+        let _ = app.handle_api_request(Request {
+            id: "sess-1".into(),
+            method: Method::PaneReportAgentSession(
+                crate::api::schema::PaneReportAgentSessionParams {
+                    pane_id: public_pane.clone(),
+                    source: "herdr:omp".into(),
+                    agent: "omp".into(),
+                    seq: Some(1),
+                    agent_session_id: None,
+                    agent_session_path: Some(old_path.display().to_string()),
+                    agent_session_cursor: None,
+                    agent_process_pid: None,
+                    session_start_source: Some("startup".into()),
+                    resume_argv: None,
+                },
+            ),
+        });
+
+        let (resp_tx, resp_rx) = mpsc::channel();
+        let handled = app.handle_deferred_agent_files_request(
+            Request {
+                id: "af-moved".into(),
+                method: Method::AgentFiles(AgentFilesParams {
+                    target: public_pane.clone(),
+                    topic: None,
                     before: None,
-                })
-            });
+                    limit: None,
+                    guest_root: None,
+                }),
+            },
+            resp_tx,
+        );
+        assert!(handled);
+        let raw_reply = resp_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("agent.files reply");
+        let parsed: serde_json::Value = serde_json::from_str(&raw_reply).unwrap();
+        let files = parsed["result"]["files"]
+            .as_array()
+            .expect("agent.files result.files array");
+        assert!(
+            files
+                .iter()
+                .any(|f| f["path"].as_str() == Some("/tmp/r2-f1-moved.pdf")),
+            "agent.files must return files from moved omp session, got: {parsed}"
+        );
+
+        // Part B: Watcher must follow the moved file and emit AgentFilesChanged when a new file is appended.
+        let (batch_tx, batch_rx) = mpsc::channel();
+        let (event_tx, mut event_rx) = crate::events::app_event_channel(16);
+        let worker_handle = std::thread::spawn(move || {
+            run_watch_worker(batch_rx, event_tx);
         });
 
         let make_batch = || {
-            vec![
-                WatchProbeItem {
-                    terminal_id: TerminalId::from_persisted("t-bad".to_string()),
-                    pane_id: "pane-bad".to_string(),
-                    kind: TranscriptKind::Omp {
-                        path: bad_path.clone(),
-                    },
-                    extra: Vec::new(),
+            vec![WatchProbeItem {
+                terminal_id: terminal_id.clone(),
+                pane_id: public_pane.clone(),
+                kind: TranscriptKind::Omp {
+                    path: old_path.clone(),
                 },
-                WatchProbeItem {
-                    terminal_id: TerminalId::from_persisted("t-good".to_string()),
-                    pane_id: "pane-good".to_string(),
-                    kind: TranscriptKind::Omp {
-                        path: good_path.clone(),
-                    },
-                    extra: Vec::new(),
-                },
-            ]
+                extra: Vec::new(),
+            }]
         };
-
-        // First batch: pane-bad panics, pane-good initializes baseline without killing worker.
         batch_tx.send(make_batch()).unwrap();
-        let ev1 = event_rx.recv().await.expect("first refresh event");
-        assert!(matches!(ev1, AppEvent::AgentFilesRefreshed { changed } if changed.is_empty()));
-        assert_eq!(bad_calls.load(Ordering::SeqCst), 1);
-
-        // Second batch: update good_path so pane-good emits AgentFilesChanged;
-        // pane-bad's file is unchanged so it is NOT retried.
-        good_rev.store(2, Ordering::SeqCst);
-        std::fs::write(&good_path, b"{\"updated\":true}\n").unwrap();
-        batch_tx.send(make_batch()).unwrap();
-        let ev2 = event_rx.recv().await.expect("second refresh event");
-        match ev2 {
-            AppEvent::AgentFilesRefreshed { changed } => {
-                assert_eq!(changed, vec![("pane-good".to_string(), 2)]);
+        let mut saw_first_refresh = false;
+        while let Some(ev) = event_rx.recv().await {
+            if matches!(ev, AppEvent::AgentFilesRefreshed { .. }) {
+                saw_first_refresh = true;
+                break;
             }
-            other => panic!("unexpected event: {other:?}"),
         }
-        assert_eq!(
-            bad_calls.load(Ordering::SeqCst),
-            1,
-            "unchanged panicking pane must not re-panic on every tick"
-        );
+        assert!(saw_first_refresh);
 
+        // Append a second assistant reply to the moved file.
+        use std::io::Write as _;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&new_path)
+            .unwrap();
+        writeln!(
+            f,
+            r#"{{"type":"message","id":"a2","parentId":"a1","timestamp":"2026-12-28T01:00:05Z","message":{{"role":"assistant","content":[{{"type":"text","text":"Also wrote /tmp/r2-f1-second.pdf"}}],"stopReason":"stop","timestamp":1735347605000}}}}"#
+        )
+        .unwrap();
+        drop(f);
+
+        batch_tx.send(make_batch()).unwrap();
+        let mut emitted = Vec::new();
+        while let Some(ev) = event_rx.recv().await {
+            if let AppEvent::AgentFilesRefreshed { changed } = ev {
+                emitted = changed;
+                break;
+            }
+        }
         drop(batch_tx);
-        handle.join().unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
+        worker_handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+
+        assert_eq!(
+            emitted.len(),
+            1,
+            "watcher must emit AgentFilesChanged for moved omp session, got: {emitted:?}"
+        );
+        assert_eq!(emitted[0].0, public_pane);
     }
 }

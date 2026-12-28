@@ -122,6 +122,8 @@ impl App {
                 if let Some(terminal) = self.state.terminals.get_mut(&terminal_id) {
                     if terminal.update_relocated_omp_session_path(&old_path, &new_path) {
                         self.state.session_dirty = true;
+                        self.agent_files
+                            .relocate_omp_session(&terminal_id, &old_path, &new_path);
                     }
                 }
                 // Only the remembered session path changes; nothing on screen does.
