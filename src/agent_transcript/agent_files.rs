@@ -21,11 +21,8 @@ use crate::api::schema::{AgentFileItem, AgentFileKind};
 use super::external::ExternalFormat;
 use super::file_identity::{ctime_of_metadata, FileIdentity, UnixTimestamp};
 use super::inline_images::{
-    advance_past_newline, continues_paragraph, count_byte_run, find_closing_backtick_run,
-    find_paragraph_end, find_subslice, is_closing_fence, is_escaped, is_setext_underline,
-    line_position, next_line_end, normalize_local_image_path, open_items, opening_fence,
-    opens_paragraph, starts_with_ascii_case_insensitive, strip_quotes, strip_trailing_cr,
-    text_column,
+    advance_past_newline, count_byte_run, find_closing_backtick_run, find_subslice, is_escaped,
+    next_line_end, normalize_local_image_path, starts_with_ascii_case_insensitive, Blocks,
 };
 use super::TranscriptError;
 
@@ -769,11 +766,7 @@ pub(crate) fn extract_reply_file_mentions(markdown: &str) -> Vec<ExtractedMentio
     let mut out = Vec::new();
     let mut i = 0;
 
-    let mut fence: Option<(u8, usize)> = None;
-    let mut in_paragraph = false;
-    let mut in_quote = false;
-    let mut items: Vec<usize> = Vec::new();
-    let mut quote_items: Vec<usize> = Vec::new();
+    let mut blocks = Blocks::default();
     // The end of the paragraph that the two memos below are about.
     let mut paragraph_end = 0;
     let mut missing_tick_runs: u64 = 0;
@@ -784,56 +777,9 @@ pub(crate) fn extract_reply_file_mentions(markdown: &str) -> Vec<ExtractedMentio
         let at_line_start = i == 0 || bytes[i - 1] == b'\n';
         if at_line_start {
             let line_end = next_line_end(bytes, i);
-            let line = strip_trailing_cr(&bytes[i..line_end]);
-            let mut text = line.trim_ascii_start();
-            if text.is_empty() {
-                in_paragraph = false;
+            if !blocks.enter_line(&bytes[i..line_end]) {
                 i = advance_past_newline(bytes, line_end);
                 continue;
-            }
-            let (indent, depth, code_indent) = line_position(line, &items);
-            let goes_on = in_paragraph
-                && continues_paragraph(line, &items, in_quote.then_some(&quote_items[..]));
-            if !goes_on {
-                in_paragraph &= depth == items.len() && !in_quote;
-                if depth < items.len() {
-                    items.truncate(depth);
-                    fence = None;
-                }
-            }
-            if let Some((fch, flen)) = fence {
-                if !code_indent && is_closing_fence(text, fch, flen) {
-                    fence = None;
-                }
-                i = advance_past_newline(bytes, line_end);
-                continue;
-            }
-            if code_indent && !goes_on {
-                i = advance_past_newline(bytes, line_end);
-                continue;
-            }
-            if !goes_on {
-                if in_paragraph && is_setext_underline(text) {
-                    in_paragraph = false;
-                    i = advance_past_newline(bytes, line_end);
-                    continue;
-                }
-                let is_break;
-                (text, is_break) = open_items(text, indent, &mut items);
-                fence = opening_fence(text);
-                if text.is_empty() || is_break || fence.is_some() {
-                    in_paragraph = false;
-                    i = advance_past_newline(bytes, line_end);
-                    continue;
-                }
-                in_paragraph = opens_paragraph(text);
-                in_quote = text[0] == b'>';
-                quote_items.clear();
-                if in_quote {
-                    let quoted = strip_quotes(text);
-                    let col = text_column(quoted, 0);
-                    open_items(quoted.trim_ascii_start(), col, &mut quote_items);
-                }
             }
         }
 
@@ -842,14 +788,7 @@ pub(crate) fn extract_reply_file_mentions(markdown: &str) -> Vec<ExtractedMentio
                 let run_len = count_byte_run(bytes, i, b'`');
                 let after_open = i + run_len;
                 if paragraph_end < after_open {
-                    paragraph_end = find_paragraph_end(bytes, after_open, |line| {
-                        in_paragraph
-                            && continues_paragraph(
-                                line,
-                                &items,
-                                in_quote.then_some(&quote_items[..]),
-                            )
-                    });
+                    paragraph_end = blocks.paragraph_end(bytes, after_open);
                     missing_tick_runs = 0;
                     missing_long_ticks.clear();
                 }
@@ -1738,6 +1677,8 @@ mod tests {
             "> 1. Press the ` key\n> 2. [report](/tmp/a.pdf)\n> 3. Press ` again",
             "> - Press the ` key\n> - [report](/tmp/a.pdf)\n> - Press ` again",
             "> > 1. Press the ` key\n> > 2. [report](/tmp/a.pdf)\n> > 3. Press ` again",
+            "> 1. Step:\n>\n>    Press the ` key\n> 2. [report](/tmp/a.pdf)\n> 3. Press ` again",
+            "> ```\n> ls\n\n[report](/tmp/a.pdf)",
         ] {
             let paths: Vec<PathBuf> = extract_reply_file_mentions(markdown)
                 .into_iter()
