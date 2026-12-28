@@ -2103,7 +2103,7 @@ impl App {
             });
         }
         if previous_pane_id != pane.pane_id {
-            self.state.close_pane_sites([previous_pane_id.clone()]);
+            crate::api::site_registry().close_pane(&previous_pane_id);
         }
         self.emit_event(EventEnvelope {
             event: EventKind::PaneMoved,
@@ -3010,8 +3010,8 @@ impl App {
             };
             ws.close_pane(pane_id)
         };
-        self.state.close_pane_sites([public_pane_id.clone()]);
-        self.state.remove_plugin_pane_records([pane_id]);
+        self.state
+            .cleanup_removed_panes([(pane_id, Some(public_pane_id.clone()))]);
         if should_close_workspace {
             self.state.selected = ws_idx;
             self.state.close_selected_workspace();
