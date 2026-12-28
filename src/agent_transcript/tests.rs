@@ -65,7 +65,7 @@ impl Fixture {
 
     /// A session file laid out the way omp stores it, with room for the
     /// `history.db` omp keeps beside `sessions/`.
-    fn in_agent_dir(tag: &str) -> Self {
+    pub(crate) fn in_agent_dir(tag: &str) -> Self {
         Self::create(tag, "sessions/--tmp-project--")
     }
 
