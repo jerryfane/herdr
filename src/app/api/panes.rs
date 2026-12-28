@@ -3632,6 +3632,57 @@ mod tests {
                 "webhook key: https://discord.test/api/webhooks/1234/abcDEF",
                 &["abcDEF"],
             ),
+            // Under a label, in a quote, a list or a YAML block.
+            hides("> **Password:**\n> hunter2", &["hunter2"]),
+            hides("Your API key:\n> abc-def-123", &["abc-def-123"]),
+            hides("Access token:\n> abcd1234efgh", &["abcd1234efgh"]),
+            hides("password: >\n  hunter2", &["hunter2"]),
+            hides("password: |-\n  hunter2", &["hunter2"]),
+            hides("Password:\n* hunter2", &["hunter2"]),
+            hides("Password:\n```hunter2\n```", &["hunter2"]),
+            hides("API key: \"\nabc-def-123", &["abc-def-123"]),
+            // Behind a label in a link, or in the value of another label.
+            hides("token: https://x.test/a,password=hunter", &["hunter"]),
+            hides("{key: https://x.test/a,secret: hunter}", &["hunter}"]),
+            hides("token: https://x.test/a;api_key=hunter", &["hunter"]),
+            hides("authorization: https://x.test/password=hunter", &["hunter"]),
+            hides(
+                "token: abcd1234;password: hunter",
+                &["abcd1234;password:", "hunter"],
+            ),
+            hides("token: abc-key:12345678", &["abc-key:12345678"]),
+            // In escaped JSON and CSV.
+            hides(
+                r#"{\"password\":\"hunter\\u0026secret\"}"#,
+                &[r"hunter\\u0026secret"],
+            ),
+            hides(
+                r#"{\"token\":\"abc12345\\/def67890\"}"#,
+                &[r"abc12345\\/def67890"],
+            ),
+            hides(r#""{""password"":""hunter2""}""#, &["hunter2"]),
+            // Behind names that start with a label.
+            hides("API_KEY_PROD=1234567890123456", &["1234567890123456"]),
+            hides("password_new=12345678", &["12345678"]),
+            hides(&format!("SECRET_KEY_BASE={letters}"), &[&letters]),
+            hides("secretKeyBase=abc-def-123", &["abc-def-123"]),
+            // Behind signs that code uses too.
+            hides("password => horse", &["horse"]),
+            hides("token => abc-def-123", &["abc-def-123"]),
+            hides("**password=** hunter2", &["hunter2"]),
+            // Behind a scheme.
+            hides("Authorization: Bearer correctHorse", &["correctHorse"]),
+            hides("Authorization: Token abc-def-123", &["abc-def-123"]),
+            hides("Authorization: ApiKey abc-def-123", &["abc-def-123"]),
+            // Other labels, and more between a label and its value.
+            hides("passphrase: hunter2", &["hunter2"]),
+            hides("passwd=hunter2", &["hunter2"]),
+            hides("credential: hunter2", &["hunter2"]),
+            hides(r#"os.environ["API_KEY"] = "hunter2""#, &["hunter2"]),
+            hides("[password] => hunter2", &["hunter2"]),
+            hides("access token (new): hunter2", &["hunter2"]),
+            hides("| Password | hunter2 |", &["hunter2"]),
+            hides("password=hun&ter2", &["hun&ter2"]),
         ];
         let kept = [
             // Reasons behind a label.
@@ -3643,6 +3694,10 @@ mod tests {
             "Failed to refresh access token: JSONDecodeError".to_owned(),
             "Failed to load private key: No such file or directory".to_owned(),
             "Failed to load private key: x509: malformed certificate".to_owned(),
+            "Failed to load private key: PKCS#8 parsing error".to_owned(),
+            "Failed to refresh access token: http2 stream error".to_owned(),
+            "Failed to refresh access token: sign-in-required".to_owned(),
+            "Failed to refresh access token: OpenAIError".to_owned(),
             r#"Unrecognized key: "strict""#.to_owned(),
             r#"Unexpected token: "line 12 of the file""#.to_owned(),
             "Duplicate key: email".to_owned(),

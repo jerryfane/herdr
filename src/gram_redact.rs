@@ -2,7 +2,6 @@
 //! CLI display paths and the messages agents report with their state.
 
 use std::borrow::Cow;
-use std::ops::Range;
 use std::sync::LazyLock;
 
 use base64::engine::general_purpose::STANDARD_NO_PAD;
@@ -65,69 +64,113 @@ static URL_USERINFO_RE: LazyLock<Regex> = LazyLock::new(|| {
 /// A key or token of one of these kinds is a secret, unlike a bare "key" or "token".
 const SECRET_KINDS: &str = "access|secret|private|auth|refresh|session|signing|encryption";
 
-/// Quotes and Markdown signs around a label or a value, for use in a regex class.
-const SIGNS: &str = r#"\\"'*_`"#;
+/// The quotes around a label or a value, for use in a regex class.
+const QUOTES: &str = r#""'"#;
 
-/// A label with all that stands between it and its value, or a scheme without a label.
-/// The kind of the label is the group that matched:
+/// Markdown signs and the backslash of an escaped quote, for use in a regex class.
+const MARKS: &str = r"\\*_`";
+
+/// A label with the sign behind it, or a scheme without a label. The kind of the label is
+/// the group that matched:
 /// - `name`: always names a secret: "API key", "secret", "password", or one of the
 ///   [`SECRET_KINDS`] written as one name (`refresh_token`, `secret_access_key`)
-/// - `phrase`: one of the [`SECRET_KINDS`] with a space. The reason of an error can follow it
-///   too (`Failed to refresh token: invalid_grant`)
+/// - `phrase`: one of the [`SECRET_KINDS`] with a space, or "credential". The reason of an
+///   error can follow it too, above all behind `failed` (`Failed to refresh access token: …`)
 /// - `about`: a field that describes a secret (`access_token_expires_at`)
-/// - `longer`: any other name that starts like a `name` (`SECRET_KEY_BASE`)
+/// - `number`: a field that is no secret as long as it is a number (`api_key_id`)
+/// - `longer`: any other name that starts like a `name` (`SECRET_KEY_BASE`, `secretKeyBase`)
+/// - `authorization`: a scheme can follow it
 /// - `bearer` or `basic`: a scheme without a label
-/// - none: "authorization" or the end of any other label (`Duplicate key`)
+/// - none: the end of any other label (`Duplicate key`)
 ///
-/// `=>`, `==` and `::` also stand in code that only mentions a key, so they are the group
-/// `code`.
+/// `=>` and `==` (`code`) and `::` (`path`) also stand in code that only mentions a key.
+/// A `cell` ends a table cell.
 static LABEL_RE: LazyLock<Regex> = LazyLock::new(|| {
-    let name =
-        format!(r"api[\ _-]?(?:key|token)|(?:{SECRET_KINDS})[_-]?(?:key|token)|secret|password");
+    let name = format!(
+        r"api[\ _-]?(?:key|token)|(?:{SECRET_KINDS})[_-]?(?:key|token)|secret|pass(?:word|phrase|wd)"
+    );
     Regex::new(&format!(
         r#"(?xi)
-        (?: (?P<name>(?:[a-z0-9_]+_)?(?:{name}))
-          | (?P<phrase>(?:{SECRET_KINDS})\ (?:key|token))
-          | (?P<about>(?:{name})_(?:[a-z0-9_]+_)?(?:at|name))
-          | (?P<longer>(?:{name})_[a-z0-9_]+)
-          | authorization | key | token )
-        (?:[\ \t]+provided)? [{SIGNS}]* [\ \t]*
-        (?: (?P<code>=>|={{2,3}}|::) | (?P<assign>:?=) | :(?:[*_`]{{1,3}}\s)? )
-        \s* (?:```[a-z0-9]*\n\s*)?
-        (?P<scheme>[{SIGNS}]*(?:bearer|basic)\s+)?
-        | \b(?:(?P<bearer>bearer)|(?P<basic>basic))\s+"#
+        (?: (?P<name>(?:[a-z0-9_]+_)?(?:{name})(?:[{MARKS}{QUOTES}]*\])?)
+          | (?P<failed>(?:(?:failed|unable)\ to|cannot|could\ not)\ [a-z]+\ )?
+            (?P<phrase>(?:{SECRET_KINDS})\ (?:key|token)|credentials?)
+          | (?P<about>(?:{name})
+              (?:_(?:[a-z0-9_]+_)?(?:at|name)|(?-i:(?:[A-Z][A-Za-z0-9]*)?(?:At|Name))))
+          | (?P<number>(?:{name})
+              (?:_(?:[a-z0-9_]+_)?(?:id|in)|(?-i:(?:[A-Z][A-Za-z0-9]*)?(?:Id|In))))
+          | (?P<longer>(?:{name})(?:_|(?-i:[A-Z]))[a-z0-9_]+)
+          | (?P<authorization>authorization) | key | token )
+        (?:\s+provided|[\ \t]+\([^():=\n]*\))? [{MARKS}{QUOTES}]* \s*
+        (?: (?P<code>=>|={{2,3}}) | (?P<path>::) | (?P<assign>:?=) | : | (?P<cell>\|) )
+        | \b(?:(?P<bearer>bearer)|(?P<basic>basic))\s"#
     ))
     .expect("static label regex is valid")
 });
 
-/// A character of a value without quotes. A credential that [`redact_credentials`] replaced
-/// can be a part of it.
+/// All that can stand between a label and its value, except quotes: spaces, Markdown signs,
+/// the rest of an arrow, and the marks of a quote, a list item or a YAML block.
+static GAP_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(r"^(?:[{MARKS}=>\s]|[|+-]{{1,2}}\s)*")).expect("static gap regex is valid")
+});
+
+/// A masked value (`password=*** host=localhost`), which no other value follows.
+static MASK_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\*{3}\s").expect("static mask regex is valid"));
+
+/// The scheme in front of a value. Behind "authorization" any word can be one.
+static SCHEME_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?i:(?P<known>bearer|basic)|[a-z]+)\s+").expect("static scheme regex is valid")
+});
+
+/// A character of a word in a value, or a credential that [`redact_credentials`] replaced.
 const VALUE_CHAR: &str =
     r#"(?:\[redacted\ (?:credential|private\ key),\ [0-9]+\ chars\]|[^\s"'&,])"#;
 
-/// The value at the start of a text, with the signs that open it: a link, a text in quotes
-/// or backticks up to the closing one, or a run without spaces.
-static VALUE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(&format!(
-        r#"(?x)^(?:
-        [{SIGNS}]*(?P<link>(?i:https?)://(?:{VALUE_CHAR}|[&,])+)
-        | [*_]*\\+(?:"[^"\\\n]+|'[^'\\\n]+)
-        | [*_]*(?:"(?:"")?(?:[^"\\\n]|\\.)+|'(?:'')?(?:[^'\\\n]|\\.)+|`{{1,3}}[^`,\n][^`\n]*)
-        | [\\*_]*{VALUE_CHAR}+
-        )"#
-    ))
-    .expect("static value regex is valid")
-});
-
-/// The first word of a value.
+/// The first word of a value, up to a `&`.
 static VALUE_WORD_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!("(?x)^{VALUE_CHAR}+")).expect("static value word regex is valid")
+});
+
+static LINK_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!("(?x)^(?i:https?)://(?:{VALUE_CHAR}|[&,])+"))
+        .expect("static link regex is valid")
 });
 
 /// Behind the host of a link: the value of a parameter, or a part of the path.
 static LINK_PART_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?P<parameter>[?&#][^=&#/]*=)[^&#]+|(?P<edge>[/?&])(?P<part>[^/?&#]+)")
         .expect("static link part regex is valid")
+});
+
+/// The arguments of a call or an index, with at most one more pair of brackets in each.
+const ARGUMENTS: &str = r"[(\[](?:[^\s()\[\]]|[(\[][^\s()\[\]]*[)\]])*";
+
+/// Code in place of a value: a call or an index (`users2[key]`), or a constant of a type
+/// (`KeyCode.Digit1`).
+static EXPRESSION_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        r"^(?:[A-Za-z_]\w*(?:(?:::|\.)\w+)*{ARGUMENTS}[)\]]\W*|(?:[A-Z][a-z]+)+\.(?:[A-Z][a-z]+)+[0-9]*\W*)$"
+    ))
+    .expect("static expression regex is valid")
+});
+
+/// A call behind a path (`PublicKey::from_base64(text)`). A space or comma can cut it off.
+static PATH_CALL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(r"^(?:\w+::)*[A-Za-z_]\w*{ARGUMENTS}\W*$"))
+        .expect("static path call regex is valid")
+});
+
+/// A name for a secret in place of the secret (`${API_TOKEN}`, `DecodePrivateKey`).
+static SECRET_NAME_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^\W*(?:[A-Za-z_]+_(?i:key|token|secret|password)|[A-Za-z]+(?:Key|Token|Secret|Password))\W*$",
+    )
+    .expect("static secret name regex is valid")
+});
+
+/// The name of a type (`JavaScript`).
+static TYPE_NAME_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:[A-Z][a-z]{2,})+$").expect("static type name regex is valid")
 });
 
 /// Letters that form a word, or a name of words (`JSONDecodeError`, `OpenSSL`).
@@ -209,82 +252,259 @@ pub(crate) fn redact_agent_message(text: &str) -> String {
         .into_owned()
 }
 
-/// Hides the secret values behind labels and schemes. A value ends at the next label
-/// (`unknown key: password=…`) until it proves to be a secret; then all of it goes.
+/// Hides the secret values behind labels and schemes, also behind the labels in a link, then
+/// the other secrets in the links behind labels.
 fn hide_labelled(text: &str) -> String {
+    // The end of the last word that is not a secret as a whole. The labels in it can only
+    // hide a part of it, and must not read all of it again.
+    let mut judged = 0;
+    let text = replace_values(text, |label, text, value| {
+        let is = |group: &str| label.name(group).is_some();
+        let same_line = !text[label.get_match().start()..value.start].contains('\n');
+        let in_judged = value.start < judged;
+        let hides_all = is("name") && same_line && !is("cell");
+        // A link is no value unless a scheme sends it: each label in it has its own value.
+        let has_scheme = value.has_scheme || is("bearer") || is("basic");
+        let is_link = !has_scheme && LINK_RE.is_match(&text[value.start..value.end]);
+        if !hides_all && (in_judged || is_link) {
+            return None;
+        }
+        let names_secret = is("name") || is("phrase");
+        let mut end = if names_secret && value.quote.is_some() {
+            value.end
+        } else if in_judged {
+            judged
+        } else {
+            value.start + word_len(&text[value.start..value.end])
+        };
+        // A backtick in front of a letter or digit does not close the value.
+        if value.quote == Some('`') && end == value.end {
+            let rest = text[end..].strip_prefix('`').unwrap_or_default();
+            if rest.starts_with(|c: char| c.is_alphanumeric()) {
+                end += 1 + rest[..word_len(rest)].trim_end_matches('`').len();
+            }
+        }
+        let found = &text[value.start..end];
+        if found.is_empty() {
+            return None;
+        }
+        if is_secret(label, found, &value, same_line, &text[end..]) {
+            return Some((found.len(), "[redacted]".into()));
+        }
+        judged = end;
+        None
+    });
+    replace_values(&text, |_, text, value| {
+        let link = LINK_RE.find(&text[value.start..value.end])?;
+        Some((link.len(), hide_link_secrets(link.as_str()).into()))
+    })
+}
+
+/// Where the value behind a label starts, and where it ends at the latest: at the closing
+/// quote, or at the end of the text.
+struct Value {
+    start: usize,
+    end: usize,
+    quote: Option<char>,
+    has_scheme: bool,
+}
+
+/// Replaces the start of the values behind labels and schemes: `replace` gets the label, the
+/// text and the value, and returns the length to replace and the replacement.
+fn replace_values<'t>(
+    text: &'t str,
+    mut replace: impl FnMut(&Captures<'t>, &'t str, Value) -> Option<(usize, Cow<'static, str>)>,
+) -> String {
     let mut out = String::with_capacity(text.len());
     let mut copied = 0;
-    let mut labels = LABEL_RE.captures_iter(text).peekable();
-    while let Some(label) = labels.next() {
-        let found = label.get_match();
-        if found.start() < copied {
-            continue;
-        }
-        let rest = &text[found.end()..];
-        let next_label = labels
-            .peek()
-            .map_or(text.len(), |next| next.get_match().start());
-        let Some((value, shown)) = hidden_value(&label, rest, next_label - found.end()) else {
+    for label in LABEL_RE.captures_iter(text) {
+        let Some(value) = value_behind(text, &label, copied) else {
             continue;
         };
-        out.push_str(&text[copied..found.end() + value.start]);
-        out.push_str(&shown);
-        copied = found.end() + value.end;
+        let start = value.start;
+        if let Some((len, shown)) = replace(&label, text, value) {
+            out.push_str(&text[copied..start]);
+            out.push_str(&shown);
+            copied = start + len;
+        }
     }
     out.push_str(&text[copied..]);
     out
 }
 
-/// The range in `rest` of the value to hide behind `label`, and what to show for it.
-fn hidden_value(
-    label: &Captures,
-    rest: &str,
-    next_label: usize,
-) -> Option<(Range<usize>, Cow<'static, str>)> {
-    let is = |group: &str| label.name(group).is_some();
-    let names_secret = is("name") || is("phrase");
-    let same_line = !label[0].contains('\n');
-    let hides_all = is("name") && same_line && !is("code");
-    let known = if hides_all { rest } else { &rest[..next_label] };
-    if !hides_all && VALUE_RE.captures(known)?.name("link").is_some() {
-        let link = VALUE_RE.find(rest)?;
-        return Some((link.range(), hide_link_secrets(link.as_str()).into()));
-    }
-    let value = value_range(known, names_secret)?;
-    let opening = &known[..value.start];
-    let value = &known[value];
-    let is_secret = if is("bearer") {
-        value.len() >= 8 && !is_ordinary(value)
-    } else if is("basic") {
-        looks_like_key(value) || is_basic_login(value)
-    } else if names_secret {
-        hides_all
-            || (same_line && (is("assign") || opening.contains(['"', '\''])))
-            || !is_ordinary(value)
-    } else if is("scheme") {
-        !is_ordinary(value)
-    } else if is("longer") {
-        looks_like_key(value) && mixes_letters_and_digits(value)
-    } else {
-        !is("about") && looks_like_key(value) && !(is("code") && opening.is_empty())
-    };
-    if !is_secret {
+/// Finds the value behind `label`, unless it starts in front of `copied`.
+fn value_behind(text: &str, label: &Captures, copied: usize) -> Option<Value> {
+    let matched = label.get_match();
+    let before = &text[..matched.start()];
+    // `| Password | … |` is a table, `|key| …` a closure.
+    let is_cell = matched.as_str().ends_with(" |")
+        && before.trim_end_matches([' ', '*', '_', '`']).ends_with('|');
+    if label.name("cell").is_some() && !is_cell {
         return None;
     }
-    Some((value_range(rest, names_secret)?, "[redacted]".into()))
+    let mut value = Value {
+        start: matched.end(),
+        end: text.len(),
+        quote: None,
+        has_scheme: false,
+    };
+    loop {
+        let gap = GAP_RE.find(&text[value.start..value.end])?.as_str();
+        value.start += gap.len();
+        let rest = &text[value.start..value.end];
+        if value.quote.is_none() && !value.has_scheme && MASK_RE.is_match(gap) {
+            // `***Password:*** …` closes bold text, it is not a mask.
+            let opens_bold = before.rfind("***").is_some_and(|opening| {
+                let bold = &before[opening + 3..];
+                bold.is_empty() || bold.starts_with(|c: char| c.is_alphanumeric())
+            });
+            let closes_bold =
+                opens_bold || (gap.starts_with('*') && matched.as_str().ends_with(':'));
+            if !closes_bold {
+                return None;
+            }
+        }
+        if let Some(quote) = rest.chars().next().filter(|c| QUOTES.contains(*c)) {
+            let opening = rest.len() - rest.trim_start_matches(quote).len();
+            if value.quote.is_some() {
+                value.start += opening;
+                continue;
+            }
+            // Two quotes are an empty value, or the quotes of a CSV field.
+            if opening == 2 && !rest[opening..].starts_with(|c: char| c.is_alphanumeric()) {
+                return None;
+            }
+            let content = rest[opening..].trim_start();
+            value.start = value.end - content.len();
+            let level = gap.len() - gap.trim_end_matches('\\').len();
+            value.end = value.start + quoted_len(content, quote as u8, level);
+            value.quote = Some(quote);
+            continue;
+        }
+        if value.quote.is_none() && rest.starts_with([',', '&']) {
+            return None;
+        }
+        if value.quote.is_none() && gap.ends_with('`') {
+            let is_fence = gap.ends_with("```");
+            if is_fence && gap.contains('\n') {
+                // The language of a code block.
+                let tag = rest.split('\n').next().unwrap_or_default();
+                let is_name = !tag.is_empty() && tag.chars().all(|c| c.is_ascii_alphabetic());
+                if is_name && tag.len() < rest.len() && is_ordinary(tag) {
+                    value.start += tag.len();
+                    continue;
+                }
+            }
+            let closing = if is_fence { rest.find("```") } else { None };
+            let closing = closing.or_else(|| rest.find(['`', '\n']));
+            value.end = value.start + rest[..closing.unwrap_or(rest.len())].trim_end().len();
+            value.quote = Some('`');
+            continue;
+        }
+        if !value.has_scheme {
+            if let Some(scheme) = SCHEME_RE.captures(rest) {
+                let word = &scheme[0];
+                if scheme.name("known").is_some()
+                    || (label.name("authorization").is_some() && is_ordinary(word.trim_end()))
+                {
+                    value.start += word.len();
+                    value.has_scheme = true;
+                    continue;
+                }
+            }
+        }
+        return (value.start >= copied).then_some(value);
+    }
 }
 
-/// The range of the value at the start of `text`, without the signs that open it. A
-/// `whole` value in quotes ends at the closing quote, any other after its first word.
-fn value_range(text: &str, whole: bool) -> Option<Range<usize>> {
-    let value = VALUE_RE.find(text)?.as_str();
-    let start = value.len() - value.trim_start_matches(|c| SIGNS.contains(c)).len();
-    let end = if whole {
-        value.len()
-    } else {
-        start + VALUE_WORD_RE.find(&value[start..])?.end()
-    };
-    (start < end).then_some(start..end)
+/// The length of a text in quotes up to its closing quote or the end of the line. `level`
+/// backslashes stand in front of the opening quote, so in front of the closing one too;
+/// a quote with another number of them belongs to the text.
+fn quoted_len(content: &str, quote: u8, level: usize) -> usize {
+    let mut backslashes = 0;
+    for (at, byte) in content.bytes().enumerate() {
+        match byte {
+            b'\\' => {
+                backslashes += 1;
+                continue;
+            }
+            b'\n' => return at,
+            _ if byte == quote
+                && (backslashes < level || backslashes % (2 * (level + 1)) == level) =>
+            {
+                return at - backslashes.min(level);
+            }
+            _ => backslashes = 0,
+        }
+    }
+    content.len()
+}
+
+/// The length of the first word of a value. A `&` is a part of it unless it starts the next
+/// parameter of a URL (`&alt=sse`).
+fn word_len(value: &str) -> usize {
+    let word = |at: usize| VALUE_WORD_RE.find(&value[at..]).map(|word| word.as_str());
+    let mut len = word(0).map_or(0, str::len);
+    while len > 0 && value[len..].starts_with('&') {
+        match word(len + 1) {
+            Some(part) if !part.contains('=') => len += 1 + part.len(),
+            _ => break,
+        }
+    }
+    len
+}
+
+/// Whether `found`, the text of `value`, is a secret behind `label`. `rest` follows it.
+fn is_secret(label: &Captures, found: &str, value: &Value, same_line: bool, rest: &str) -> bool {
+    let is = |group: &str| label.name(group).is_some();
+    let is_string = matches!(value.quote, Some('"' | '\''));
+    let is_path = is("path") || (!is("name") && found.contains("::"));
+    let is_code = !is_string
+        && ((is("code") && EXPRESSION_RE.is_match(found))
+            || ((is("code") || is_path) && SECRET_NAME_RE.is_match(found))
+            || (is_path && PATH_CALL_RE.is_match(found)));
+    if is_code || is("about") {
+        return false;
+    }
+    if is("name") {
+        return (same_line && !is("cell"))
+            || mixes_letters_and_digits(found)
+            || !is_ordinary(found);
+    }
+    if is("basic") {
+        return looks_like_key(found) || is_basic_login(found);
+    }
+    // The signs that close a value count, so a shorter one in code is a key too.
+    let closed = found.len() + rest.len() - rest.trim_start_matches(['`', '\\']).len();
+    if looks_like_key(found) || (closed >= 8 && found.contains(|c: char| c.is_ascii_digit())) {
+        return !is("number") || mixes_letters_and_digits(found);
+    }
+    if is("phrase") && same_line && (is("assign") || is_string) {
+        return true;
+    }
+    if is("bearer") || value.has_scheme {
+        // `Bearer realm="…"`: the name of a parameter, not a value.
+        let is_parameter = found.ends_with('=')
+            && rest
+                .strip_prefix(['"', '\''])
+                .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_alphanumeric()));
+        // Without a label, "bearer" also stands in front of names.
+        let is_name =
+            is("bearer") && (SECRET_NAME_RE.is_match(found) || TYPE_NAME_RE.is_match(found));
+        let is_long = !is("bearer") || found.len() >= 8;
+        return !is_parameter
+            && !is_name
+            && (looks_like_auth_value(found) || (is_long && !is_ordinary(found)));
+    }
+    if !is("phrase") {
+        return false;
+    }
+    // The reason why something failed, unless it is one word that can be a password.
+    let more_words = rest
+        .strip_prefix(' ')
+        .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_alphabetic()));
+    let is_reason = is("failed") && same_line && (more_words || !mixes_letters_and_digits(found));
+    !is_reason && !is_ordinary(found)
 }
 
 /// Hides the values of all parameters of a link, and the parts of its path that look like
@@ -312,8 +532,16 @@ fn looks_like_key(value: &str) -> bool {
     (value.len() >= 8 && value.contains(|c: char| c.is_ascii_digit()))
         || (value.len() >= 32
             && value
-                .split(['-', '_', '+', '/', '='])
+                .split(|c: char| c.is_whitespace() || "-_+/=\"'".contains(c))
                 .any(|run| run.len() >= 24 && run.chars().all(|c| c.is_ascii_alphanumeric())))
+}
+
+/// Whether the value behind a scheme is a credential and not a word (`Bearer undefined`): it
+/// has a digit, a base64 sign or a capital past its first letter.
+fn looks_like_auth_value(value: &str) -> bool {
+    value.len() >= 8
+        && (value.contains(|c: char| c.is_ascii_digit() || matches!(c, '+' | '=' | '_'))
+            || value.chars().skip(1).any(|c| c.is_ascii_uppercase()))
 }
 
 /// Whether a value is an ordinary word, a name, a short number or the start of an error's
@@ -322,9 +550,7 @@ fn looks_like_key(value: &str) -> bool {
 fn is_ordinary(value: &str) -> bool {
     let is_passphrase = value.matches('-').count() >= 2
         && value.chars().all(|c| c.is_ascii_lowercase() || c == '-');
-    // `resource_metadata=` is the name of a parameter.
-    let is_base64 =
-        value.len() >= 8 && (value.contains('+') || (value.ends_with('=') && !value.contains('_')));
+    let is_base64 = value.len() >= 8 && (value.contains('+') || value.ends_with('='));
     is_words(value)
         && !looks_like_key(value)
         && !is_passphrase
