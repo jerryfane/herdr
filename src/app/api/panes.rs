@@ -3580,6 +3580,48 @@ mod tests {
                 "unknown key: password=[redacted]".to_owned(),
             ),
             (
+                "SECRET_KEY=correcthorsebattery".to_owned(),
+                "SECRET_KEY=[redacted]".to_owned(),
+            ),
+            (
+                "private_key: correct-horse-battery".to_owned(),
+                "private_key: [redacted]".to_owned(),
+            ),
+            (
+                format!("refresh_token={}", &letters[..20]),
+                "refresh_token=[redacted]".to_owned(),
+            ),
+            (
+                "auth-token: horse, sessionKey=horse, signing key: horse, encryption_key=horse"
+                    .to_owned(),
+                "auth-token: [redacted], sessionKey=[redacted], signing key: [redacted], encryption_key=[redacted]"
+                    .to_owned(),
+            ),
+            (
+                format!("token: QaZw-{}", &letters[4..]),
+                "token: [redacted]".to_owned(),
+            ),
+            (
+                "session 01JGK3Q8ZV5W7X9Y2B4D6F8H0M saved".to_owned(),
+                "session [redacted] saved".to_owned(),
+            ),
+            (
+                "Password:\nhunter2".to_owned(),
+                "Password:\n[redacted]".to_owned(),
+            ),
+            (
+                "Authorization: Basic dXNlcjpwYXNz".to_owned(),
+                "Authorization: Basic [redacted]".to_owned(),
+            ),
+            (
+                format!("Invalid token: Bearer {}", &letters[..20]),
+                "Invalid token: Bearer [redacted]".to_owned(),
+            ),
+            (
+                "sent Bearer abcdef0123456789 and `Basic dXNlcjpwYXNz`".to_owned(),
+                "sent Bearer [redacted] and `Basic [redacted]".to_owned(),
+            ),
+            (
                 format!("cannot load {key_file} here"),
                 format!(
                     "cannot load [redacted private key, {} chars] here",
@@ -3595,6 +3637,14 @@ mod tests {
             "Unknown key: additionalProperties".to_owned(),
             "What should be the primary key: id or uuid?".to_owned(),
             "Enter your API key:\n\nOpen the settings page".to_owned(),
+            "Set up a basic TypeScript project".to_owned(),
+            "a basic JavaScript example and a basic WebSocket server".to_owned(),
+            "Wrote a basic README.md".to_owned(),
+            "Basic setup_script.sh is done".to_owned(),
+            "Duplicate key: email".to_owned(),
+            "Unknown key: Content-Security-Policy-Report-Only".to_owned(),
+            format!("contract 0x{commit}"),
+            "built /nix/store/zxv7n1kq9w2m4r8p5s3d6f0ghjklabci-herdr-0.7.0/bin/herdr".to_owned(),
             format!("pushed {commit} with src/app/api/panes.rs, run {uuid}"),
         ];
         let kept = kept.map(|message| (message.clone(), message));
