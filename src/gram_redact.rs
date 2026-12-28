@@ -60,50 +60,71 @@ static URL_USERINFO_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"://(?:\[redacted [^\]]*\]|[^\s/@])+@").expect("static URL userinfo regex is valid")
 });
 
-/// Labels that always name a secret, unlike a bare "key" or "token".
-const SECRET_LABEL: &str = "(?:api|access|secret|private|auth|refresh|session|signing|encryption)[ _-]?(?:key|token)|secret|password";
+/// Labels that always name a secret, unlike a bare "key" or "token". Except for "API key",
+/// they must be written as one name: `refresh_token: …` labels a value, but an error reason
+/// can follow the same words in a sentence (`Failed to refresh token: invalid_grant`).
+const SECRET_LABEL: &str = "api[ _-]?(?:key|token)|(?:access|secret|private|auth|refresh|session|signing|encryption)[_-]?(?:key|token)|secret|password";
+
+/// A value without quotes. A credential that [`redact_credentials`] replaced can be a part
+/// of it. It does not start with a sign that [`labelled_value_re`] allows in front of it,
+/// or that sign alone could be taken for the value.
+const BARE_VALUE: &str = r#"(?:\[redacted (?:credential|private key), [0-9]+ chars\]|[^\s"'&,=>\\*_`])(?:\[redacted (?:credential|private key), [0-9]+ chars\]|[^\s"'&,])*"#;
 
 /// The value on the same line behind a [`SECRET_LABEL`] (`password=…`,
-/// `"api_key": "…"`, `API key provided: …`), of any length and form.
-static SECRET_LABEL_RE: LazyLock<Regex> = LazyLock::new(|| labelled_value_re(SECRET_LABEL, r" \t"));
+/// `"api_key": "…"`, `API key provided: …`), of any length and form. A value in quotes
+/// ends at the closing quote; the opening one is the group `double` or `single`.
+static SECRET_LABEL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    let value = format!(r#"(?P<double>")[^"\n]+|(?P<single>')[^'\n]+|{BARE_VALUE}"#);
+    labelled_value_re(SECRET_LABEL, r" \t", &value)
+});
 
 /// The value on a later line than its [`SECRET_LABEL`]. Ordinary text can follow there
 /// too (`Enter your API key:`, then `Open …`), so [`redact_agent_message`] hides only a
 /// value that mixes letters and digits.
 static SECRET_LABEL_ABOVE_RE: LazyLock<Regex> =
-    LazyLock::new(|| labelled_value_re(SECRET_LABEL, r"\s"));
+    LazyLock::new(|| labelled_value_re(SECRET_LABEL, r"\s", &value_or_link()));
 
-/// The value behind "authorization" or any label that ends in "key", "token", "secret"
-/// or "password". These also label ordinary text (`Duplicate key: email`), so
+/// The value behind "authorization", behind any label that ends in "key", "token", "secret"
+/// or "password", or behind a longer name that starts with a [`SECRET_LABEL`]
+/// (`SECRET_KEY_BASE`). These also label ordinary text (`Duplicate key: email`), so
 /// [`redact_agent_message`] hides only a value that [`looks_like_key`], or that
 /// [`looks_like_auth_value`] behind a scheme.
-static KEY_LABEL_RE: LazyLock<Regex> =
-    LazyLock::new(|| labelled_value_re("authorization|key|token|secret|password", r"\s"));
+static KEY_LABEL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    let label = format!("(?:{SECRET_LABEL})_[a-z0-9_]+|authorization|key|token|secret|password");
+    labelled_value_re(&label, r"\s", &value_or_link())
+});
 
-/// Matches a label, its separator and its value. `space` holds the characters of a regex
-/// class that may stand between them. The value is the group `value`; all in front of it,
-/// with an auth scheme if there is one (`X-Api-Key: Basic …`), is the group `shown`.
-fn labelled_value_re(label: &str, space: &str) -> Regex {
+/// The group `value` with the signs in front of it. A link is not a value: the match ends
+/// at its `://`, so that a label inside the link (`?key=…`) is still found.
+fn value_or_link() -> String {
+    format!(r#"[=>\\"'*_`\s]*(?:https?://|(?P<value>{BARE_VALUE}))"#)
+}
+
+/// Matches a label, its separator and `value`, with the quotes and Markdown signs around
+/// them (`**Password:** …`, `` `api_key` => … ``). `space` holds the characters of a regex
+/// class that may stand between them. All in front of `value`, with an auth scheme if there
+/// is one (`X-Api-Key: Basic …`), is the group `shown`.
+fn labelled_value_re(label: &str, space: &str, value: &str) -> Regex {
     Regex::new(&format!(
-        r#"(?i)(?P<shown>(?:{label})(?:[{space}]+provided)?[\\"']*[{space}]*[:=][\\"'{space}]*(?P<scheme>`?(?:bearer|basic)[{space}][\\"'{space}]*)?)(?P<value>(?:\[redacted [^\]]*\]|[^\s"'&,])+)"#
+        r#"(?i)(?P<shown>(?:{label})(?:[{space}]+provided)?[\\"'*_`]*[{space}]*[:=][=>\\*_`{space}]*(?P<scheme>["']*(?:bearer|basic)[{space}][=>\\*_`{space}]*)?)(?:{value})"#
     ))
     .expect("static labelled value regex is valid")
 }
 
-/// `Bearer …` and `Basic …` values. "basic" and "bearer" are also ordinary words
-/// (`a basic TypeScript project`), so without a label in front
-/// [`redact_agent_message`] hides only a value that [`looks_like_key`] or
-/// [`is_basic_login`].
+/// `Bearer …` and `Basic …` values. "basic" is also an ordinary word
+/// (`a basic TypeScript project`), so without a label in front [`redact_agent_message`]
+/// hides only a value that [`looks_like_key`] or [`is_basic_login`]. Behind "bearer", a
+/// value that [`looks_like_auth_value`] is enough.
 static AUTH_SCHEME_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?P<shown>(?i:\b(?:bearer|basic))\s["'\s]*)(?P<value>[^\s"'&,]{8,})"#)
+    Regex::new(r#"(?i:\b(?:(?P<bearer>bearer)|basic))\s["'\s]*(?P<value>[^\s"'&,]{8,})"#)
         .expect("static auth scheme regex is valid")
 });
 
 /// Text that no label marks but may be a key: base64url of a JSON object (a JWT), or
-/// a long unbroken run, which [`redact_agent_message`] checks further. A Nix store path
-/// matches up to its hash, so that [`is_hash`] can tell the hash from a key.
+/// a long unbroken run, which [`redact_agent_message`] checks further. The hash in a Nix
+/// store path is not a key, so it matches apart, as `nix_hash`.
 static UNLABELLED_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"/nix/store/[0-9a-z]{32}-|\beyJ[A-Za-z0-9_.-]{8,}|[A-Za-z0-9]{24,}")
+    Regex::new(r"(?P<nix_hash>/nix/store/[0-9a-z]{32}-)|\beyJ[A-Za-z0-9_.-]{8,}|[A-Za-z0-9]{24,}")
         .expect("static unlabelled key regex is valid")
 });
 
@@ -157,7 +178,7 @@ pub(crate) fn redact_credentials(text: &str) -> String {
 pub(crate) fn redact_agent_message(text: &str) -> String {
     let text = redact_credentials(text);
     let text = URL_USERINFO_RE.replace_all(&text, "://[redacted]@");
-    let text = SECRET_LABEL_RE.replace_all(&text, "${shown}[redacted]");
+    let text = SECRET_LABEL_RE.replace_all(&text, "${shown}${double}${single}[redacted]");
     let text = hide_values(&SECRET_LABEL_ABOVE_RE, &text, |found| {
         mixes_letters_and_digits(&found["value"])
     });
@@ -166,12 +187,17 @@ pub(crate) fn redact_agent_message(text: &str) -> String {
             || (found.name("scheme").is_some() && looks_like_auth_value(&found["value"]))
     });
     let text = hide_values(&AUTH_SCHEME_RE, &text, |found| {
-        looks_like_key(&found["value"]) || is_basic_login(&found["value"])
+        let value = &found["value"];
+        looks_like_key(value)
+            || is_basic_login(value)
+            || (found.name("bearer").is_some() && looks_like_auth_value(value))
     });
     UNLABELLED_KEY_RE
         .replace_all(&text, |found: &Captures| {
             let run = &found[0];
-            if run.starts_with("eyJ") || (mixes_letters_and_digits(run) && !is_hash(run)) {
+            if found.name("nix_hash").is_none()
+                && (run.starts_with("eyJ") || (mixes_letters_and_digits(run) && !is_hash(run)))
+            {
                 "[redacted]".to_owned()
             } else {
                 run.to_owned()
@@ -180,14 +206,18 @@ pub(crate) fn redact_agent_message(text: &str) -> String {
         .into_owned()
 }
 
-/// Hides the group `value` of each match of `labelled` for which `is_secret` holds.
+/// Hides the group `value`, the end of each match of `labelled`, where there is one and
+/// `is_secret` holds.
 fn hide_values(labelled: &Regex, text: &str, is_secret: impl Fn(&Captures) -> bool) -> String {
     labelled
         .replace_all(text, |found: &Captures| {
-            if is_secret(found) {
-                format!("{}[redacted]", &found["shown"])
-            } else {
-                found[0].to_owned()
+            let matched = &found[0];
+            match found.name("value") {
+                Some(value) if is_secret(found) => {
+                    let shown = &matched[..matched.len() - value.len()];
+                    format!("{shown}[redacted]")
+                }
+                _ => matched.to_owned(),
             }
         })
         .into_owned()
@@ -203,7 +233,7 @@ fn looks_like_key(value: &str) -> bool {
                 .any(|run| run.len() >= 24 && run.chars().all(|c| c.is_ascii_alphanumeric())))
 }
 
-/// Whether the value behind a labelled scheme is a credential and not a word
+/// Whether the value behind "bearer" or a labelled scheme is a credential and not a word
 /// (`Authorization: Bearer undefined`): it has a digit, a base64 sign or a capital past
 /// its first letter.
 fn looks_like_auth_value(value: &str) -> bool {
@@ -226,12 +256,10 @@ fn mixes_letters_and_digits(run: &str) -> bool {
     run.contains(|c: char| c.is_ascii_alphabetic()) && run.contains(|c: char| c.is_ascii_digit())
 }
 
-/// A hash as commonly written: hex in one case, hex behind `0x`, or in a Nix store path.
+/// A hash as commonly written: hex in one case or behind `0x`.
 fn is_hash(run: &str) -> bool {
-    run.starts_with("/nix/store/")
-        || run
-            .strip_prefix("0x")
-            .is_some_and(|digits| digits.chars().all(|c| c.is_ascii_hexdigit()))
+    run.strip_prefix("0x")
+        .is_some_and(|digits| digits.chars().all(|c| c.is_ascii_hexdigit()))
         || run.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f'))
         || run.chars().all(|c| matches!(c, '0'..='9' | 'A'..='F'))
 }

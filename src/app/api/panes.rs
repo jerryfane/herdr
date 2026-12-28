@@ -3658,7 +3658,7 @@ mod tests {
                 "refresh_token=[redacted]".to_owned(),
             ),
             (
-                "auth-token: horse, sessionKey=horse, signing key: horse, encryption_key=horse"
+                "auth-token: horse, sessionKey=horse, signing key: abc-def-123, encryption_key=horse"
                     .to_owned(),
                 "auth-token: [redacted], sessionKey=[redacted], signing key: [redacted], encryption_key=[redacted]"
                     .to_owned(),
@@ -3688,6 +3688,58 @@ mod tests {
                 "sent Bearer [redacted] and `Basic [redacted]".to_owned(),
             ),
             (
+                "**Password:** hunter2".to_owned(),
+                "**Password:** [redacted]".to_owned(),
+            ),
+            (
+                "**Password:**\nhunter2".to_owned(),
+                "**Password:**\n[redacted]".to_owned(),
+            ),
+            (
+                "**API key**: abc-def-123".to_owned(),
+                "**API key**: [redacted]".to_owned(),
+            ),
+            (
+                "`API_KEY`: `abc-def-123`".to_owned(),
+                "`API_KEY`: `[redacted]".to_owned(),
+            ),
+            (
+                r#"password := "hunter2""#.to_owned(),
+                r#"password := "[redacted]""#.to_owned(),
+            ),
+            (
+                r#"secret => "hunter2""#.to_owned(),
+                r#"secret => "[redacted]""#.to_owned(),
+            ),
+            (
+                r#"SECRET_KEY = "correct horse battery", retry"#.to_owned(),
+                r#"SECRET_KEY = "[redacted]", retry"#.to_owned(),
+            ),
+            (
+                "password: 'correct horse battery'".to_owned(),
+                "password: '[redacted]'".to_owned(),
+            ),
+            (
+                format!("SECRET_KEY_BASE={commit}"),
+                "SECRET_KEY_BASE=[redacted]".to_owned(),
+            ),
+            (
+                format!("sent Bearer {}", &letters[..20]),
+                "sent Bearer [redacted]".to_owned(),
+            ),
+            (
+                format!("**Authorization:** Bearer {}", &letters[..10]),
+                "**Authorization:** Bearer [redacted]".to_owned(),
+            ),
+            (
+                format!("Invalid token:\nAuthorization: Bearer {}", &letters[..10]),
+                "Invalid token:\nAuthorization: Bearer [redacted]".to_owned(),
+            ),
+            (
+                "authorization: https://docs.test/a?key=abc-def-123".to_owned(),
+                "authorization: https://docs.test/a?key=[redacted]".to_owned(),
+            ),
+            (
                 format!("cannot load {key_file} here"),
                 format!(
                     "cannot load [redacted private key, {} chars] here",
@@ -3709,6 +3761,13 @@ mod tests {
             "Basic setup_script.sh is done".to_owned(),
             "Duplicate key: email".to_owned(),
             "Unknown key: Content-Security-Policy-Report-Only".to_owned(),
+            "Failed to refresh token: 401 Unauthorized: Your refresh token has already been used"
+                .to_owned(),
+            "Failed to refresh token: invalid_grant".to_owned(),
+            "Failed to refresh access token: invalid_grant".to_owned(),
+            "Failed to load private key: No such file or directory".to_owned(),
+            "authorization: https://github.com/systemd/systemd/blob/v252/src/core/service.c#L4103-L4104"
+                .to_owned(),
             format!("contract 0x{commit}"),
             "built /nix/store/zxv7n1kq9w2m4r8p5s3d6f0ghjklabci-herdr-0.7.0/bin/herdr".to_owned(),
             format!("pushed {commit} with src/app/api/panes.rs, run {uuid}"),
