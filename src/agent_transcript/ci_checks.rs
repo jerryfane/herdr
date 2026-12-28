@@ -1890,13 +1890,29 @@ impl ConfirmedMergedFailure {
 /// ended, see `PrSlotState::note_checks_ended`.
 #[derive(Debug, Clone)]
 struct ChecksEnded {
-    sha: String,
+    sha: Box<str>,
     /// GitHub's end time of the newest check. Only ever compared with another
     /// of GitHub's times, never with the local clock, which can be wrong.
     newest_ms: Option<u64>,
     /// Shows a draft marked ready on GitHub's page, which no mention tells.
     pr_state: Option<PrState>,
-    grace_ends: Instant,
+    timer: ChecksTimer,
+}
+
+/// Only after the grace window has elapsed can an old failure await its one
+/// extra poll. A background observation does not start the reader's clock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChecksTimer {
+    Grace(Instant),
+    AwaitingOpen,
+    Opened(Instant),
+    Elapsed,
+}
+
+impl ChecksEnded {
+    fn grace_elapsed(&self, now: Instant) -> bool {
+        !matches!(self.timer, ChecksTimer::Grace(ends) if ends > now)
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1905,8 +1921,11 @@ struct PrSlotState {
     check_runs: CommitEndpointCache<CheckRunsPayload>,
     commit_statuses: CommitEndpointCache<CommitStatusesPayload>,
     combined: Option<CombinedSnapshot>,
-    hint_sha: Option<String>,
+    hint_sha: Option<Box<str>>,
     checks_ended: Option<ChecksEnded>,
+    /// A head gets ordinary grace polls or one catch-up poll. A retry or
+    /// mention while the first old failure settles spends neither.
+    catch_up_spent: bool,
     /// Durable aggregate failure proof for a permanently merged PR: set for
     /// `head_sha` ONLY when `pr_meta` confirms `PrState::Merged` on
     /// `head_sha` AND at least one independently confirmed source proves
@@ -2104,17 +2123,32 @@ impl PrSlotState {
         let meta = self.pr_meta.data.as_ref();
         let pr_state = meta.map(|m| m.state);
         if self.checks_ended.as_ref().is_none_or(|ended| {
-            ended.sha != sha || ended.newest_ms != newest_ms || ended.pr_state != pr_state
+            ended.sha.as_ref() != sha || ended.newest_ms != newest_ms || ended.pr_state != pr_state
         }) {
             let changed_ms = newest_ms.max(meta.and_then(|m| m.updated_ms));
             let age_ms = github_ms
                 .zip(changed_ms)
                 .map_or(0, |(github, changed)| github.saturating_sub(changed));
+            let remaining = LATE_CHECK_GRACE.saturating_sub(Duration::from_millis(age_ms));
+            // An already old failure gets no live grace polls, even if it
+            // took several attempts to read it successfully.
+            let timer = if !self.catch_up_spent
+                && remaining.is_zero()
+                && self
+                    .combined
+                    .as_ref()
+                    .is_some_and(|c| c.snapshot.status == TranscriptCiCheckStatus::Failed)
+            {
+                ChecksTimer::AwaitingOpen
+            } else {
+                self.catch_up_spent = true;
+                ChecksTimer::Grace(now + remaining)
+            };
             self.checks_ended = Some(ChecksEnded {
-                sha: sha.to_owned(),
+                sha: sha.into(),
                 newest_ms,
                 pr_state,
-                grace_ends: now + LATE_CHECK_GRACE.saturating_sub(Duration::from_millis(age_ms)),
+                timer,
             });
         }
     }
@@ -2457,7 +2491,7 @@ impl CheckSlot {
     fn new(key: &CheckKey, mention: &Mention, now: Instant) -> Self {
         let kind = match key {
             CheckKey::PullRequest { .. } => SlotKind::PullRequest(PrSlotState {
-                hint_sha: mention.head_sha.clone(),
+                hint_sha: mention.head_sha.as_deref().map(Into::into),
                 ..PrSlotState::default()
             }),
             CheckKey::WorkflowRun { .. } => SlotKind::WorkflowRun {
@@ -2687,15 +2721,25 @@ impl CheckSlot {
     }
 
     fn due_with_interval(&self, now: Instant, min_interval: Duration) -> bool {
-        !self.fetching
-            && !self.finished
-            && (self.needs_open_jobs(now)
-                || self.attempted.is_none_or(|at| {
-                    let visible_due =
-                        self.visible_wanted && now.duration_since(self.wanted) < WANTED_FOR;
-                    (visible_due || self.hidden_revalidation_due)
-                        && now.duration_since(at) >= self.refresh_interval().max(min_interval)
-                }))
+        if self.fetching {
+            return false;
+        }
+        if self.finished {
+            return self.visible_wanted
+                && self.has_recent_open(now)
+                && matches!(&self.kind, SlotKind::PullRequest(pr)
+                if pr.checks_ended.as_ref().is_some_and(|ended| {
+                    matches!(ended.timer, ChecksTimer::Opened(at)
+                        if now.duration_since(at) >= LATE_CHECK_GRACE.max(min_interval))
+                }));
+        }
+        self.needs_open_jobs(now)
+            || self.attempted.is_none_or(|at| {
+                let visible_due =
+                    self.visible_wanted && now.duration_since(self.wanted) < WANTED_FOR;
+                (visible_due || self.hidden_revalidation_due)
+                    && now.duration_since(at) >= self.refresh_interval().max(min_interval)
+            })
     }
 
     fn held(&mut self, now: Instant, stale_after: Duration) -> Held {
@@ -2744,10 +2788,12 @@ impl CheckSlot {
         if let SlotKind::PullRequest(pr) = &mut self.kind {
             let known_sha = pr.resolve_head_sha().and_then(PrHeadSha::observed);
             let new_sha = mention.head_sha.as_ref().is_some_and(|sha| {
-                known_sha != Some(sha.as_str()) && pr.hint_sha.as_ref() != Some(sha)
+                known_sha != Some(sha.as_str()) && pr.hint_sha.as_deref() != Some(sha.as_str())
             });
-            if let Some(sha) = &mention.head_sha {
-                pr.hint_sha = Some(sha.clone());
+            if let Some(sha) = mention.head_sha.as_deref() {
+                if pr.hint_sha.as_deref() != Some(sha) {
+                    pr.hint_sha = Some(sha.into());
+                }
             }
             let polling_ends = self.finished || self.fetching || pr.checks_ended.is_some();
             let named_again = newer_mention && polling_ends;
@@ -3995,6 +4041,13 @@ impl CiPoller {
             if let Some(open_seq) = page_open_seq {
                 slot.opened_at = Some(now);
                 slot.opened_seq = open_seq;
+                if let SlotKind::PullRequest(pr) = &mut slot.kind {
+                    if let Some(ended) = &mut pr.checks_ended {
+                        if ended.timer == ChecksTimer::AwaitingOpen {
+                            ended.timer = ChecksTimer::Opened(now);
+                        }
+                    }
+                }
             }
             kept += 1;
             if snapshot {
@@ -4817,11 +4870,17 @@ impl CiPoller {
         // A PR named again may have changed in a way no poll saw, such as closed
         // and reopened. The wait for late checks starts over, and still counts
         // from GitHub's times, so a PR untouched for long settles in this poll.
-        if slot.force_meta_refresh {
-            pr.checks_ended = None;
-        }
-
         let start_now = self.clock.now();
+        if slot.force_meta_refresh && pr.catch_up_spent {
+            pr.checks_ended = None;
+        } else if let Some(ended) = &mut pr.checks_ended {
+            // Only a finished slot was scheduled for its extra poll. A
+            // settling read can run earlier, while this timer is ticking.
+            if slot.finished && matches!(ended.timer, ChecksTimer::Opened(_)) {
+                pr.catch_up_spent = true;
+                ended.timer = ChecksTimer::Elapsed;
+            }
+        }
         let stale_after = stale_after_for_interval(slot.poll_interval);
         // The poll that settles an open PR reads its head first, so a push
         // since the last metadata read is never missed.
@@ -4830,7 +4889,7 @@ impl CiPoller {
             || pr
                 .checks_ended
                 .as_ref()
-                .is_some_and(|ended| ended.grace_ends <= start_now)
+                .is_some_and(|ended| ended.grace_elapsed(start_now))
             || pr.current_closure() == Some(PrState::Closed)
             || pr
                 .pr_meta
@@ -4884,6 +4943,7 @@ impl CiPoller {
                                     pr.commit_statuses.clear();
                                     pr.combined = None;
                                     pr.confirmed_merged_failure = None;
+                                    pr.catch_up_spent = false;
                                     slot.confirmed = None;
                                     slot.fetched_ms = None;
                                     slot.last_confirmed_inactive = false;
@@ -4921,6 +4981,7 @@ impl CiPoller {
                             pr.commit_statuses.clear();
                             pr.combined = None;
                             pr.confirmed_merged_failure = None;
+                            pr.catch_up_spent = false;
                             slot.confirmed = None;
                             slot.finished = true;
                             slot.last_confirmed_inactive = false;
@@ -4986,7 +5047,7 @@ impl CiPoller {
         }
 
         let head_sha = pr.resolve_head_sha().and_then(|resolved| match resolved {
-            PrHeadSha::ConfirmedMeta(sha) | PrHeadSha::Hint(sha) => Some(sha.to_owned()),
+            PrHeadSha::ConfirmedMeta(sha) | PrHeadSha::Hint(sha) => Some(Box::<str>::from(sha)),
             PrHeadSha::CachedEndpoint(_) => pr.hint_sha.clone(),
         });
 
@@ -5132,7 +5193,7 @@ impl CiPoller {
                 && pr
                     .checks_ended
                     .as_ref()
-                    .is_some_and(|ended| ended.grace_ends <= eval_now);
+                    .is_some_and(|ended| ended.grace_elapsed(eval_now));
 
             // Record durable merged failure whenever PR metadata confirms
             // `Merged` on `sha` and at least one independently confirmed source
@@ -6702,8 +6763,9 @@ pub(super) fn seed_finished_pr_for_test(
                 includes_commit_statuses: true,
                 settled_for: Some(PrState::Merged),
             }),
-            hint_sha: Some("deadbeef1234".to_owned()),
+            hint_sha: Some("deadbeef1234".into()),
             checks_ended: None,
+            catch_up_spent: true,
             confirmed_merged_failure: None,
         }),
         finished: true,
@@ -7427,6 +7489,109 @@ mod tests {
             let settled_calls = calls.load(Ordering::SeqCst);
             clock.advance(Duration::from_secs(25));
             assert_eq!(read(), TranscriptCiCheckStatus::Passed);
+            assert_eq!(calls.load(Ordering::SeqCst), settled_calls);
+        }
+    }
+
+    #[test]
+    fn an_old_failure_restarted_after_first_view_shows_the_rerun() {
+        const START_MS: u64 = 1_765_000_000_000;
+        for (rerun, background, first_error, mentioned_again) in [
+            (true, true, None, false),
+            (true, true, None, true),
+            (true, false, None, false),
+            (false, false, None, false),
+            (true, false, Some("/pulls/1"), false),
+            (true, false, Some("/check-runs"), false),
+            (true, false, Some("/status"), false),
+        ] {
+            let clock = FakeClock::new(START_MS);
+            let delay = if background {
+                90
+            } else if first_error.is_some() {
+                30
+            } else {
+                0
+            };
+            let github = clock.clone();
+            let (client, calls, _, _) = MockGitHub::build(move |path, _, _| {
+                let now = github.unix_ms();
+                if now == START_MS && first_error.is_some_and(|endpoint| path.contains(endpoint)) {
+                    return Err(HttpError::Transient("offline".into()));
+                }
+                let mut response = if path == "/repos/o/r/pulls/1" {
+                    let mut pr = pr_body("Open PR", "open", false, "aaaa1111");
+                    pr["updated_at"] = json!("2025-12-06T05:30:00Z");
+                    ok_json("\"p\"", 4900, pr)
+                } else if path.ends_with("/status") {
+                    ok_json("\"s\"", 4900, json!({"state": "success", "statuses": []}))
+                } else {
+                    let run = match ((now - START_MS) / 1000).saturating_sub(delay) {
+                        35..90 if rerun => json!({"id": 2, "name": "ci", "status": "in_progress"}),
+                        90.. if rerun => {
+                            json!({"id": 2, "name": "ci", "status": "completed", "conclusion": "success", "completed_at": "2025-12-06T05:48:10Z"})
+                        }
+                        _ => {
+                            json!({"id": 1, "name": "ci", "status": "completed", "conclusion": "failure", "completed_at": "2025-12-06T05:36:40Z"})
+                        }
+                    };
+                    ok_json("\"c\"", 4900, json!({"check_runs": [run]}))
+                }?;
+                response.date_ms = Some(now);
+                Ok(response)
+            });
+            let poller = Arc::new(CiPoller::new(client, clock.clone(), false));
+            let mut mentions = pr_mentions(1);
+            if first_error.is_some() {
+                let _ = poller.select_and_build(mentions.clone(), Some(0), START_MS + 1000);
+                clock.advance(Duration::from_secs(delay));
+            }
+            if background {
+                let background_read = |mentions| {
+                    let (checks, _) =
+                        poller.select_tallied_background(mentions, Some(0), START_MS + 1000);
+                    assert_eq!(checks[0].status, TranscriptCiCheckStatus::Failed);
+                };
+                background_read(mentions.clone());
+                if mentioned_again {
+                    clock.advance(Duration::from_secs(40));
+                    mentions[0].updated_ms += 1000;
+                    background_read(mentions.clone());
+                    clock.advance(Duration::from_secs(delay - 40));
+                } else {
+                    clock.advance(Duration::from_secs(delay));
+                }
+            }
+            let read =
+                || poller.select_and_build(mentions.clone(), Some(0), START_MS + 1000)[0].status;
+            let before_open = calls.load(Ordering::SeqCst);
+            assert_eq!(read(), TranscriptCiCheckStatus::Failed);
+            if background {
+                assert_eq!(
+                    calls.load(Ordering::SeqCst),
+                    before_open,
+                    "rechecked on open"
+                );
+            }
+            clock.advance(Duration::from_secs(30));
+            assert_eq!(read(), TranscriptCiCheckStatus::Failed);
+            clock.advance(Duration::from_secs(30));
+            let result = if rerun {
+                assert_eq!(read(), TranscriptCiCheckStatus::Running);
+                for _ in 0..3 {
+                    clock.advance(Duration::from_secs(30));
+                    assert_eq!(read(), TranscriptCiCheckStatus::Passed);
+                }
+                TranscriptCiCheckStatus::Passed
+            } else {
+                assert_eq!(read(), TranscriptCiCheckStatus::Failed);
+                TranscriptCiCheckStatus::Failed
+            };
+            let settled_calls = calls.load(Ordering::SeqCst);
+            for _ in 0..4 {
+                clock.advance(Duration::from_secs(30));
+                assert_eq!(read(), result);
+            }
             assert_eq!(calls.load(Ordering::SeqCst), settled_calls);
         }
     }

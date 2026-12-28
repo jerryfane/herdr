@@ -128,15 +128,13 @@ pub(crate) fn extract_local_image_paths(markdown: &str) -> Vec<PathBuf> {
 
     let mut blocks = Blocks::default();
     // Where the block of text that is being read ends: a paragraph, a heading or
-    // an HTML block. A code span, a picture or a comment never leaves it, so all
-    // of the state below is about that block.
+    // an HTML block. Inline Markdown lookahead never leaves that block.
     let mut text_end = 0;
     // An HTML block holds tags and comments, but no Markdown (CommonMark §4.6).
     let mut in_html = false;
     // Bit `k` (1..=63) set means no closing run of `k` backticks exists in it.
     let mut missing_tick_runs: u64 = 0;
     let mut missing_long_ticks: Vec<usize> = Vec::new();
-    let mut missing_comment_end = false;
     let mut cursors = ScanCursors::default();
 
     while i < len {
@@ -149,11 +147,14 @@ pub(crate) fn extract_local_image_paths(markdown: &str) -> Vec<PathBuf> {
             in_html = kind == BlockKind::Html;
             missing_tick_runs = 0;
             missing_long_ticks.clear();
-            missing_comment_end = false;
             cursors = ScanCursors::default();
         }
 
         let text = &markdown[..text_end];
+        if let Some(next) = blocks.skip_html_text(bytes, text_end, i, in_html, false) {
+            i = next;
+            continue;
+        }
         match bytes[i] {
             b'`' if !in_html => {
                 let run_len = count_byte_run(bytes, i, b'`');
@@ -191,23 +192,6 @@ pub(crate) fn extract_local_image_paths(markdown: &str) -> Vec<PathBuf> {
                 i += 1;
             }
             b'<' if in_html || !is_escaped(bytes, i) => {
-                if bytes[i..].starts_with(b"<!--") {
-                    if !missing_comment_end {
-                        // `<!-->` is a whole comment.
-                        if let Some(rel) = find_subslice(&text.as_bytes()[i + 2..], b"-->") {
-                            i = i + 2 + rel + 3;
-                            continue;
-                        }
-                        if in_html {
-                            // The rest of the HTML block is in the comment.
-                            i = text_end;
-                            continue;
-                        }
-                        missing_comment_end = true;
-                    }
-                    i += 4;
-                    continue;
-                }
                 if is_img_tag_start(&bytes[i..]) {
                     if let HtmlImgParse::Found { src, next } =
                         parse_html_img_tag(text, i, &mut cursors)
@@ -568,7 +552,7 @@ fn contains_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> bool {
         .any(|w| w.eq_ignore_ascii_case(needle))
 }
 
-pub(super) fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || haystack.len() < needle.len() {
         return None;
     }
@@ -577,17 +561,17 @@ pub(super) fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 
 fn next_line_end(bytes: &[u8], start: usize) -> usize {
     let mut i = start;
-    while i < bytes.len() && bytes[i] != b'\n' {
+    while i < bytes.len() && !matches!(bytes[i], b'\r' | b'\n') {
         i += 1;
     }
     i
 }
 
 fn advance_past_newline(bytes: &[u8], line_end: usize) -> usize {
-    if line_end < bytes.len() && bytes[line_end] == b'\n' {
-        line_end + 1
-    } else {
-        line_end
+    match &bytes[line_end..] {
+        [b'\r', b'\n', ..] => line_end + 2,
+        [] => line_end,
+        _ => line_end + 1,
     }
 }
 
@@ -620,8 +604,11 @@ pub(super) fn count_byte_run(bytes: &[u8], start: usize, needle: u8) -> usize {
     n
 }
 
-fn strip_trailing_cr(line: &[u8]) -> &[u8] {
-    line.strip_suffix(b"\r").unwrap_or(line)
+fn skip_blanks(mut line: &[u8]) -> &[u8] {
+    while let [b' ' | b'\t', rest @ ..] = line {
+        line = rest;
+    }
+    line
 }
 
 /// The column where the text of `line` starts when `line` itself starts at
@@ -706,6 +693,10 @@ pub(super) struct Blocks {
     /// Whether the innermost one is an item without any content so far. A blank
     /// line ends it (CommonMark §5.2).
     empty_item: bool,
+    /// Raw HTML can outlive a blank line that ends a Markdown HTML block.
+    html_text_end: usize,
+    /// Don't rescan a paragraph or reply for a delimiter known to be absent.
+    missing_through: [usize; HtmlText::COUNT],
 }
 
 impl Blocks {
@@ -715,7 +706,7 @@ impl Blocks {
     pub(super) fn enter(&mut self, bytes: &[u8], start: usize, end: &mut usize) -> BlockKind {
         let line_end = next_line_end(bytes, start);
         *end = advance_past_newline(bytes, line_end);
-        let line = strip_trailing_cr(&bytes[start..line_end]);
+        let line = &bytes[start..line_end];
         let (mut line, depth) = Line::enter(line, &self.open);
         let inside = depth == self.open.depth();
         let after_paragraph = std::mem::take(&mut self.in_paragraph) && inside;
@@ -724,6 +715,7 @@ impl Blocks {
         if !inside {
             self.open.close_to(depth);
             self.fence = None;
+            self.html_text_end = 0;
         }
         if line.text.is_empty() {
             if after_empty_item {
@@ -760,6 +752,13 @@ impl Blocks {
         };
         self.in_paragraph = html.is_none() && !is_heading_or_break(line.text);
         *end = find_text_end(bytes, line_end, |next| {
+            // A blank line is inside every list item but no unmarked
+            // quote. No list stack search is needed, even in a deep list.
+            if let Some(html) = &mut html {
+                if skip_blanks(next).is_empty() {
+                    return self.open.quotes == 0 && html.goes_on(b"");
+                }
+            }
             let (next, depth) = Line::enter(next, &self.open);
             let inside = depth == self.open.depth();
             match &mut html {
@@ -769,6 +768,195 @@ impl Blocks {
         });
         kind
     }
+
+    fn skip_raw_text(
+        &mut self,
+        search: &[u8],
+        block_end: usize,
+        start: usize,
+        open: HtmlText,
+        in_html: bool,
+    ) -> usize {
+        let missing = &mut self.missing_through[open.slot()];
+        if *missing < search.len() {
+            if let Some(len) = open.end(&search[start..]) {
+                self.html_text_end = start + len;
+                return self.html_text_end.min(block_end);
+            }
+            *missing = search.len();
+        }
+        // An unmatched opener in prose is literal. Raw text in an HTML
+        // block cannot extend past that block without a closing delimiter.
+        if in_html {
+            block_end
+        } else {
+            start
+        }
+    }
+
+    /// Skip non-element HTML text in both picture and file extraction. Only
+    /// raw HTML blocks can open a span that continues beyond this paragraph.
+    pub(super) fn skip_html_text(
+        &mut self,
+        reply: &[u8],
+        block_end: usize,
+        i: usize,
+        in_html: bool,
+        include_links: bool,
+    ) -> Option<usize> {
+        if i < self.html_text_end {
+            return Some(self.html_text_end.min(block_end));
+        }
+        let text = &reply[..block_end];
+        if text[i] != b'<' || (!in_html && is_escaped(text, i)) {
+            return None;
+        }
+        let rest = &text[i..];
+        let search = if in_html { reply } else { text };
+        if rest.starts_with(b"<!--") {
+            // `<!-->` is a whole comment.
+            return Some(self.skip_raw_text(search, block_end, i + 2, HtmlText::Comment, in_html));
+        }
+        if rest.starts_with(b"<?") {
+            return Some(self.skip_raw_text(
+                search,
+                block_end,
+                i + 2,
+                HtmlText::Instruction,
+                in_html,
+            ));
+        }
+        if rest.starts_with(b"<![CDATA[") {
+            return Some(self.skip_raw_text(search, block_end, i + 9, HtmlText::Cdata, in_html));
+        }
+        if !rest.get(1).is_some_and(u8::is_ascii_alphabetic) {
+            return None;
+        }
+        // Only the file extractor needs the destination of a URI autolink.
+        if let Some(len) = uri_autolink(rest) {
+            return (!include_links).then_some(i + len);
+        }
+        let Some(len) = html_tag_len(rest) else {
+            return Some(i + 1);
+        };
+        let name_end = 1 + rest[1..len]
+            .iter()
+            .position(|b| b.is_ascii_whitespace() || matches!(b, b'/' | b'>'))?;
+        let name = &rest[1..name_end];
+        if name.eq_ignore_ascii_case(b"img") || (include_links && name.eq_ignore_ascii_case(b"a")) {
+            return None;
+        }
+        if !rest[..len].ends_with(b"/>") {
+            if let Some(index) = RAW_TEXT_TAGS
+                .iter()
+                .position(|tag| name.eq_ignore_ascii_case(tag))
+            {
+                return Some(self.skip_raw_text(
+                    search,
+                    block_end,
+                    i + len,
+                    HtmlText::Element(index),
+                    in_html,
+                ));
+            }
+        }
+        Some(i + len)
+    }
+}
+
+// Unlike <pre>, these elements hold text, not child tags.
+const RAW_TEXT_TAGS: &[&[u8]] = &[
+    b"script",
+    b"style",
+    b"textarea",
+    b"title",
+    b"iframe",
+    b"xmp",
+    b"noembed",
+    b"noframes",
+];
+
+/// CommonMark URI autolinks can contain quotes, but not spaces or angle brackets.
+pub(super) fn uri_autolink(rest: &[u8]) -> Option<usize> {
+    static URI: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?-u)^<[a-zA-Z][a-zA-Z0-9+.-]{1,31}:[^\x00-\x20<>]*>")
+            .expect("static URI autolink regex is valid")
+    });
+    URI.find(rest).map(|link| link.end())
+}
+
+pub(super) fn html_tag_len(rest: &[u8]) -> Option<usize> {
+    HTML_TAG_RE
+        .find(&rest[..rest.len().min(MAX_HTML_TAG_BYTES)])
+        .map(|tag| tag.end())
+}
+
+enum HtmlText {
+    Comment,
+    Instruction,
+    Cdata,
+    Element(usize),
+}
+
+impl HtmlText {
+    const COUNT: usize = 3 + RAW_TEXT_TAGS.len();
+
+    fn slot(&self) -> usize {
+        match self {
+            Self::Comment => 0,
+            Self::Instruction => 1,
+            Self::Cdata => 2,
+            Self::Element(index) => 3 + index,
+        }
+    }
+
+    fn end(&self, bytes: &[u8]) -> Option<usize> {
+        let delimited = |end: &[u8]| find_subslice(bytes, end).map(|pos| pos + end.len());
+        match self {
+            Self::Comment => delimited(b"-->"),
+            Self::Instruction => delimited(b"?>"),
+            Self::Cdata => delimited(b"]]>"),
+            Self::Element(index) => {
+                let name = RAW_TEXT_TAGS[*index];
+                let mut offset = 0;
+                while let Some(pos) = find_subslice(&bytes[offset..], b"</") {
+                    offset += pos + 2;
+                    let rest = &bytes[offset..];
+                    if rest.len() > name.len()
+                        && rest[..name.len()].eq_ignore_ascii_case(name)
+                        && (rest[name.len()].is_ascii_whitespace()
+                            || matches!(rest[name.len()], b'>' | b'/'))
+                    {
+                        if let Some(end) = tag_end(rest, name.len()) {
+                            return Some(offset + end);
+                        }
+                    }
+                }
+                None
+            }
+        }
+    }
+}
+
+/// Find the closing `>` without treating quoted attribute values as markup.
+fn tag_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut quote = None;
+    for (pos, &b) in bytes
+        .iter()
+        .take(MAX_HTML_TAG_BYTES)
+        .enumerate()
+        .skip(start)
+    {
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if matches!(b, b'\'' | b'"') => quote = Some(b),
+            None if b == b'>' => return Some(pos + 1),
+            None if b == b'<' => return None,
+            None => {}
+        }
+    }
+    None
 }
 
 /// What is left of a line inside of its quotes and list items.
@@ -786,7 +974,7 @@ impl<'a> Line<'a> {
     fn enter(line: &'a [u8], open: &Containers) -> (Self, (usize, usize)) {
         let mut line = Self {
             col: 0,
-            text: line.trim_ascii_start(),
+            text: skip_blanks(line),
             text_col: text_column(line, 0),
         };
         let (mut quotes, mut items) = (0, 0);
@@ -824,7 +1012,7 @@ impl<'a> Line<'a> {
         let rest = &self.text[len..];
         self.col = self.text_col + len;
         self.text_col = text_column(rest, self.col);
-        self.text = rest.trim_ascii_start();
+        self.text = skip_blanks(rest);
     }
 
     /// Moves past a `>` and the one blank that belongs to it.
@@ -903,7 +1091,7 @@ fn item_interrupts_paragraph(text: &[u8], marker_len: usize) -> bool {
     let from_one = number
         .strip_suffix(b"1")
         .is_some_and(|zeros| zeros.iter().all(|&b| b == b'0'));
-    (number.is_empty() || from_one) && !text[marker_len..].trim_ascii_start().is_empty()
+    (number.is_empty() || from_one) && !skip_blanks(&text[marker_len..]).is_empty()
 }
 
 /// Whether `text`, right after paragraph text, makes a heading of it (`===`).
@@ -963,19 +1151,18 @@ static HTML_BLOCK_TAG_RE: LazyLock<Regex> = LazyLock::new(|| {
     .expect("static HTML block tag regex is valid")
 });
 
-/// A line with one whole tag of any other name and nothing else, which starts
-/// an HTML block except right after paragraph text (start condition 7).
-static HTML_TAG_LINE_RE: LazyLock<Regex> = LazyLock::new(|| {
+/// A complete tag, shared by inline parsing and HTML block start condition 7.
+static HTML_TAG_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r#"(?xi-u)^<(?:
-            /[a-z][a-z0-9-]*[\x20\t]*
+            /[a-z][a-z0-9-]*[\x20\t\r\n]*
             |[a-z][a-z0-9-]*
-             (?:[\x20\t]+[a-z_:][a-z0-9_.:-]*
-                (?:[\x20\t]*=[\x20\t]*(?:[^\x20\t"'=<>`]+|'[^']*'|"[^"]*"))?)*
-             [\x20\t]*/?
-        )>[\x20\t]*$"#,
+             (?:[\x20\t\r\n]+[a-z_:][a-z0-9_.:-]*
+                (?:[\x20\t\r\n]*=[\x20\t\r\n]*(?:[^\x20\t\r\n"'=<>`]+|'[^']*'|"[^"]*"))?)*
+             [\x20\t\r\n]*/?
+        )>"#,
     )
-    .expect("static HTML tag line regex is valid")
+    .expect("static HTML tag regex is valid")
 });
 
 /// An open HTML block.
@@ -990,6 +1177,8 @@ enum HtmlBlock {
 }
 
 impl HtmlBlock {
+    const RAW_TAGS: [&'static [u8]; 4] = [b"<pre", b"<script", b"<style", b"<textarea"];
+
     /// The HTML block that `text` starts when no paragraph is open.
     fn start(text: &[u8]) -> Option<Self> {
         if text.first() != Some(&b'<') {
@@ -999,8 +1188,18 @@ impl HtmlBlock {
             let ended = contains_any(text, ends);
             return Some(Self::ToEnd { ends, ended });
         }
-        (HTML_BLOCK_TAG_RE.is_match(text) || HTML_TAG_LINE_RE.is_match(text))
-            .then_some(Self::ToBlankLine)
+        // Type 7 excludes these opening names even with an immediate
+        // `/>` (the spelling that does not already match type 1).
+        if Self::RAW_TAGS.iter().any(|tag| {
+            text.get(tag.len()) == Some(&b'/') && text[..tag.len()].eq_ignore_ascii_case(tag)
+        }) {
+            return None;
+        }
+        (HTML_BLOCK_TAG_RE.is_match(text)
+            || HTML_TAG_RE
+                .find(text)
+                .is_some_and(|tag| skip_blanks(&text[tag.end()..]).is_empty()))
+        .then_some(Self::ToBlankLine)
     }
 
     fn interrupts_paragraph(text: &[u8]) -> bool {
@@ -1011,7 +1210,6 @@ impl HtmlBlock {
     /// What ends the block that `text` starts, unless a blank line does (start
     /// conditions 1 to 5).
     fn ends(text: &[u8]) -> Option<&'static [&'static [u8]]> {
-        const RAW_TAGS: [&[u8]; 4] = [b"<pre", b"<script", b"<style", b"<textarea"];
         if text.starts_with(b"<!--") {
             Some(&[b"-->"])
         } else if text.starts_with(b"<?") {
@@ -1020,7 +1218,7 @@ impl HtmlBlock {
             Some(&[b"]]>"])
         } else if text.starts_with(b"<!") && text.get(2).is_some_and(u8::is_ascii_alphabetic) {
             Some(&[b">"])
-        } else if RAW_TAGS.iter().any(|tag| {
+        } else if Self::RAW_TAGS.iter().any(|tag| {
             text.len() >= tag.len()
                 && text[..tag.len()].eq_ignore_ascii_case(tag)
                 && matches!(text.get(tag.len()), None | Some(b' ' | b'\t' | b'>'))
@@ -1055,9 +1253,10 @@ fn contains_any(text: &[u8], needles: &[&[u8]]) -> bool {
 /// `goes_on` tells for each line after it whether it is still in there.
 fn find_text_end(bytes: &[u8], mut end: usize, mut goes_on: impl FnMut(&[u8]) -> bool) -> usize {
     while end < bytes.len() {
-        let next_end = next_line_end(bytes, end + 1);
-        if !goes_on(strip_trailing_cr(&bytes[end + 1..next_end])) {
-            return end + 1;
+        let start = advance_past_newline(bytes, end);
+        let next_end = next_line_end(bytes, start);
+        if !goes_on(&bytes[start..next_end]) {
+            return start;
         }
         end = next_end;
     }
@@ -1422,9 +1621,12 @@ fn parse_html_img_tag(markdown: &str, lt_pos: usize, cursors: &mut ScanCursors) 
         {
             i += 1;
         }
+        if i >= scan_limit {
+            return HtmlImgParse::NotTag;
+        }
         let attr_name = &markdown[name_start..i];
         if attr_name.is_empty() {
-            if i < scan_limit && bytes[i] == b'<' {
+            if bytes[i] == b'<' {
                 return HtmlImgParse::NotTag;
             }
             i += 1;
@@ -1473,7 +1675,7 @@ fn parse_html_img_tag(markdown: &str, lt_pos: usize, cursors: &mut ScanCursors) 
             {
                 i += 1;
             }
-            if i < scan_limit && bytes[i] == b'<' {
+            if i >= scan_limit || bytes[i] == b'<' {
                 return HtmlImgParse::NotTag;
             }
             &markdown[val_start..i]
@@ -1740,6 +1942,66 @@ Must ignore everything below:
     }
 
     #[test]
+    fn literal_openers_do_not_hide_pictures() {
+        for prefix in [
+            "<https://example.test/Rubik's_Cube> has ",
+            "Runs when i <n, output ",
+            "Runs when i <img width, output ",
+            "<title> is now set from config.\n\nSee ",
+            "Removed the <?php opener.\n\n",
+            "Set the <title> from config.\n\n",
+            "Removed the <script> tag. ",
+            "Removed <![CDATA[ here. ",
+            "Hide <title><img src='/tmp/no.png'></title> but show ",
+        ] {
+            let text =
+                format!("{prefix}![plot](/tmp/plot.png) -> <https://example.test/Rubik's_Cube>");
+            assert_eq!(
+                extract_local_image_paths(&text),
+                [PathBuf::from("/tmp/plot.png")],
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_image_elements_in_html_reference_pictures() {
+        for hidden in [
+            "<script>const s = `<img src='/tmp/no.png'>`;</SCRIPT >",
+            "<style>/* <img src='/tmp/no.png'> */</style>",
+            "<TEXTAREA></textarea-x><img src='/tmp/no.png'></textarea>",
+            "<![CDATA[<img src='/tmp/no.png'>]]>",
+            "<?show <img src='/tmp/no.png'> ?>",
+            "<div title=\"<img src='/tmp/no.png'>\"></div>",
+            "<a href='#' title=\"<img src='/tmp/no.png'>\">link</a>",
+            "<div>\n<!--\n\n<img src='/tmp/no.png'>\n-->",
+            "<div>\n<script>\n\n<img src='/tmp/no.png'>\n</script>",
+        ] {
+            let reply = format!("{hidden}<pre><img src='/tmp/yes.png'></pre>");
+            assert_eq!(
+                extract_local_image_paths(&reply),
+                [PathBuf::from("/tmp/yes.png")],
+                "{hidden}"
+            );
+        }
+    }
+
+    #[test]
+    fn oversized_image_attributes_can_end_mid_character() {
+        for attr in ["", "alt="] {
+            let start = format!("<img a='>' {attr}");
+            let fill = "x".repeat(MAX_HTML_TAG_BYTES - start.len() - 1);
+            let reply = format!(
+                "<pre>\n\n    {start}{fill}é src='/tmp/no.png'>\n<img src='/tmp/yes.png'></pre>"
+            );
+            assert_eq!(
+                extract_local_image_paths(&reply),
+                [PathBuf::from("/tmp/yes.png")]
+            );
+        }
+    }
+
+    #[test]
     fn pictures_near_html_blocks_are_judged_like_commonmark() {
         let found = [
             // An open comment does not leave its paragraph or its list item.
@@ -1750,6 +2012,9 @@ Must ignore everything below:
             "<div>\n```\n</div>\n\n![shot](/tmp/a.png)",
             "Press the ` key\n<div><img src=\"/tmp/a.png\"></div>\nPress ` again",
             "<pre>\n\n    <img src=\"/tmp/a.png\">\n</pre>",
+            "<div>\rtext\r \t\r![shot](/tmp/a.png)",
+            "<textarea/>\n![shot](/tmp/a.png)",
+            "<PRE/>\r\n![shot](/tmp/a.png)",
             // The alt text of the first one ends with its list item.
             "- ![broken\n- ![shot](/tmp/a.png) more](/tmp/b.png)",
         ];
@@ -1762,6 +2027,8 @@ Must ignore everything below:
         }
         let text = [
             "<div>\n![text](/tmp/b.png)\n</div>",
+            "<div>\n\x0c\n![text](/tmp/b.png)",
+            "</textarea>\n![text](/tmp/b.png)",
             "<!-- note\n\n![text](/tmp/b.png)",
             "<pre>\n\n![text](/tmp/b.png)\n</pre>",
             "<?php\n\n![text](/tmp/b.png)\n?>",

@@ -21,8 +21,9 @@ use crate::api::schema::{AgentFileItem, AgentFileKind};
 use super::external::ExternalFormat;
 use super::file_identity::{ctime_of_metadata, FileIdentity, UnixTimestamp};
 use super::inline_images::{
-    count_byte_run, find_closing_backtick_run, find_subslice, is_escaped,
-    normalize_local_image_path, starts_with_ascii_case_insensitive, BlockKind, Blocks,
+    count_byte_run, find_closing_backtick_run, html_tag_len, is_escaped,
+    normalize_local_image_path, starts_with_ascii_case_insensitive, uri_autolink, BlockKind,
+    Blocks,
 };
 use super::TranscriptError;
 
@@ -773,7 +774,6 @@ pub(crate) fn extract_reply_file_mentions(markdown: &str) -> Vec<ExtractedMentio
     let mut in_html = false;
     let mut missing_tick_runs: u64 = 0;
     let mut missing_long_ticks: Vec<usize> = Vec::new();
-    let mut missing_comment_end = false;
 
     while i < len {
         if i == text_end {
@@ -785,10 +785,13 @@ pub(crate) fn extract_reply_file_mentions(markdown: &str) -> Vec<ExtractedMentio
             in_html = kind == BlockKind::Html;
             missing_tick_runs = 0;
             missing_long_ticks.clear();
-            missing_comment_end = false;
         }
 
         let text = &markdown[..text_end];
+        if let Some(next) = blocks.skip_html_text(bytes, text_end, i, in_html, true) {
+            i = next;
+            continue;
+        }
         match bytes[i] {
             b'`' if !in_html => {
                 let run_len = count_byte_run(bytes, i, b'`');
@@ -840,27 +843,9 @@ pub(crate) fn extract_reply_file_mentions(markdown: &str) -> Vec<ExtractedMentio
                 i += 1;
             }
             b'<' if in_html || !is_escaped(bytes, i) => {
-                if bytes[i..].starts_with(b"<!--") {
-                    if !missing_comment_end {
-                        // `<!-->` is a whole comment.
-                        if let Some(rel) = find_subslice(&text.as_bytes()[i + 2..], b"-->") {
-                            i = i + 2 + rel + 3;
-                            continue;
-                        }
-                        if in_html {
-                            // The rest of the HTML block is in the comment.
-                            i = text_end;
-                            continue;
-                        }
-                        missing_comment_end = true;
-                    }
-                    i += 4;
-                    continue;
-                }
-                if let Some((raw_dest, raw_alt, next)) = parse_html_file_tag(text, i) {
-                    if let Some(path) = normalize_link_dest(&raw_dest, true) {
-                        let title = raw_alt.and_then(|alt| clean_label_title(&alt, &path));
-                        out.push(ExtractedMention { path, title });
+                if let Some((mention, next)) = parse_html_file_tag(text, i) {
+                    if let Some(mention) = mention {
+                        out.push(mention);
                     }
                     i = next;
                     continue;
@@ -1143,10 +1128,15 @@ fn parse_markdown_link_or_image(
     Some((label, dest.to_owned(), k + 1))
 }
 
-/// Parse `<img src="...">` or `<a href="...">` starting at `<`.
-fn parse_html_file_tag(markdown: &str, start: usize) -> Option<(String, Option<String>, usize)> {
+/// Parse a URI autolink, `<img src="...">` or `<a href="...">` starting at `<`.
+fn parse_html_file_tag(markdown: &str, start: usize) -> Option<(Option<ExtractedMention>, usize)> {
     let bytes = markdown.as_bytes();
     let rest = &bytes[start..];
+    if let Some(len) = uri_autolink(rest) {
+        let mention = normalize_link_dest(&markdown[start + 1..start + len - 1], true)
+            .map(|path| ExtractedMention { path, title: None });
+        return Some((mention, start + len));
+    }
     let (attr_name, tag_prefix_len) = if rest.len() > 5
         && rest[..4].eq_ignore_ascii_case(b"<img")
         && rest[4].is_ascii_whitespace()
@@ -1161,29 +1151,17 @@ fn parse_html_file_tag(markdown: &str, start: usize) -> Option<(String, Option<S
         return None;
     };
 
-    let limit = (start + MAX_DEST_LEN + 256).min(bytes.len());
-    let mut end = start + tag_prefix_len;
-    let mut quote: Option<u8> = None;
-    while end < limit {
-        let b = bytes[end];
-        if let Some(q) = quote {
-            if b == q {
-                quote = None;
-            }
-        } else if b == b'"' || b == b'\'' {
-            quote = Some(b);
-        } else if b == b'>' {
-            break;
-        }
-        end += 1;
-    }
-    if end >= limit || bytes[end] != b'>' {
-        return None;
-    }
+    let end = start + html_tag_len(rest)? - 1;
     let tag_inner = &markdown[start + tag_prefix_len..end];
-    let dest = extract_html_attr(tag_inner, attr_name)?;
-    let alt = extract_html_attr(tag_inner, "alt");
-    Some((dest, alt, end + 1))
+    // A missing destination still consumes the tag: a title is not another file.
+    let mention = extract_html_attr(tag_inner, attr_name)
+        .and_then(|dest| normalize_link_dest(&dest, true))
+        .map(|path| {
+            let title =
+                extract_html_attr(tag_inner, "alt").and_then(|alt| clean_label_title(&alt, &path));
+            ExtractedMention { path, title }
+        });
+    Some((mention, end + 1))
 }
 
 fn extract_html_attr(tag_inner: &str, name: &str) -> Option<String> {
@@ -2030,6 +2008,38 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn literal_openers_do_not_hide_files() {
+        for text in [
+            "<https://example.test/Rubik's_Cube> has [report](/tmp/report.pdf) and <https://example.test/Rubik's_Cube>",
+            "Runs when i <n, output /tmp/report.pdf -> done",
+            "Runs when i <a and b, output /tmp/report.pdf -> done",
+            "Runs when i <img width, output [report](/tmp/report.pdf) -> done",
+            "<title> is now set from config.\n\nSee [report](/tmp/report.pdf)",
+            "Set the page <title> from config.\n\nSee [report](/tmp/report.pdf)",
+            "Removed the <?php opener.\n\nSee [report](/tmp/report.pdf)",
+            "Removed the <script> tag. See [report](/tmp/report.pdf)",
+            "Removed <![CDATA[ here. See [report](/tmp/report.pdf)",
+            "Ignore <?php /tmp/no.pdf ?> but show [report](/tmp/report.pdf)",
+        ] {
+            let mentions = extract_reply_file_mentions(text);
+            let paths: Vec<_> = mentions.iter().map(|m| m.path.as_path()).collect();
+            assert_eq!(paths, [Path::new("/tmp/report.pdf")], "{text}");
+        }
+    }
+
+    #[test]
+    fn file_autolinks_are_not_tags_and_attributes_are_not_mentions() {
+        let mentions = extract_reply_file_mentions(
+            r#"See <file:///tmp/report.pdf> <a title="/tmp/no.pdf">text</a> <img title="/tmp/no.png"> <file:///tmp/next.pdf#part> <https://example.test/no.pdf>"#,
+        );
+        let paths: Vec<_> = mentions.iter().map(|m| m.path.as_path()).collect();
+        assert_eq!(
+            paths,
+            [Path::new("/tmp/report.pdf"), Path::new("/tmp/next.pdf")]
+        );
+    }
+
     /// The same block rules as for pictures: an HTML block has tags but no
     /// Markdown, and nothing in one block hides or joins text of the next.
     #[test]
@@ -2049,6 +2059,10 @@ mod tests {
         assert_eq!(
             paths("Text <!-- open\n\n[report](/w/report.pdf)"),
             ["/w/report.pdf"]
+        );
+        assert_eq!(
+            paths("<div>\n<!--\n\n<img src='/w/no.png'> -->\n<script> /w/no.txt </script><a href='/w/yes.pdf'>ok</a>"),
+            ["/w/yes.pdf"]
         );
         assert_eq!(
             paths("<!-- [no](/w/no.md)\n\n[no](/w/no2.md) -->\n[yes](/w/yes.md)"),

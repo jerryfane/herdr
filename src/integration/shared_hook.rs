@@ -10,6 +10,7 @@
 //! not delete it. The home it lies in does: nothing on disk tells whether other
 //! homes link to an old script, and nearly always none does.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -25,6 +26,18 @@ const OTHER_HOOKS_MARKER: &str = "# HERDR_OTHER_HOOKS=";
 const SHARED_BY_MARKER: &str = "# HERDR_SHARED_BY=";
 /// Follows a list that began on a script without one.
 const UNLISTED_HOMES_NOTE: &str = "# HERDR_SHARED_BY can lack homes of an older version\n";
+
+/// The list and the information about its completeness must describe the same file.
+fn participants(path: &Path) -> io::Result<(Vec<PathBuf>, bool)> {
+    let content = match fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), false)),
+        Err(err) => return Err(err),
+    };
+    let users = list_in(&content, SHARED_BY_MARKER);
+    let incomplete = users.is_none() || content.contains(UNLISTED_HOMES_NOTE);
+    Ok((users.unwrap_or_default(), incomplete))
+}
 
 /// Writes the hook script `content` to `hook_path`. `active` are the hooks that
 /// the config file of its home runs until now.
@@ -46,12 +59,12 @@ pub(crate) fn write_session_hook(
         content.push_str(&note(OTHER_HOOKS_MARKER, &others)?);
     }
 
-    let mut users = listed(hook_path, SHARED_BY_MARKER).unwrap_or_default();
+    let (mut users, incomplete) = participants(hook_path)?;
     if !users.iter().any(|user| user == hook_path) {
         users.push(hook_path.to_path_buf());
     }
     content.push_str(&note(SHARED_BY_MARKER, &users)?);
-    if can_lack_homes(hook_path) {
+    if incomplete {
         content.push_str(UNLISTED_HOMES_NOTE);
     }
     fs::write(hook_path, content)?;
@@ -84,9 +97,10 @@ pub(crate) fn uninstall_script(
     config_file: &str,
     active: &[PathBuf],
 ) -> io::Result<ScriptRemoval> {
-    let same_home = active
-        .iter()
-        .find(|script| home_of(script, dir, hook_path).is_some_and(|home| is_same_file(home, dir)));
+    let same_home = active.iter().find(|script| {
+        is_same_file(script, hook_path)
+            && home_of(script, dir, hook_path).is_some_and(|home| is_same_file(home, dir))
+    });
     if let Some(script) = same_home {
         return Ok(ScriptRemoval::Kept {
             script: hook_path.to_path_buf(),
@@ -97,27 +111,52 @@ pub(crate) fn uninstall_script(
         });
     }
 
-    for script in active {
-        for listing in std::iter::once(script.clone()).chain(other_hooks(script)) {
-            forget_home(&listing, dir, hook_path)?;
-        }
-    }
-
     let outside = script_outside(dir, hook_path);
-    let homes_unknown = outside.is_some() && can_lack_homes(hook_path);
-    let users = listed(hook_path, SHARED_BY_MARKER).unwrap_or_default();
+    let (users, incomplete) = participants(hook_path)?;
     let mut running = active.to_vec();
     for user in users.iter().chain(&outside) {
-        running.extend(scripts_of_other_home(user, dir, hook_path, config_file));
+        let Some(scripts) = scripts_of_other_home(user, dir, hook_path, config_file) else {
+            // The peer might name any entry in the chain, not just its own.
+            return Ok(ScriptRemoval::Kept {
+                script: hook_path.to_path_buf(),
+                reason: format!("could not read another config home's {config_file}; retry uninstall when it is readable"),
+            });
+        };
+        running.extend(scripts);
     }
     running.retain(|script| is_same_file(script, hook_path));
-    let used: Vec<PathBuf> = running.iter().flat_map(|script| links(script)).collect();
-    let mut unused = links(hook_path);
-    unused.retain(|file| !used.contains(file));
+    let mut used = HashSet::new();
+    for script in &running {
+        used.extend(links(script)?);
+    }
+    let chain = links(hook_path)?;
+    let keep_entry = chain.first().is_some_and(|file| used.contains(file));
+    for script in active {
+        for listing in std::iter::once(script.clone()).chain(other_hooks(script)) {
+            forget_home(&listing, dir, hook_path, keep_entry)?;
+        }
+    }
+    // Traversal establishes dependencies, not ownership. Only installed entry points
+    // and the generated script itself are ours to remove.
+    let mut owned: HashSet<_> = users
+        .iter()
+        .filter_map(|script| entry_path(script).ok())
+        .collect();
+    if let Some(first) = chain.first() {
+        owned.insert(first.clone());
+    }
+    if let Some(target) = &outside {
+        owned.insert(target.clone());
+    }
+    let unused: Vec<_> = chain
+        .into_iter()
+        .filter(|file| owned.contains(file) && !used.contains(file))
+        .collect();
+    let homes_unknown = outside.is_some() && incomplete;
 
     let keep = |reason: String| -> io::Result<ScriptRemoval> {
         let script = outside.unwrap_or_else(|| hook_path.to_path_buf());
-        forget_home(&script, dir, hook_path)?;
+        forget_home(&script, dir, hook_path, keep_entry)?;
         Ok(ScriptRemoval::Kept { script, reason })
     };
     if homes_unknown && !unused.is_empty() {
@@ -127,10 +166,7 @@ pub(crate) fn uninstall_script(
             files.join(" and ")
         ));
     }
-    let mut removed = false;
-    for file in &unused {
-        removed |= remove_file_if_exists(file)?;
-    }
+    let mut removed = remove_unused(&unused)?;
     if !running.is_empty() {
         return keep("another config home uses it".to_string());
     }
@@ -142,42 +178,97 @@ pub(crate) fn uninstall_script(
     })
 }
 
+/// The last script holds the list of installed links. Keep it until all installed
+/// intermediates are gone, and preserve the route to that list if removal fails.
+fn remove_unused(files: &[PathBuf]) -> io::Result<bool> {
+    let Some((entry, rest)) = files.split_first() else {
+        return Ok(false);
+    };
+    let Some((last, middle)) = rest.split_last() else {
+        return remove_file_if_exists(entry);
+    };
+    let mut removed = Vec::new();
+    let result = (|| {
+        for link in middle {
+            let target = fs::read_link(link)?;
+            if remove_file_if_exists(link)? {
+                removed.push((link, target));
+            }
+        }
+        remove_file_if_exists(last)
+    })();
+    let last_removed = match result {
+        Ok(done) => done,
+        Err(err) => {
+            for (link, target) in removed.into_iter().rev() {
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(target, link)?;
+                #[cfg(windows)]
+                std::os::windows::fs::symlink_file(target, link)?;
+            }
+            return Err(err);
+        }
+    };
+    Ok(remove_file_if_exists(entry)? || last_removed || !removed.is_empty())
+}
+
 /// The files that `script` leads through: its own path, then what each link
 /// points to. The last one is the script itself.
-fn links(script: &Path) -> Vec<PathBuf> {
-    let locate = |path: &Path| {
-        let folder = fs::canonicalize(path.parent()?).ok()?;
-        Some(folder.join(path.file_name()?))
-    };
-    std::iter::successors(locate(script), |link| {
-        locate(&link.parent()?.join(fs::read_link(link).ok()?))
-    })
-    // Links can form a loop. Linux follows at most this many.
-    .take(40)
-    .collect()
+fn links(script: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut chain = Vec::new();
+    let mut path = script.to_path_buf();
+    loop {
+        let file = match entry_path(&path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => break,
+            Err(err) => return Err(err),
+        };
+        if chain.contains(&file) {
+            return Err(io::Error::other("loop in hook symlinks"));
+        }
+        let metadata = match fs::symlink_metadata(&file) {
+            Ok(metadata) => metadata,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => break,
+            Err(err) => return Err(err),
+        };
+        if !metadata.is_symlink() {
+            chain.push(file);
+            break;
+        }
+        path = file.with_file_name(fs::read_link(&file)?);
+        chain.push(file);
+    }
+    Ok(chain)
+}
+
+fn entry_path(path: &Path) -> io::Result<PathBuf> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("missing hook directory"))?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::other("missing hook name"))?;
+    Ok(fs::canonicalize(parent)?.join(name))
 }
 
 /// The scripts that the config home of the script `user` runs, or gets back
 /// once the hook it shares with other homes is uninstalled. None when that home
-/// is `dir`. A config that cannot be read may run `user`.
+/// is `dir`. Return `None` when the peer's commands are unknown.
 fn scripts_of_other_home(
     user: &Path,
     dir: &Path,
     hook_path: &Path,
     config_file: &str,
-) -> Vec<PathBuf> {
+) -> Option<Vec<PathBuf>> {
     let Some(home) = home_of(user, dir, hook_path).filter(|home| !is_same_file(home, dir)) else {
-        return Vec::new();
+        return Some(Vec::new());
     };
     let config = match fs::read_to_string(home.join(config_file)) {
-        Ok(content) => serde_json::from_str::<Value>(&content).ok(),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Vec::new(),
-        Err(_) => None,
+        Ok(content) => serde_json::from_str::<Value>(&content).ok()?,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Some(Vec::new()),
+        Err(_) => return None,
     };
-    let name = hook_path.file_name().and_then(|name| name.to_str());
-    let (Some(config), Some(name)) = (config, name) else {
-        return vec![user.to_path_buf()];
-    };
+    let name = hook_path.file_name()?.to_str()?;
     let mut scripts = session_hook_scripts(&config, name);
     let waiting: Vec<PathBuf> = scripts
         .iter()
@@ -187,16 +278,21 @@ fn scripts_of_other_home(
         })
         .collect();
     scripts.extend(waiting);
-    scripts
+    Some(scripts)
 }
 
 /// Takes the config home `dir` out of the lists in `script`.
-fn forget_home(script: &Path, dir: &Path, hook_path: &Path) -> io::Result<()> {
+fn forget_home(script: &Path, dir: &Path, hook_path: &Path, keep_entry: bool) -> io::Result<()> {
     let Ok(content) = fs::read_to_string(script) else {
         return Ok(());
     };
     let mut updated = content.clone();
     for marker in [OTHER_HOOKS_MARKER, SHARED_BY_MARKER] {
+        // A remaining command may traverse a departed home's link. Remember who
+        // installed that link until the last command using it is removed.
+        if marker == SHARED_BY_MARKER && keep_entry && is_same_file(script, hook_path) {
+            continue;
+        }
         if let Some(mut scripts) = list_in(&content, marker) {
             let old = note(marker, &scripts)?;
             scripts.retain(|script| {
@@ -229,21 +325,10 @@ fn home_of<'a>(script: &'a Path, dir: &Path, hook_path: &Path) -> Option<&'a Pat
 
 /// The scripts that `script` took over from, last installed first.
 fn other_hooks(script: &Path) -> Vec<PathBuf> {
-    listed(script, OTHER_HOOKS_MARKER).unwrap_or_default()
-}
-
-/// Whether homes can use the script at `script` that its list does not name.
-fn can_lack_homes(script: &Path) -> bool {
-    match fs::read_to_string(script) {
-        Ok(content) => {
-            list_in(&content, SHARED_BY_MARKER).is_none() || content.contains(UNLISTED_HOMES_NOTE)
-        }
-        Err(err) => err.kind() != io::ErrorKind::NotFound,
-    }
-}
-
-fn listed(script: &Path, marker: &str) -> Option<Vec<PathBuf>> {
-    list_in(&fs::read_to_string(script).ok()?, marker)
+    fs::read_to_string(script)
+        .ok()
+        .and_then(|content| list_in(&content, OTHER_HOOKS_MARKER))
+        .unwrap_or_default()
 }
 
 fn list_in(content: &str, marker: &str) -> Option<Vec<PathBuf>> {
