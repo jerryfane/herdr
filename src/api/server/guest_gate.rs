@@ -863,8 +863,10 @@ fn success_value(id: &str, result: serde_json::Value) -> String {
 /// the log, and the guest gets a fixed one.
 fn guest_error_message(code: &str, message: String) -> String {
     let public = match code {
-        "transcript_unavailable" if message == "the agent's session file could not be found" => {
-            "the agent's session file could not be found"
+        "transcript_unavailable"
+            if message == crate::agent_transcript::SESSION_NOT_FOUND_MESSAGE =>
+        {
+            crate::agent_transcript::SESSION_NOT_FOUND_MESSAGE
         }
         // The guest gate and access.
         "guest_forbidden"
@@ -7159,9 +7161,9 @@ pub(super) mod tests {
         assert_eq!(
             guest_error_message(
                 "transcript_unavailable",
-                "the agent's session file could not be found".into(),
+                crate::agent_transcript::TranscriptError::SessionNotFound.message(),
             ),
-            "the agent's session file could not be found"
+            crate::agent_transcript::SESSION_NOT_FOUND_MESSAGE
         );
         assert_eq!(
             guest_error_message(

@@ -129,9 +129,6 @@ pub(crate) struct PageRequest {
     /// Internal-only: skip CI check evaluation (e.g. background prompt-log
     /// lookups that only read user prompts and never show CI checks).
     pub(crate) skip_ci_checks: bool,
-    /// True when the server already knows this exact session path had content
-    /// (so a missing file is an error rather than an unwritten new session).
-    pub(crate) known_written: bool,
 }
 
 impl PageRequest {
@@ -214,6 +211,10 @@ pub(crate) struct Page {
     pub(crate) background_work: background_work::BackgroundCount,
 }
 
+/// Fixed public error message for [`TranscriptError::SessionNotFound`],
+/// shared with the guest gate so it is never duplicated across modules.
+pub(crate) const SESSION_NOT_FOUND_MESSAGE: &str = "the agent's session file could not be found";
+
 #[derive(Debug)]
 pub(crate) enum TranscriptError {
     /// The session file is unreadable, or missing along with its directory.
@@ -251,7 +252,7 @@ impl TranscriptError {
     pub(crate) fn message(&self) -> String {
         match self {
             Self::Unavailable(error) => format!("the agent's session file is unreadable: {error}"),
-            Self::SessionNotFound => "the agent's session file could not be found".into(),
+            Self::SessionNotFound => SESSION_NOT_FOUND_MESSAGE.into(),
             Self::CursorExpired => {
                 "the transcript changed under this cursor; reload the newest page".into()
             }
@@ -426,28 +427,8 @@ fn topic_titles(session: &Path) -> Option<HashMap<String, String>> {
 /// `request.topic`'s, or of the subagent `request.subagent` or the gitmoot
 /// review `request.review` of either.
 pub(crate) fn read_page(path: &Path, request: &PageRequest) -> Result<Page, TranscriptError> {
-    let known = request.known_written || omp_path::is_session_known_to_have_content(path);
-    let resolved = match omp_path::resolve_omp_session_path(path) {
-        omp_path::OmpSessionPathResolution::Existing(p)
-        | omp_path::OmpSessionPathResolution::Relocated(p) => p,
-        omp_path::OmpSessionPathResolution::Missing => {
-            if known {
-                return Err(TranscriptError::SessionNotFound);
-            }
-            if path.parent().is_some_and(Path::is_dir) {
-                return unwritten_page(path, request);
-            }
-            return Err(TranscriptError::Unavailable(std::io::Error::from(
-                std::io::ErrorKind::NotFound,
-            )));
-        }
-    };
-    let page = read_page_uncounted(&resolved, request, known)?;
-    if !page.entries.is_empty() {
-        omp_path::remember_session_had_content(&resolved);
-        omp_path::remember_session_had_content(path);
-    }
-    background_work::record_page(&resolved, request, &page);
+    let page = read_page_uncounted(path, request)?;
+    background_work::record_page(path, request, &page);
     Ok(page)
 }
 
@@ -507,24 +488,8 @@ pub(crate) fn contains_reply_image(
     scope: &ImageScope,
     target_path: &Path,
 ) -> Result<bool, TranscriptError> {
-    let known = omp_path::is_session_known_to_have_content(path);
-    let resolved = match omp_path::resolve_omp_session_path(path) {
-        omp_path::OmpSessionPathResolution::Existing(p)
-        | omp_path::OmpSessionPathResolution::Relocated(p) => p,
-        omp_path::OmpSessionPathResolution::Missing => {
-            if known {
-                return Err(TranscriptError::SessionNotFound);
-            }
-            if path.parent().is_some_and(Path::is_dir) {
-                return Ok(false);
-            }
-            return Err(TranscriptError::Unavailable(std::io::Error::from(
-                std::io::ErrorKind::NotFound,
-            )));
-        }
-    };
     match resolve_scope(
-        &resolved,
+        path,
         scope.topic.as_deref(),
         scope.subagent.as_deref(),
         scope.review.as_deref(),
@@ -542,7 +507,8 @@ pub(crate) fn contains_reply_image(
                 view.history_contains_reply_image(target_path, archive)
             }) {
                 Err(TranscriptError::Unavailable(error))
-                    if known && error.kind() == std::io::ErrorKind::NotFound =>
+                    if error.kind() == std::io::ErrorKind::NotFound
+                        && omp_path::is_session_known_to_have_content(&session) =>
                 {
                     Err(TranscriptError::SessionNotFound)
                 }
@@ -584,11 +550,7 @@ pub(super) fn read_assistant_replies(path: &Path) -> Result<AssistantReplies, Tr
 }
 
 /// [`read_page`] without recording the page's background work.
-fn read_page_uncounted(
-    path: &Path,
-    request: &PageRequest,
-    known: bool,
-) -> Result<Page, TranscriptError> {
+fn read_page_uncounted(path: &Path, request: &PageRequest) -> Result<Page, TranscriptError> {
     if request.before.is_some() && request.after.is_some() {
         return Err(TranscriptError::InvalidRequest(
             "pass either before or after, not both",
@@ -627,8 +589,15 @@ fn read_page_uncounted(
             match with_history(&session, &relays, |view, archive| {
                 view.history_page(request, limit, brokered_prompts, archive)
             }) {
+                Ok(page) => {
+                    if !page.entries.is_empty() {
+                        omp_path::remember_session_had_content(&session);
+                    }
+                    Ok(page)
+                }
                 Err(TranscriptError::Unavailable(error))
-                    if known && error.kind() == std::io::ErrorKind::NotFound =>
+                    if error.kind() == std::io::ErrorKind::NotFound
+                        && omp_path::is_session_known_to_have_content(&session) =>
                 {
                     Err(TranscriptError::SessionNotFound)
                 }
@@ -787,8 +756,7 @@ fn file_session_id(path: &Path) -> Option<&str> {
     )
 )]
 pub(crate) fn pending_ask(session_path: &Path) -> std::io::Result<Option<PendingAsk>> {
-    let resolved = omp_path::resolve_omp_session_path_or_original(session_path);
-    match with_index(&resolved, |view| Ok(view.live_state()?.ask)) {
+    match with_index(session_path, |view| Ok(view.live_state()?.ask)) {
         Ok(ask) => Ok(ask),
         Err(TranscriptError::Unavailable(error)) => Err(error),
         Err(other) => Err(std::io::Error::other(other.message())),
@@ -800,8 +768,7 @@ pub(crate) fn pending_ask(session_path: &Path) -> std::io::Result<Option<Pending
 pub(crate) fn pending_ask_with_form(
     session_path: &Path,
 ) -> std::io::Result<Option<(PendingAsk, Option<String>)>> {
-    let resolved = omp_path::resolve_omp_session_path_or_original(session_path);
-    let read = with_index(&resolved, |view| {
+    let read = with_index(session_path, |view| {
         let state = view.live_state()?;
         Ok(state.ask.map(|ask| (ask, state.form_html)))
     });
@@ -828,8 +795,7 @@ pub(crate) fn form_ask_outcome(
     session_path: &Path,
     ask_id: &str,
 ) -> std::io::Result<Option<FormAskOutcome>> {
-    let resolved = omp_path::resolve_omp_session_path_or_original(session_path);
-    let read = with_index(&resolved, |view| {
+    let read = with_index(session_path, |view| {
         let Some(result) = view.index.result_for(ask_id) else {
             return Ok(None);
         };
@@ -865,8 +831,7 @@ pub(crate) fn ask_result(
     session_path: &Path,
     ask_id: &str,
 ) -> std::io::Result<Option<Vec<String>>> {
-    let resolved = omp_path::resolve_omp_session_path_or_original(session_path);
-    let read = with_index(&resolved, |view| {
+    let read = with_index(session_path, |view| {
         let Some(result) = view.index.result_for(ask_id) else {
             return Ok(None);
         };
@@ -885,8 +850,7 @@ pub(crate) fn ask_result(
 /// Esc as an error result; a result without any selection or form answer
 /// counts as cancelled too, as the apps show it.
 pub(crate) fn ask_cancelled(session_path: &Path, ask_id: &str) -> std::io::Result<Option<bool>> {
-    let resolved = omp_path::resolve_omp_session_path_or_original(session_path);
-    let read = with_index(&resolved, |view| {
+    let read = with_index(session_path, |view| {
         let Some(result) = view.index.result_for(ask_id) else {
             return Ok(None);
         };

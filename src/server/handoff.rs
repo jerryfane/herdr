@@ -313,8 +313,8 @@ pub(crate) fn connect(socket_path: &Path) -> io::Result<UnixStream> {
     UnixStream::connect(socket_path).inspect_err(log_import_failure)
 }
 
-/// Tells the old server why this import server gives up. Only before
-/// [`report_restored`], and once: the old server reads one line.
+/// Tells the old server why this import server gives up. Only after [`receive`] sent the
+/// token and before [`report_restored`], and once: the old server reads one line.
 #[cfg(unix)]
 pub(crate) fn reject(stream: &mut UnixStream, err: &io::Error) {
     // Logged first: the old server kills this process once it has the line.

@@ -125,15 +125,14 @@ impl BackgroundCount {
 /// The background work the omp session at `path` still runs; nothing for a
 /// session omp named but has not written yet.
 pub(crate) fn omp_background_work(path: &Path) -> Result<BackgroundCount, TranscriptError> {
-    let resolved = super::omp_path::resolve_omp_session_path_or_original(path);
-    let counted = super::with_index(&resolved, |view| {
+    let counted = super::with_index(path, |view| {
         let (_, subagents) = view.current_subagents_tallied()?;
         let (_, reviews) = view.current_reviews()?;
         let (_, ci_checks) = view.background_ci_checks()?;
         Ok(BackgroundCount::of(subagents, reviews, ci_checks))
     });
     match counted {
-        Err(TranscriptError::Unavailable(error)) if super::not_written_yet(&resolved, &error) => {
+        Err(TranscriptError::Unavailable(error)) if super::not_written_yet(path, &error) => {
             Ok(BackgroundCount::default())
         }
         counted => counted,
@@ -178,11 +177,10 @@ pub(super) fn record_page(path: &Path, request: &PageRequest, page: &Page) {
 
 /// When the newest owner page of `path` was read, and the counts it showed.
 pub(crate) fn page_summary(path: &Path) -> Option<(SystemTime, BackgroundCount)> {
-    let resolved = super::omp_path::resolve_omp_session_path_or_original(path);
     summaries()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .get(&resolved)
+        .get(path)
         .copied()
 }
 

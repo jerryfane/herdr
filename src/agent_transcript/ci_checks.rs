@@ -24,8 +24,9 @@
 //!   `MAX_FETCHES = 2` concurrent workers, scales refresh intervals with the
 //!   number of wanted checks while keeping the most recently opened session
 //!   hot, skips `/jobs` on background-only running workflows, and stops
-//!   permanently once a PR is merged/closed, `LATE_CHECK_GRACE` has passed since
-//!   its commit's checks ended and it was opened, or a workflow run completes.
+//!   once a PR is merged or closed, `LATE_CHECK_GRACE` has passed since its
+//!   commit's checks ended and it was opened, or a workflow run completes. Only a
+//!   newer mention polls such a PR again, and never a merged one.
 //! - Cache slots are classified into `Held::{Finished, Inactive, Current, Unknown}` using
 //!   the transcript record clock (not wall clock) so evicted ancient PRs never
 //!   resurrect as pending, confirmed non-active checks unpin on earlier turns,
@@ -2639,13 +2640,14 @@ impl CheckSlot {
         }
     }
 
+    /// A closed PR can be reopened, a merged one cannot.
     fn is_permanently_closed(&self) -> bool {
         match &self.kind {
             SlotKind::PullRequest(pr) => pr
                 .pr_meta
                 .data
                 .as_ref()
-                .map_or(self.finished, PrMeta::is_closed_or_merged),
+                .map_or(self.finished, |meta| meta.state == PrState::Merged),
             SlotKind::WorkflowRun { .. } => self.finished,
         }
     }
@@ -2732,8 +2734,8 @@ impl CheckSlot {
 
     /// Incorporates a newer transcript mention for an already-cached slot.
     /// If an open PR had settled checks and a later turn pushed/re-mentioned
-    /// it (or named a new SHA), re-open polling once without reopening merged
-    /// or closed PRs.
+    /// it (or named a new SHA), re-open polling once. A closed PR may have been
+    /// reopened since, so a newer mention polls it once too; a merged one never.
     fn note_mention(&mut self, mention: &Mention) {
         let newer_mention = mention.updated_ms > self.latest_mention_ms;
         if newer_mention {
@@ -2747,13 +2749,14 @@ impl CheckSlot {
             if let Some(sha) = &mention.head_sha {
                 pr.hint_sha = Some(sha.clone());
             }
-            let closed_or_merged = pr
-                .pr_meta
-                .data
-                .as_ref()
-                .is_some_and(PrMeta::is_closed_or_merged);
             let polling_ends = self.finished || self.fetching || pr.checks_ended.is_some();
-            if !closed_or_merged && (new_sha || (newer_mention && polling_ends)) {
+            let named_again = newer_mention && polling_ends;
+            let poll_again = match pr.current_closure() {
+                Some(PrState::Merged) => false,
+                Some(_) => named_again,
+                None => new_sha || named_again,
+            };
+            if poll_again {
                 self.finished = false;
                 self.force_meta_refresh = true;
                 if new_sha {
@@ -4189,7 +4192,7 @@ impl CiPoller {
                 }
                 if snapshot_permanently_closed {
                     // Never overwrite an incomplete poll's `finished = false`
-                    // just because the PR closed/merged.
+                    // just because the PR merged.
                     slot.finished = snapshot.finished;
                     slot.force_meta_refresh = snapshot.force_meta_refresh;
                     slot.last_confirmed_inactive = snapshot.last_confirmed_inactive;
@@ -5822,8 +5825,45 @@ fn strip_ansi(text: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-/// Extracts GitHub PR and Actions run URLs from tool output (or command text).
+/// Extracts the pull requests and workflow runs that tool output names.
 pub(super) fn extract_from_output(text: &str) -> Vec<MentionSeed> {
+    let mut seeds = extract_urls(text);
+    if text.contains('✓') {
+        for key in strip_ansi(text).lines().filter_map(parse_gh_pr_change) {
+            push_seed(
+                &mut seeds,
+                MentionSeed {
+                    key,
+                    head_sha: None,
+                },
+            );
+        }
+    }
+    seeds
+}
+
+/// The pull request in the line that `gh pr reopen` or `gh pr ready` prints once
+/// it has changed one. The command is in the chat before it has run, so a poll in
+/// between sees the old state, and this line, which has no link, tells of the new.
+/// `index::Record::has_ci_hint` looks for the same words.
+fn parse_gh_pr_change(line: &str) -> Option<CheckKey> {
+    let message = line.trim().strip_prefix('✓')?.trim_start();
+    let name = if let Some(rest) = message.strip_prefix("Reopened pull request ") {
+        rest.strip_suffix(')')?.split_once(" (")?.0
+    } else {
+        message
+            .strip_prefix("Pull request ")?
+            .strip_suffix(" is marked as \"ready for review\"")?
+    };
+    let (repo, number) = name.split_once('#')?;
+    Some(CheckKey::PullRequest {
+        repo: parse_repo_slug(repo)?,
+        number: parse_positive_u64(number)?,
+    })
+}
+
+/// Extracts GitHub PR and Actions run URLs from tool output or command text.
+fn extract_urls(text: &str) -> Vec<MentionSeed> {
     if !text.contains("github.com/") {
         return Vec::new();
     }
@@ -5908,7 +5948,7 @@ fn parse_github_url_path(path: &str) -> Option<CheckKey> {
 
 /// Extracts PR and workflow run mentions from a shell command string.
 pub(super) fn extract_from_command(command: &str) -> Vec<MentionSeed> {
-    let mut seeds = extract_from_output(command);
+    let mut seeds = extract_urls(command);
     for segment in split_shell_segments(command) {
         let words = tokenize_shell_words(segment);
         let Some(cmd_idx) = first_command_word(&words) else {
@@ -6810,6 +6850,11 @@ mod tests {
     }
 
     fn bash_at(session: &mut Fixture, call_id: &str, command: &str, output: &str, ms: u64) {
+        bash_call_at(session, call_id, command, ms);
+        bash_output_at(session, call_id, output, ms + 500);
+    }
+
+    fn bash_call_at(session: &mut Fixture, call_id: &str, command: &str, ms: u64) {
         session.push(json!({
             "type": "message",
             "message": {
@@ -6824,6 +6869,9 @@ mod tests {
                 "usage": {"input": 1, "output": 1}
             }
         }));
+    }
+
+    fn bash_output_at(session: &mut Fixture, call_id: &str, output: &str, ms: u64) {
         session.push(json!({
             "type": "message",
             "message": {
@@ -6832,7 +6880,7 @@ mod tests {
                 "toolName": "bash",
                 "isError": false,
                 "content": [text(output)],
-                "timestamp": ms + 500
+                "timestamp": ms
             }
         }));
     }
@@ -6902,6 +6950,34 @@ mod tests {
             "✓ Closed pull request jerryfane/herdr#104 (feat)\n✓ Reopened pull request jerryfane/herdr#104 (feat)\n",
             t0 + 6_000,
         );
+        // Without `-R` only the output says which repository it is.
+        bash_at(
+            &mut session,
+            "c7",
+            "gh pr reopen 105",
+            "\x1b[0;32m✓\x1b[0m Reopened pull request jerryfane/herdr#105 (feat (part 2))\n",
+            t0 + 7_000,
+        );
+        bash_at(
+            &mut session,
+            "c8",
+            "gh pr ready",
+            "✓ Pull request jerryfane/herdr#106 is marked as \"ready for review\"\n",
+            t0 + 8_000,
+        );
+        // Text about a change is not the change.
+        bash_at(
+            &mut session,
+            "c9",
+            "gh pr comment --body 'note\n\n✓ Reopened pull request jerryfane/herdr#901 (feat)\n'",
+            "Reopened pull request jerryfane/herdr#902 (feat)\n\
+             ✓ Reopened pull request jerryfane/herdr#903 and went on\n\
+             notes.md:3:✓ Reopened pull request jerryfane/herdr#904 (feat)\n\
+             ✓ jerryfane/herdr#905\n\
+             Pull request jerryfane/herdr#906 is marked as \"ready for review\"\n\
+             ✓ Pull request jerryfane/herdr#907 is marked as \"ready for review\" by now\n",
+            t0 + 9_000,
+        );
 
         let (mentions, _, _) = with_index(&session.path, |view| view.ci_mentions()).unwrap();
         let mut ids: Vec<String> = mentions.iter().map(|m| m.key.id()).collect();
@@ -6913,6 +6989,8 @@ mod tests {
                 "pr:jerryfane/herdr#102",
                 "pr:jerryfane/herdr#103",
                 "pr:jerryfane/herdr#104",
+                "pr:jerryfane/herdr#105",
+                "pr:jerryfane/herdr#106",
                 "run:jerryfane/herdrup/47936685090",
                 "run:jerryfane/herdrup/987654321",
             ]
@@ -7563,6 +7641,171 @@ mod tests {
             assert_eq!(read(&mentions), TranscriptCiCheckStatus::Failed);
         }
         assert_eq!(calls.load(Ordering::SeqCst), settled_calls);
+    }
+
+    #[test]
+    fn a_poll_before_the_command_has_run_does_not_hide_the_checks_it_starts() {
+        for (name, command, draft_before, output) in [
+            (
+                "ci-early-poll-reopen",
+                "gh pr close 1 -R o/r && gh pr reopen 1 -R o/r",
+                false,
+                "✓ Closed pull request o/r#1 (feat)\n✓ Reopened pull request o/r#1 (feat)\n",
+            ),
+            (
+                "ci-early-poll-ready",
+                "gh pr ready 1 -R o/r",
+                true,
+                "✓ Pull request o/r#1 is marked as \"ready for review\"\n",
+            ),
+        ] {
+            let clock = FakeClock::new(PR_OPENED_MS);
+            let github = clock.clone();
+            let has_run = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let ran = Arc::clone(&has_run);
+            let (client, calls, _, _) = MockGitHub::build(move |path, _, _| {
+                let ran = ran.load(Ordering::SeqCst);
+                let mut response = if path == "/repos/o/r/pulls/1" {
+                    let mut pr = pr_body("Open PR", "open", false, "aaaa1111");
+                    pr["draft"] = json!(draft_before && !ran);
+                    pr["updated_at"] = json!("2026-11-17T13:09:19Z");
+                    ok_json("\"p\"", 4900, pr)
+                } else if path.contains("/check-runs") {
+                    let mut runs = vec![
+                        json!({"id": 1, "name": "scope", "status": "completed", "conclusion": "success", "completed_at": "2026-11-17T13:09:28Z"}),
+                    ];
+                    if ran {
+                        runs.push(json!({"id": 2, "name": "build", "status": "in_progress"}));
+                    }
+                    ok_json("\"c\"", 4900, json!({"check_runs": runs}))
+                } else {
+                    ok_json("\"s\"", 4900, json!({"state": "success", "statuses": []}))
+                }?;
+                response.date_ms = Some(github.unix_ms());
+                Ok(response)
+            });
+            let poller = Arc::new(CiPoller::new(client, clock.clone(), false));
+            let mut session = Fixture::new(name);
+            let read = |session: &Fixture| {
+                let (cards, _) =
+                    with_index(&session.path, |view| view.ci_checks_with(&poller)).unwrap();
+                cards[0].status
+            };
+
+            session.user("run the checks again");
+            bash_call_at(&mut session, "c1", command, PR_OPENED_MS);
+            assert_eq!(read(&session), TranscriptCiCheckStatus::Passed, "{name}");
+            assert_eq!(calls.load(Ordering::SeqCst), 3, "{name}: settled at once");
+
+            has_run.store(true, Ordering::SeqCst);
+            bash_output_at(&mut session, "c1", output, PR_OPENED_MS + 3_000);
+            clock.advance(Duration::from_secs(25));
+            assert_eq!(read(&session), TranscriptCiCheckStatus::Running, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_closed_pull_request_named_again_shows_its_reopening_and_a_merged_one_stays_finished() {
+        // An evicted pull request is known only by its mark in `known_finished`.
+        for (merged, evicted) in [(false, false), (false, true), (true, false), (true, true)] {
+            let clock = FakeClock::new(1_765_000_000_000);
+            let is_reopened = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let reopened = Arc::clone(&is_reopened);
+            let (client, calls, _, _) = MockGitHub::build(move |path, _, _| {
+                let reopened = reopened.load(Ordering::SeqCst);
+                if path == "/repos/o/r/pulls/1" {
+                    let state = if reopened { "open" } else { "closed" };
+                    return ok_json("\"p\"", 4900, pr_body("PR", state, merged, "aaaa1111"));
+                }
+                if !path.contains("/check-runs") {
+                    return ok_json("\"s\"", 4900, json!({"state": "success", "statuses": []}));
+                }
+                let mut runs = vec![
+                    json!({"id": 1, "name": "scope", "status": "completed", "conclusion": "success"}),
+                ];
+                if reopened {
+                    runs.push(json!({"id": 2, "name": "build", "status": "in_progress"}));
+                }
+                ok_json("\"c\"", 4900, json!({"check_runs": runs}))
+            });
+            let poller = Arc::new(CiPoller::new(client, clock.clone(), false));
+            let mut mentions = pr_mentions(1);
+            let read = |mentions: &[Mention], newest_prompt: usize| {
+                clock.advance(Duration::from_secs(25));
+                let cards = poller.select_and_build(
+                    mentions.to_vec(),
+                    Some(newest_prompt),
+                    1_765_000_010_000,
+                );
+                let status = cards.first().map(|card| card.status);
+                (status, calls.load(Ordering::SeqCst))
+            };
+            let passed = Some(TranscriptCiCheckStatus::Passed);
+            for _ in 0..3 {
+                assert_eq!(read(&mentions, 0), (passed, 3), "merged: {merged}");
+            }
+
+            // Named while it is still closed: one more poll, then none.
+            mentions[0].updated_ms += 1000;
+            let polled = if merged { 3 } else { 6 };
+            for _ in 0..3 {
+                assert_eq!(read(&mentions, 0), (passed, polled), "merged: {merged}");
+            }
+
+            // Reopened and named, and the user has written since.
+            is_reopened.store(!merged, Ordering::SeqCst);
+            mentions[0].updated_ms += 1000;
+            if evicted {
+                lock(&poller.state).slots.remove(&mentions[0].key);
+            }
+            let expected = if merged {
+                (None, 3)
+            } else {
+                (Some(TranscriptCiCheckStatus::Running), 9)
+            };
+            assert_eq!(
+                read(&mentions, 5),
+                expected,
+                "merged: {merged}, evicted: {evicted}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_reopening_named_while_a_poll_still_finds_it_closed_is_not_missed() {
+        const START_MS: u64 = 1_765_000_000_000;
+        let clock = FakeClock::new(START_MS);
+        let github = clock.clone();
+        let (client, _, _, _) = MockGitHub::build(move |path, _, _| {
+            let reopened = github.unix_ms() > START_MS;
+            if path == "/repos/o/r/pulls/1" {
+                let state = if reopened { "open" } else { "closed" };
+                return ok_json("\"p\"", 4900, pr_body("PR", state, false, "aaaa1111"));
+            }
+            if !path.contains("/check-runs") {
+                return ok_json("\"s\"", 4900, json!({"state": "success", "statuses": []}));
+            }
+            let run = if reopened {
+                json!({"id": 2, "name": "build", "status": "in_progress"})
+            } else {
+                json!({"id": 1, "name": "build", "status": "completed", "conclusion": "success"})
+            };
+            ok_json("\"c\"", 4900, json!({"check_runs": [run]}))
+        });
+        let poller = Arc::new(CiPoller::new(client, clock.clone(), false));
+        let mut mentions = pr_mentions(1);
+        let key = mentions[0].key.clone();
+        let mut slot = CheckSlot::new(&key, &mentions[0], clock.now());
+        slot.fetching = true;
+        let in_flight = slot.clone();
+        mentions[0].updated_ms += 1000;
+        slot.note_mention(&mentions[0]);
+        lock(&poller.state).slots.insert(key.clone(), slot);
+        poller.fetch(&key, in_flight);
+
+        clock.advance(Duration::from_secs(25));
+        let cards = poller.select_and_build(mentions, Some(0), START_MS + 10_000);
+        assert_eq!(cards[0].status, TranscriptCiCheckStatus::Running);
     }
 
     fn pr_mentions(count: u64) -> Vec<Mention> {

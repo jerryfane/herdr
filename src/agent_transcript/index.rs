@@ -419,9 +419,10 @@ impl<T: AppendScanTarget> ScannedIndex<T> {
     /// Catch up with the file: tail what was appended, or rebuild from scratch
     /// when the file was replaced, truncated or rewritten under the index.
     pub(super) fn refresh(&mut self) -> std::io::Result<File> {
-        self.refresh_with_after_scan_hook(|| {})
+        self.scanner.refresh(&self.path, &mut self.inner, || {})
     }
 
+    #[cfg(test)]
     pub(super) fn refresh_with_after_scan_hook(
         &mut self,
         after_scan: impl FnOnce(),
@@ -846,7 +847,10 @@ impl AppendScanTarget for SessionRecords {
                         || contains(body, b"github.com\\/"))
             }
             Kind::ToolResult | Kind::ReviewResult if is_shell_result => {
-                contains(body, b"github.com/") || contains(body, b"github.com\\/")
+                contains(body, b"github.com/")
+                    || contains(body, b"github.com\\/")
+                    || memchr::memmem::find(body, b"Reopened pull request ").is_some()
+                    || memchr::memmem::find(body, b" is marked as \\\"ready for review").is_some()
             }
             _ => false,
         };

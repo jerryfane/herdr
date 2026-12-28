@@ -141,6 +141,21 @@ impl TranscriptSource {
         db_path.ok_or(TranscriptReadError::NoConversation)
     }
 
+    /// Points this source at the omp session file's new place when `/move`
+    /// moved it, and returns the old and new path. Disk I/O: worker threads only.
+    pub(super) fn follow_moved_omp_file(&mut self) -> Option<(PathBuf, PathBuf)> {
+        let TranscriptKind::Omp { path } = &mut self.kind else {
+            return None;
+        };
+        let agent_transcript::omp_path::OmpSessionPathResolution::Relocated(new_path) =
+            agent_transcript::omp_path::resolve_omp_session_path(path)
+        else {
+            return None;
+        };
+        let old_path = std::mem::replace(path, new_path.clone());
+        Some((old_path, new_path))
+    }
+
     /// Read one page of this agent's transcript. Disk I/O: call it on a
     /// worker thread, never on the main loop.
     pub(crate) fn read_page(
@@ -456,26 +471,13 @@ impl App {
                         return true;
                     }
                 };
-                let known_written = match (&source.kind, terminal_id.as_ref()) {
-                    (TranscriptKind::Omp { path }, Some(tid)) => {
-                        self.state.terminals.get(tid).is_some_and(|terminal| {
-                            terminal.omp_session_known_to_have_content(path)
-                        })
-                    }
-                    _ => false,
-                };
                 let reply = respond_to.clone();
                 let reply_id = id.clone();
                 let event_tx = self.event_tx.clone();
                 let spawned =
                     crate::thread_spawn::spawn_named("herdr-agent-transcript", move || {
                         notify_omp_relocation(&mut source, terminal_id.as_ref(), &event_tx);
-                        let _ = reply.send(transcript_response_with_known(
-                            reply_id,
-                            &source,
-                            params,
-                            known_written,
-                        ));
+                        let _ = reply.send(transcript_response(reply_id, &source, params));
                     });
                 if let Err(err) = spawned {
                     tracing::warn!(err = %err, "failed to spawn agent transcript reader");
@@ -549,20 +551,15 @@ fn notify_omp_relocation(
     terminal_id: Option<&crate::terminal::TerminalId>,
     event_tx: &crate::events::AppEventSender,
 ) {
-    let TranscriptKind::Omp { path, .. } = &mut source.kind else {
+    let Some((old_path, new_path)) = source.follow_moved_omp_file() else {
         return;
     };
-    if let agent_transcript::omp_path::OmpSessionPathResolution::Relocated(new_path) =
-        agent_transcript::omp_path::resolve_omp_session_path(path)
-    {
-        if let Some(terminal_id) = terminal_id {
-            let _ = event_tx.try_send(crate::events::AppEvent::OmpSessionPathRelocated {
-                terminal_id: terminal_id.clone(),
-                old_path: path.clone(),
-                new_path: new_path.clone(),
-            });
-        }
-        *path = new_path;
+    if let Some(terminal_id) = terminal_id {
+        let _ = event_tx.try_send(crate::events::AppEvent::OmpSessionPathRelocated {
+            terminal_id: terminal_id.clone(),
+            old_path,
+            new_path,
+        });
     }
 }
 
@@ -644,20 +641,10 @@ fn transcript_image_response(
     }
 }
 
-#[cfg(test)]
 fn transcript_response(
     id: String,
     source: &TranscriptSource,
     params: AgentTranscriptParams,
-) -> String {
-    transcript_response_with_known(id, source, params, false)
-}
-
-fn transcript_response_with_known(
-    id: String,
-    source: &TranscriptSource,
-    params: AgentTranscriptParams,
-    known_written: bool,
 ) -> String {
     // An `after` page admits the origin updates its reply has room for: a
     // federated owner reads this reply through a proxy that takes at most
@@ -694,7 +681,6 @@ fn transcript_response_with_known(
         guest: params.guest,
         compacting: is_root_scope.then(|| source.compacting.clone()).flatten(),
         skip_ci_checks: false,
-        known_written,
     };
     match source.read_page(&request) {
         Ok(page) => encode_success(
@@ -852,7 +838,6 @@ mod tests {
             guest: false,
             compacting: None,
             skip_ci_checks: false,
-            known_written: false,
         };
         let bare = source.read_page(&request).unwrap();
         let mut full = bare.clone();
@@ -1707,5 +1692,310 @@ mod tests {
         assert_eq!(err["error"]["code"], "transcript_unsupported");
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn test_omp_app() -> (App, crate::terminal::TerminalId, String) {
+        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(
+            &crate::config::Config::default(),
+            crate::app::AppPolicy::TEST,
+            None,
+            api_rx,
+            crate::api::EventHub::default(),
+        );
+        app.state.workspaces = vec![crate::workspace::Workspace::test_new("omp-test")];
+        app.state.ensure_test_terminals();
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.workspaces[0].tabs[0].panes[&pane_id]
+            .attached_terminal_id
+            .clone();
+        let terminal = app
+            .state
+            .terminals
+            .get_mut(&terminal_id)
+            .expect("test terminal");
+        terminal.set_agent_name("worker".into());
+        terminal.set_detected_state(
+            Some(crate::detect::Agent::Omp),
+            crate::detect::AgentState::Idle,
+        );
+        let public_pane = app.public_pane_id(0, pane_id).expect("public pane id");
+        (app, terminal_id, public_pane)
+    }
+
+    fn report_omp_session(app: &mut App, pane_id: &str, path: &Path, seq: u64, start_source: &str) {
+        let reply: Value = serde_json::from_str(&app.handle_api_request(Request {
+            id: format!("sess-{seq}"),
+            method: Method::PaneReportAgentSession(
+                crate::api::schema::PaneReportAgentSessionParams {
+                    pane_id: pane_id.into(),
+                    source: "herdr:omp".into(),
+                    agent: "omp".into(),
+                    seq: Some(seq),
+                    agent_session_id: None,
+                    agent_session_path: Some(path.display().to_string()),
+                    agent_session_cursor: None,
+                    agent_process_pid: None,
+                    session_start_source: Some(start_source.into()),
+                    resume_argv: None,
+                },
+            ),
+        }))
+        .expect("session report json");
+        assert!(
+            reply.get("error").is_none(),
+            "session report error: {reply}"
+        );
+    }
+
+    fn report_omp_state(
+        app: &mut App,
+        pane_id: &str,
+        path: &Path,
+        seq: u64,
+        state: crate::api::schema::PaneAgentState,
+        background_jobs: Option<u32>,
+    ) {
+        let reply: Value = serde_json::from_str(&app.handle_api_request(Request {
+            id: format!("state-{seq}"),
+            method: Method::PaneReportAgent(crate::api::schema::PaneReportAgentParams {
+                pane_id: pane_id.into(),
+                source: "herdr:omp".into(),
+                agent: "omp".into(),
+                state,
+                message: None,
+                seq: Some(seq),
+                agent_session_id: None,
+                agent_session_path: Some(path.display().to_string()),
+                agent_session_cursor: None,
+                agent_process_pid: None,
+                resume_argv: None,
+                background_jobs,
+                compacting: None,
+                stop_reason: None,
+            }),
+        }))
+        .expect("state report json");
+        assert!(reply.get("error").is_none(), "state report error: {reply}");
+    }
+
+    fn fetch_transcript_through_server(app: &App, target: &str) -> Value {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handled = app.handle_deferred_transcript_request(
+            Request {
+                id: "tr-1".into(),
+                method: Method::AgentTranscript(AgentTranscriptParams {
+                    target: target.into(),
+                    before: None,
+                    after: None,
+                    limit: None,
+                    subagent: None,
+                    review: None,
+                    topic: None,
+                    max_bytes: None,
+                    held_from: None,
+                    relay_entries: false,
+                    guest: false,
+                }),
+            },
+            tx,
+        );
+        assert!(handled, "agent.transcript must be handled");
+        let raw = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("transcript worker reply");
+        serde_json::from_str(&raw).expect("valid transcript json")
+    }
+
+    #[test]
+    fn omp_refused_and_too_long_first_prompt_without_file_return_empty_page() {
+        let base = std::env::temp_dir().join(format!(
+            "herdr-omp-no-file-yet-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let sessions_dir = base.join("sessions").join("--tmp-proj--");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+
+        let (mut app, _terminal_id, pane_id) = test_omp_app();
+
+        // Case 1: Refused first prompt -> omp reports session, working, idle, no file created.
+        let refused_path = sessions_dir.join("2026-12-28T01-00-00-000Z_sess-refused.jsonl");
+        report_omp_session(&mut app, &pane_id, &refused_path, 1, "startup");
+        report_omp_state(
+            &mut app,
+            &pane_id,
+            &refused_path,
+            2,
+            crate::api::schema::PaneAgentState::Working,
+            None,
+        );
+        report_omp_state(
+            &mut app,
+            &pane_id,
+            &refused_path,
+            3,
+            crate::api::schema::PaneAgentState::Idle,
+            None,
+        );
+
+        let reply = fetch_transcript_through_server(&app, &pane_id);
+        assert!(
+            reply.get("error").is_none(),
+            "refused first prompt with no file must return empty page, got: {reply}"
+        );
+        assert_eq!(reply["result"]["entries"], json!([]));
+        assert_eq!(reply["result"]["session_id"], "sess-refused");
+
+        // Case 2: Too-long first prompt -> omp reports session, multiple working reports, idle, no file created.
+        let too_long_path = sessions_dir.join("2026-12-28T01-01-00-000Z_sess-toolong.jsonl");
+        report_omp_session(&mut app, &pane_id, &too_long_path, 4, "new");
+        report_omp_state(
+            &mut app,
+            &pane_id,
+            &too_long_path,
+            5,
+            crate::api::schema::PaneAgentState::Working,
+            None,
+        );
+        report_omp_state(
+            &mut app,
+            &pane_id,
+            &too_long_path,
+            6,
+            crate::api::schema::PaneAgentState::Working,
+            None,
+        );
+        report_omp_state(
+            &mut app,
+            &pane_id,
+            &too_long_path,
+            7,
+            crate::api::schema::PaneAgentState::Working,
+            None,
+        );
+        report_omp_state(
+            &mut app,
+            &pane_id,
+            &too_long_path,
+            8,
+            crate::api::schema::PaneAgentState::Idle,
+            None,
+        );
+
+        let reply2 = fetch_transcript_through_server(&app, &pane_id);
+        assert!(
+            reply2.get("error").is_none(),
+            "too-long first prompt with no file must return empty page, got: {reply2}"
+        );
+        assert_eq!(reply2["result"]["entries"], json!([]));
+        assert_eq!(reply2["result"]["session_id"], "sess-toolong");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn omp_old_path_report_after_relocation_keeps_background_jobs_while_other_session_is_rejected()
+    {
+        let base = std::env::temp_dir().join(format!(
+            "herdr-omp-reloc-report-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let old_path = base
+            .join("sessions")
+            .join("--tmp-old--")
+            .join("2026-12-28T01-00-00-000Z_sess-move.jsonl");
+        let new_path = base
+            .join("sessions")
+            .join("--tmp-new--")
+            .join("2026-12-28T01-00-00-000Z_sess-move.jsonl");
+        let other_path = base
+            .join("sessions")
+            .join("--tmp-other--")
+            .join("2026-12-28T01-05-00-000Z_sess-different.jsonl");
+
+        let (mut app, terminal_id, pane_id) = test_omp_app();
+        report_omp_session(&mut app, &pane_id, &old_path, 1, "startup");
+        report_omp_state(
+            &mut app,
+            &pane_id,
+            &old_path,
+            2,
+            crate::api::schema::PaneAgentState::Idle,
+            Some(1),
+        );
+        assert_eq!(
+            app.state.terminals[&terminal_id].reported_background_jobs,
+            Some(1)
+        );
+
+        // Server adopts the moved path after /move.
+        app.handle_internal_event_with_render_impact(
+            crate::events::AppEvent::OmpSessionPathRelocated {
+                terminal_id: terminal_id.clone(),
+                old_path: old_path.clone(),
+                new_path: new_path.clone(),
+            },
+        );
+        let (_, _, relocated_ref) = app.state.terminals[&terminal_id]
+            .current_session()
+            .expect("active session after relocation");
+        assert_eq!(
+            relocated_ref.value,
+            new_path.display().to_string(),
+            "relocation event must update active session to new_path"
+        );
+
+        // omp's refreshJobs still names old_path until its next agent_start: must be accepted
+        // as the same session so background job count updates and session stays on new_path.
+        report_omp_state(
+            &mut app,
+            &pane_id,
+            &old_path,
+            3,
+            crate::api::schema::PaneAgentState::Idle,
+            Some(2),
+        );
+        assert_eq!(
+            app.state.terminals[&terminal_id].reported_background_jobs,
+            Some(2),
+            "old-path report after relocation must keep background job count"
+        );
+        let (_, _, active_ref) = app.state.terminals[&terminal_id]
+            .current_session()
+            .expect("active session");
+        assert_eq!(
+            active_ref.value,
+            new_path.display().to_string(),
+            "adopted new_path must not revert to old_path"
+        );
+
+        // A genuinely different session must still be rejected.
+        report_omp_state(
+            &mut app,
+            &pane_id,
+            &other_path,
+            4,
+            crate::api::schema::PaneAgentState::Working,
+            Some(9),
+        );
+        assert_eq!(
+            app.state.terminals[&terminal_id].reported_background_jobs,
+            Some(2),
+            "different session report must be ignored"
+        );
+        assert_eq!(
+            app.state.terminals[&terminal_id].state,
+            crate::detect::AgentState::Idle
+        );
     }
 }

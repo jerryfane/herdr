@@ -524,6 +524,12 @@ struct ExtRecord {
 
 type ExternalIndex = ScannedIndex<ExternalRecords>;
 
+impl ExternalIndex {
+    fn new(format: ExternalFormat, path: &Path) -> Self {
+        ScannedIndex::with_target(path.to_path_buf(), ExternalRecords::new(format))
+    }
+}
+
 #[derive(Debug)]
 struct ExternalRecords {
     format: ExternalFormat,
@@ -576,10 +582,7 @@ fn cached_index(format: ExternalFormat, path: &Path) -> Arc<Mutex<ExternalIndex>
         Some(position) => cache.remove(position),
         None => ExtCacheSlot {
             key: (format, path.to_path_buf()),
-            index: Arc::new(Mutex::new(ScannedIndex::with_target(
-                path.to_path_buf(),
-                ExternalRecords::new(format),
-            ))),
+            index: Arc::new(Mutex::new(ExternalIndex::new(format, path))),
         },
     };
     let index = slot.index.clone();
@@ -602,7 +605,7 @@ fn with_index<T>(
     let file = match index.refresh() {
         Ok(file) => file,
         Err(error) => {
-            *index = ScannedIndex::with_target(path.to_path_buf(), ExternalRecords::new(format));
+            *index = ExternalIndex::new(format, path);
             return Err(error.into());
         }
     };
@@ -771,10 +774,11 @@ impl ExternalRecords {
 
     fn rebuild_branch(&mut self) {
         self.branch.clear();
-        if self.records.is_empty() {
+        let len = self.records.len();
+        if len == 0 {
             return;
         }
-        let leaf = (self.records.len() - 1) as u32;
+        let leaf = (len - 1) as u32;
 
         // If the newest record was written after its own child (swapped pair or
         // late-arriving parent), walk forward to the newest descendant so the
@@ -791,26 +795,73 @@ impl ExternalRecords {
             }
         }
 
-        // Walk the parent chain with a cycle guard (parents can appear on later
-        // lines than their children). If an ancestor's parent has not appeared
-        // yet (or was never written), bridge to the nearest earlier record in
-        // file order not already on the branch so neither earlier history nor
-        // newer turns are dropped.
-        let mut in_branch = HashSet::new();
-        let mut in_branch_ids: HashSet<&str> = HashSet::new();
+        // One rule for the parent walk: follow `parent` when it is present and
+        // not yet on the branch (neither by index nor by uuid). When a record's
+        // declared parent is missing OR already on the branch (a cycle or
+        // duplicate-uuid back-link), continue from the nearest earlier record
+        // in file order that is not yet on the branch (by index or uuid).
+        // Stop only at the start of the file or at a true rewind/root:
+        // - A rewind to an earlier turn sets `parent` to that earlier record
+        //   (present and not yet on the branch), so the walk jumps over the
+        //   abandoned turns between them without triggering the bridge.
+        // - A rewind to an empty conversation (or the real root at row 0) has
+        //   no declared parent (`parent == NO_PARENT` and not in
+        //   `unresolved_parents`), so the walk stops there and leaves earlier
+        //   abandoned turns hidden.
+        let mut in_branch = vec![false; len];
+        let mut in_branch_ids: HashSet<&str> = HashSet::with_capacity(len);
+        // Path-compressed union-find for the nearest earlier index not yet
+        // marked in `in_branch` / `in_branch_ids`, keeping repeated bridges O(N).
+        let mut prev_free: Vec<u32> = (0..len as u32).collect();
+        fn find_prev(prev_free: &mut [u32], mut x: u32) -> u32 {
+            let mut root = x;
+            while root != NO_PARENT && prev_free[root as usize] != root {
+                root = prev_free[root as usize];
+            }
+            while x != root {
+                let next = prev_free[x as usize];
+                prev_free[x as usize] = root;
+                x = next;
+            }
+            root
+        }
+
         let mut cursor = tip;
-        while cursor != NO_PARENT && in_branch.insert(cursor) {
-            in_branch_ids.insert(&self.records[cursor as usize].id);
+        while cursor != NO_PARENT && !in_branch[cursor as usize] {
+            let cursor_id = &*self.records[cursor as usize].id;
+            if !in_branch_ids.insert(cursor_id) {
+                break;
+            }
+            in_branch[cursor as usize] = true;
+            prev_free[cursor as usize] = cursor.checked_sub(1).unwrap_or(NO_PARENT);
+
             let next = self.records[cursor as usize].parent;
-            cursor = if next != NO_PARENT {
-                next
-            } else if self.unresolved_parents.contains(&cursor) {
-                (0..cursor)
-                    .rev()
-                    .find(|idx| !in_branch.contains(idx))
-                    .unwrap_or(NO_PARENT)
+            let need_bridge = if next != NO_PARENT {
+                in_branch[next as usize] || in_branch_ids.contains(&*self.records[next as usize].id)
             } else {
-                NO_PARENT
+                self.unresolved_parents.contains(&cursor)
+            };
+
+            cursor = if !need_bridge {
+                next
+            } else {
+                let mut probe = cursor
+                    .checked_sub(1)
+                    .map_or(NO_PARENT, |p| find_prev(&mut prev_free, p));
+                while probe != NO_PARENT {
+                    if in_branch[probe as usize]
+                        || in_branch_ids.contains(&*self.records[probe as usize].id)
+                    {
+                        let earlier = probe
+                            .checked_sub(1)
+                            .map_or(NO_PARENT, |p| find_prev(&mut prev_free, p));
+                        prev_free[probe as usize] = earlier;
+                        probe = earlier;
+                    } else {
+                        break;
+                    }
+                }
+                probe
             };
         }
 
@@ -819,9 +870,9 @@ impl ExternalRecords {
         // Recover sibling assistant lines, their tool results, and any hidden
         // attachment descendants so neither calls nor active `after` cursors
         // vanish while results arrive out of order.
-        let active_message_ids: Vec<Box<str>> = in_branch
-            .iter()
-            .filter_map(|&idx| self.message_ids.get(&idx).cloned())
+        let active_message_ids: Vec<Box<str>> = (0..len)
+            .filter(|&idx| in_branch[idx])
+            .filter_map(|idx| self.message_ids.get(&(idx as u32)).cloned())
             .collect();
         let mut hidden_queue = VecDeque::new();
         for mid in active_message_ids {
@@ -831,16 +882,21 @@ impl ExternalRecords {
                     if self.by_id.get(sib_id) != Some(&sib) {
                         continue;
                     }
-                    if !in_branch.contains(&sib) && !in_branch_ids.insert(sib_id) {
+                    if !in_branch[sib as usize] && !in_branch_ids.insert(sib_id) {
                         continue;
                     }
-                    in_branch.insert(sib);
+                    in_branch[sib as usize] = true;
                     hidden_queue.push_back(sib);
                     if let Some(calls) = self.tool_calls.get(&sib) {
                         for call_id in calls {
                             if let Some(&(res_idx, _)) = self.results.get(call_id) {
-                                in_branch.insert(res_idx);
-                                hidden_queue.push_back(res_idx);
+                                let res_id = &*self.records[res_idx as usize].id;
+                                if in_branch[res_idx as usize] {
+                                    hidden_queue.push_back(res_idx);
+                                } else if in_branch_ids.insert(res_id) {
+                                    in_branch[res_idx as usize] = true;
+                                    hidden_queue.push_back(res_idx);
+                                }
                             }
                         }
                     }
@@ -850,15 +906,22 @@ impl ExternalRecords {
         while let Some(parent_idx) = hidden_queue.pop_front() {
             if let Some(kids) = self.children.get(&parent_idx) {
                 for &kid in kids {
-                    if self.records[kid as usize].kind == ExtKind::Hidden && in_branch.insert(kid) {
+                    let kid_id = &*self.records[kid as usize].id;
+                    if self.records[kid as usize].kind == ExtKind::Hidden
+                        && !in_branch[kid as usize]
+                        && in_branch_ids.insert(kid_id)
+                    {
+                        in_branch[kid as usize] = true;
                         hidden_queue.push_back(kid);
                     }
                 }
             }
         }
 
-        self.branch = in_branch.into_iter().collect();
-        self.branch.sort_unstable();
+        self.branch = (0..len)
+            .filter(|&idx| in_branch[idx])
+            .map(|idx| idx as u32)
+            .collect();
     }
 
     // -----------------------------------------------------------------------
@@ -1058,8 +1121,24 @@ impl ExternalRecords {
                 head.logical_parent_uuid
                     .as_deref()
                     .filter(|p| !p.is_empty() && *p != uuid.as_ref())
+            })
+            .or_else(|| {
+                head.parent_uuid
+                    .as_deref()
+                    .filter(|p| !p.is_empty())
+                    .or_else(|| {
+                        head.logical_parent_uuid
+                            .as_deref()
+                            .filter(|p| !p.is_empty())
+                    })
             });
         let parent = match parent_key {
+            Some(p) if p == uuid.as_ref() => {
+                // Self-loop: keep as an explicit cycle (`parent = index`) so
+                // `rebuild_branch` bridges past it instead of treating it as a root.
+                self.needs_branch_rebuild = true;
+                index
+            }
             Some(p) => match self.by_id.get(p).copied() {
                 Some(parent_idx) => {
                     self.children.entry(parent_idx).or_default().push(index);
@@ -1078,7 +1157,11 @@ impl ExternalRecords {
             None => NO_PARENT,
         };
         let id: Box<str> = uuid.as_ref().into();
-        self.by_id.insert(id.clone(), index);
+        if self.by_id.insert(id.clone(), index).is_some() {
+            // Re-appended row with an existing uuid: force a full branch
+            // rebuild so the fast-path append cannot duplicate it on `branch`.
+            self.needs_branch_rebuild = true;
+        }
         self.last_record_prefix.clear();
         self.last_record_prefix
             .extend_from_slice(&body[..body.len().min(64)]);
@@ -5398,6 +5481,650 @@ mod tests {
         assert_eq!(streamed, fresh.entries);
     }
 
+    fn collect_all_before_pages(
+        format: ExternalFormat,
+        path: &Path,
+        sid: Option<&str>,
+        limit: u32,
+    ) -> Vec<TranscriptEntry> {
+        let mut chunks: Vec<Vec<TranscriptEntry>> = Vec::new();
+        let mut before: Option<String> = None;
+        for _ in 0..10_000 {
+            let page = read_page(
+                format,
+                path,
+                sid,
+                &PageRequest {
+                    before: before.clone(),
+                    limit: Some(limit),
+                    ..default_req()
+                },
+            )
+            .expect("before page must succeed");
+            chunks.push(page.entries);
+            match page.before {
+                Some(tok) => before = Some(tok),
+                None => break,
+            }
+        }
+        chunks.reverse();
+        chunks.into_iter().flatten().collect()
+    }
+
+    fn entry_texts(entries: &[TranscriptEntry]) -> Vec<&str> {
+        entries
+            .iter()
+            .filter_map(|e| match e {
+                TranscriptEntry::User { text, .. } | TranscriptEntry::Reply { text, .. } => {
+                    Some(text.as_str())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn duplicate_entry_ids(entries: &[TranscriptEntry]) -> usize {
+        let mut seen = HashSet::new();
+        let mut dups = 0usize;
+        for entry in entries {
+            if !seen.insert(entry.id()) {
+                dups += 1;
+            }
+        }
+        dups
+    }
+
+    fn claude_user(uuid: &str, parent: Option<&str>, sid: &str, text: &str) -> Value {
+        json!({
+            "type": "user", "uuid": uuid, "parentUuid": parent, "sessionId": sid,
+            "timestamp": "2026-12-27T10:00:00.000Z",
+            "message": {"role": "user", "content": text}
+        })
+    }
+
+    fn claude_assistant(
+        uuid: &str,
+        parent: Option<&str>,
+        sid: &str,
+        mid: &str,
+        text: &str,
+    ) -> Value {
+        json!({
+            "type": "assistant", "uuid": uuid, "parentUuid": parent, "sessionId": sid,
+            "timestamp": "2026-12-27T10:00:01.000Z",
+            "message": {"id": mid, "role": "assistant", "model": "claude-sonnet-4-6", "stop_reason": "end_turn",
+                "content": [{"type": "text", "text": text}]}
+        })
+    }
+
+    fn claude_boundary(uuid: &str, logical_parent: Option<&str>, sid: &str) -> Value {
+        json!({
+            "type": "system", "subtype": "compact_boundary", "uuid": uuid,
+            "parentUuid": null, "logicalParentUuid": logical_parent, "sessionId": sid,
+            "timestamp": "2026-12-27T10:00:02.000Z"
+        })
+    }
+
+    fn claude_compact_summary(uuid: &str, parent: &str, sid: &str) -> Value {
+        json!({
+            "type": "user", "uuid": uuid, "parentUuid": parent, "sessionId": sid,
+            "isCompactSummary": true,
+            "timestamp": "2026-12-27T10:00:02.500Z",
+            "message": {"role": "user", "content": "compacted summary text"}
+        })
+    }
+
+    #[test]
+    fn claude_walk_logical_parent_written_after_boundary_keeps_pre_compact_history() {
+        let dir = temp_dir("claude-walk-logical-parent-after-boundary");
+        let sid = "claude-walk-lpab-1";
+        let path = dir.join(format!("{sid}.jsonl"));
+        // Real case (Claude Code 2.1.173): compact_boundary names a tail row
+        // written three rows later whose parent chain leads back to the boundary:
+        // boundary -> tail -> kept -> summary -> boundary (loop).
+        write_lines(
+            &path,
+            &[
+                claude_user("u1", None, sid, "earlier one"),
+                claude_assistant("a1", Some("u1"), sid, "m1", "reply one"),
+                claude_user("u2", Some("a1"), sid, "earlier two"),
+                claude_assistant("a2", Some("u2"), sid, "m2", "reply two"),
+                claude_boundary("cb1", Some("tail1"), sid),
+                claude_compact_summary("sum1", "cb1", sid),
+                claude_user("kept1", Some("sum1"), sid, "kept message"),
+                claude_assistant("tail1", Some("kept1"), sid, "m3", "tail reply"),
+            ],
+        );
+        let full = collect_all_before_pages(ExternalFormat::Claude, &path, Some(sid), MAX_TURNS);
+        let paged = collect_all_before_pages(ExternalFormat::Claude, &path, Some(sid), 2);
+        let _ = fs::remove_dir_all(dir);
+
+        assert_eq!(duplicate_entry_ids(&full), 0);
+        assert_eq!(
+            entry_texts(&full),
+            [
+                "earlier one",
+                "reply one",
+                "earlier two",
+                "reply two",
+                "kept message",
+                "tail reply"
+            ]
+        );
+        assert!(full
+            .iter()
+            .any(|e| matches!(e, TranscriptEntry::Summary { .. })));
+        assert_eq!(paged, full);
+    }
+
+    #[test]
+    fn claude_walk_bridge_hits_descendant_keeps_earlier_history() {
+        let dir = temp_dir("claude-walk-bridge-descendant");
+        let sid = "claude-walk-bd-1";
+        let path = dir.join(format!("{sid}.jsonl"));
+        // Late parent whose own parent is missing: bridge lands on a side record
+        // hanging off the current branch, which must not stop the walk.
+        write_lines(
+            &path,
+            &[
+                claude_user("u1", None, sid, "one"),
+                claude_assistant("a1", Some("u1"), sid, "m1", "A1"),
+                claude_user("u2", Some("late-p"), sid, "two"),
+                claude_assistant("a2", Some("u2"), sid, "m2", "A2"),
+                json!({
+                    "type": "attachment", "uuid": "side1", "parentUuid": "u2", "sessionId": sid,
+                    "timestamp": "2026-12-27T10:00:02.000Z"
+                }),
+                json!({
+                    "type": "attachment", "uuid": "late-p", "parentUuid": "never-written", "sessionId": sid,
+                    "timestamp": "2026-12-27T10:00:03.000Z"
+                }),
+                claude_user("u3", Some("a2"), sid, "three"),
+            ],
+        );
+        let full = collect_all_before_pages(ExternalFormat::Claude, &path, Some(sid), MAX_TURNS);
+        let _ = fs::remove_dir_all(dir);
+
+        assert_eq!(duplicate_entry_ids(&full), 0);
+        assert_eq!(entry_texts(&full), ["one", "A1", "two", "A2", "three"]);
+    }
+
+    #[test]
+    fn claude_walk_parent_never_written_and_late_arrival() {
+        let dir = temp_dir("claude-walk-missing-and-late");
+        let sid = "claude-walk-ml-1";
+        let path = dir.join(format!("{sid}.jsonl"));
+        write_lines(
+            &path,
+            &[
+                claude_user("u1", None, sid, "first"),
+                claude_assistant("a1", Some("u1"), sid, "m1", "reply 1"),
+                claude_user("u2", Some("never-written"), sid, "second"),
+                claude_assistant("a2", Some("u2"), sid, "m2", "reply 2"),
+            ],
+        );
+        let p1 = read_page(ExternalFormat::Claude, &path, Some(sid), &default_req()).unwrap();
+        assert_eq!(
+            entry_texts(&p1.entries),
+            ["first", "reply 1", "second", "reply 2"]
+        );
+
+        // Child arrives before its parent.
+        append_raw(
+            &path,
+            &format!(
+                "{}\n",
+                claude_assistant("a3", Some("u3"), sid, "m3", "reply 3")
+            ),
+        );
+        let p2 = read_page(
+            ExternalFormat::Claude,
+            &path,
+            Some(sid),
+            &PageRequest {
+                after: Some(p1.after),
+                ..default_req()
+            },
+        )
+        .unwrap();
+        assert_eq!(entry_texts(&p2.entries), ["reply 3"]);
+
+        // Now parent `u3` arrives late.
+        append_raw(
+            &path,
+            &format!("{}\n", claude_user("u3", Some("a2"), sid, "third")),
+        );
+        let p3 = read_page(
+            ExternalFormat::Claude,
+            &path,
+            Some(sid),
+            &PageRequest {
+                after: Some(p2.after),
+                ..default_req()
+            },
+        )
+        .unwrap();
+        assert_eq!(entry_texts(&p3.entries), ["third"]);
+
+        let fresh = read_page(ExternalFormat::Claude, &path, Some(sid), &default_req()).unwrap();
+        let _ = fs::remove_dir_all(dir);
+        assert_eq!(duplicate_entry_ids(&fresh.entries), 0);
+        assert_eq!(
+            entry_texts(&fresh.entries),
+            ["first", "reply 1", "second", "reply 2", "reply 3", "third"]
+        );
+    }
+
+    #[test]
+    fn claude_walk_loop_of_one_and_many_rows_preserves_history() {
+        let dir = temp_dir("claude-walk-loops");
+        let sid1 = "claude-walk-loop-one";
+        let path1 = dir.join(format!("{sid1}.jsonl"));
+        write_lines(
+            &path1,
+            &[
+                claude_user("u1", None, sid1, "before self-loop"),
+                claude_assistant("a1", Some("u1"), sid1, "m1", "reply 1"),
+                claude_user("self1", Some("self1"), sid1, "self looping"),
+                claude_assistant("a2", Some("self1"), sid1, "m2", "reply 2"),
+            ],
+        );
+        let page1 = read_page(ExternalFormat::Claude, &path1, Some(sid1), &default_req()).unwrap();
+        assert_eq!(duplicate_entry_ids(&page1.entries), 0);
+        assert_eq!(
+            entry_texts(&page1.entries),
+            ["before self-loop", "reply 1", "self looping", "reply 2"]
+        );
+
+        let sid2 = "claude-walk-loop-many";
+        let path2 = dir.join(format!("{sid2}.jsonl"));
+        write_lines(
+            &path2,
+            &[
+                claude_user("u1", None, sid2, "before cycle"),
+                claude_assistant("a1", Some("u1"), sid2, "m1", "reply 1"),
+                claude_user("c1", Some("c3"), sid2, "cycle 1"),
+                claude_assistant("c2", Some("c1"), sid2, "m2", "cycle 2"),
+                claude_user("c3", Some("c2"), sid2, "cycle 3"),
+                claude_assistant("a4", Some("c3"), sid2, "m4", "after cycle"),
+            ],
+        );
+        let page2 = read_page(ExternalFormat::Claude, &path2, Some(sid2), &default_req()).unwrap();
+        let _ = fs::remove_dir_all(dir);
+        assert_eq!(duplicate_entry_ids(&page2.entries), 0);
+        assert_eq!(
+            entry_texts(&page2.entries),
+            [
+                "before cycle",
+                "reply 1",
+                "cycle 1",
+                "cycle 2",
+                "cycle 3",
+                "after cycle"
+            ]
+        );
+    }
+
+    #[test]
+    fn claude_walk_reappended_rows_same_uuid_no_duplicates_full_or_after() {
+        let dir = temp_dir("claude-walk-reappend-dup");
+        let sid = "claude-walk-reappend-1";
+        let path = dir.join(format!("{sid}.jsonl"));
+        let cb = claude_boundary("cb1", Some("missing-parent"), sid);
+        let sum = claude_compact_summary("sum1", "cb1", sid);
+        let beta = claude_user("u2", Some("sum1"), sid, "beta");
+        let a2 = claude_assistant("a2", Some("u2"), sid, "m2", "A2");
+        write_lines(
+            &path,
+            &[
+                claude_user("u1", None, sid, "alpha"),
+                claude_assistant("a1", Some("u1"), sid, "m1", "A1"),
+                cb.clone(),
+                sum.clone(),
+                beta.clone(),
+                a2.clone(),
+            ],
+        );
+        let p1 = read_page(ExternalFormat::Claude, &path, Some(sid), &default_req()).unwrap();
+        assert_eq!(duplicate_entry_ids(&p1.entries), 0);
+        assert_eq!(entry_texts(&p1.entries), ["alpha", "A1", "beta", "A2"]);
+
+        // Re-append boundary + summary + beta + A2 with identical uuids, then new turn gamma.
+        append_raw(
+            &path,
+            &format!(
+                "{}\n{}\n{}\n{}\n{}\n",
+                cb,
+                sum,
+                beta,
+                a2,
+                claude_user("u3", Some("a2"), sid, "gamma")
+            ),
+        );
+
+        // `after` poll must never deliver duplicate copies (either CursorExpired or only new entries).
+        match read_page(
+            ExternalFormat::Claude,
+            &path,
+            Some(sid),
+            &PageRequest {
+                after: Some(p1.after),
+                ..default_req()
+            },
+        ) {
+            Err(TranscriptError::CursorExpired) => {}
+            Ok(p2) => {
+                let mut combined = p1.entries.clone();
+                combined.extend(p2.entries);
+                assert_eq!(
+                    duplicate_entry_ids(&combined),
+                    0,
+                    "after poll must not duplicate re-appended entries"
+                );
+            }
+            Err(other) => panic!("unexpected error: {other:?}"),
+        }
+
+        let fresh = collect_all_before_pages(ExternalFormat::Claude, &path, Some(sid), MAX_TURNS);
+        assert_eq!(
+            duplicate_entry_ids(&fresh),
+            0,
+            "fresh page must not show re-appended rows twice"
+        );
+        assert_eq!(entry_texts(&fresh), ["alpha", "A1", "beta", "A2", "gamma"]);
+
+        // Single orphan row written twice must also show once.
+        let sid2 = "claude-walk-orphan-dup";
+        let path2 = dir.join(format!("{sid2}.jsonl"));
+        let orphan = claude_user("orp1", Some("never-exists"), sid2, "lonely");
+        write_lines(&path2, &[orphan.clone(), orphan]);
+        let fresh2 = read_page(ExternalFormat::Claude, &path2, Some(sid2), &default_req()).unwrap();
+        let _ = fs::remove_dir_all(dir);
+        assert_eq!(duplicate_entry_ids(&fresh2.entries), 0);
+        assert_eq!(entry_texts(&fresh2.entries), ["lonely"]);
+    }
+
+    #[test]
+    fn claude_walk_rewind_stays_hidden_and_sidechain_stays_out() {
+        let dir = temp_dir("claude-walk-rewind-sidechain");
+        let sid = "claude-walk-rs-1";
+        let path = dir.join(format!("{sid}.jsonl"));
+        write_lines(
+            &path,
+            &[
+                claude_user("u1", None, sid, "keep 1"),
+                claude_assistant("a1", Some("u1"), sid, "m1", "reply 1"),
+                claude_user("u2", Some("a1"), sid, "rewound prompt"),
+                claude_assistant("a2", Some("u2"), sid, "m2", "rewound reply"),
+                json!({
+                    "type": "user", "uuid": "sc1", "parentUuid": "a1", "sessionId": sid,
+                    "isSidechain": true,
+                    "timestamp": "2026-12-27T10:00:02.000Z",
+                    "message": {"role": "user", "content": "subagent prompt"}
+                }),
+                json!({
+                    "type": "assistant", "uuid": "sc2", "parentUuid": "sc1", "sessionId": sid,
+                    "isSidechain": true,
+                    "timestamp": "2026-12-27T10:00:02.500Z",
+                    "message": {"id": "msc", "role": "assistant", "model": "claude-sonnet-4-6", "stop_reason": "end_turn",
+                        "content": [{"type": "text", "text": "subagent reply"}]}
+                }),
+                // Rewind back to `a1`: hides u2 and a2.
+                claude_user("u3", Some("a1"), sid, "new branch"),
+                claude_assistant("a3", Some("u3"), sid, "m3", "new reply"),
+            ],
+        );
+        let full = read_page(ExternalFormat::Claude, &path, Some(sid), &default_req()).unwrap();
+        assert_eq!(duplicate_entry_ids(&full.entries), 0);
+        assert_eq!(
+            entry_texts(&full.entries),
+            ["keep 1", "reply 1", "new branch", "new reply"]
+        );
+
+        // Rewind to root (parentUuid: null, no logicalParentUuid) hides earlier branch.
+        let sid2 = "claude-walk-rewind-root";
+        let path2 = dir.join(format!("{sid2}.jsonl"));
+        write_lines(
+            &path2,
+            &[
+                claude_user("u1", None, sid2, "abandoned"),
+                claude_assistant("a1", Some("u1"), sid2, "m1", "abandoned reply"),
+                claude_user("u2", None, sid2, "fresh root"),
+                claude_assistant("a2", Some("u2"), sid2, "m2", "fresh reply"),
+            ],
+        );
+        let full2 = read_page(ExternalFormat::Claude, &path2, Some(sid2), &default_req()).unwrap();
+        let _ = fs::remove_dir_all(dir);
+        assert_eq!(entry_texts(&full2.entries), ["fresh root", "fresh reply"]);
+    }
+
+    #[test]
+    fn claude_walk_two_compactions_and_before_after_paging_match_full_read() {
+        let dir = temp_dir("claude-walk-two-compactions");
+        let sid = "claude-walk-2c-1";
+        let path = dir.join(format!("{sid}.jsonl"));
+        let rows = vec![
+            claude_user("u1", None, sid, "era 1"),
+            claude_assistant("a1", Some("u1"), sid, "m1", "r1"),
+            // Compaction 1: logical parent written after boundary (cycle).
+            claude_boundary("cb1", Some("t1"), sid),
+            claude_compact_summary("s1", "cb1", sid),
+            claude_user("u2", Some("s1"), sid, "era 2"),
+            claude_assistant("t1", Some("u2"), sid, "m2", "r2"),
+            claude_user("u3", Some("t1"), sid, "era 2b"),
+            claude_assistant("a3", Some("u3"), sid, "m3", "r3"),
+            // Compaction 2: missing logical parent.
+            claude_boundary("cb2", Some("missing-2"), sid),
+            claude_compact_summary("s2", "cb2", sid),
+            claude_user("u4", Some("s2"), sid, "era 3"),
+            claude_assistant("a4", Some("u4"), sid, "m4", "r4"),
+            claude_user("u5", Some("a4"), sid, "era 3b"),
+            claude_assistant("a5", Some("u5"), sid, "m5", "r5"),
+        ];
+
+        // Stream with `after` polls while appending two rows at a time.
+        write_lines(&path, &rows[..2]);
+        let mut cur = read_page(ExternalFormat::Claude, &path, Some(sid), &default_req()).unwrap();
+        let mut streamed = cur.entries.clone();
+        for chunk in rows[2..].chunks(2) {
+            let mut buf = String::new();
+            for row in chunk {
+                buf.push_str(&row.to_string());
+                buf.push('\n');
+            }
+            append_raw(&path, &buf);
+            match read_page(
+                ExternalFormat::Claude,
+                &path,
+                Some(sid),
+                &PageRequest {
+                    after: Some(cur.after.clone()),
+                    ..default_req()
+                },
+            ) {
+                Ok(next) => {
+                    streamed.extend(next.entries.clone());
+                    cur = next;
+                }
+                Err(TranscriptError::CursorExpired) => {
+                    cur = read_page(ExternalFormat::Claude, &path, Some(sid), &default_req())
+                        .unwrap();
+                    streamed = cur.entries.clone();
+                }
+                Err(e) => panic!("unexpected after error: {e:?}"),
+            }
+        }
+
+        let full = collect_all_before_pages(ExternalFormat::Claude, &path, Some(sid), MAX_TURNS);
+        let paged = collect_all_before_pages(ExternalFormat::Claude, &path, Some(sid), 2);
+        let _ = fs::remove_dir_all(dir);
+
+        assert_eq!(duplicate_entry_ids(&full), 0);
+        assert_eq!(
+            entry_texts(&full),
+            ["era 1", "r1", "era 2", "r2", "era 2b", "r3", "era 3", "r4", "era 3b", "r5"]
+        );
+        assert_eq!(
+            full.iter()
+                .filter(|e| matches!(e, TranscriptEntry::Summary { .. }))
+                .count(),
+            2
+        );
+        assert_eq!(paged, full);
+        assert_eq!(streamed, full);
+    }
+
+    #[test]
+    fn claude_walk_randomized_fixed_seed_invariants() {
+        let dir = temp_dir("claude-walk-random");
+        let mut seed: u64 = 0x5eed_cafe_1234_5678;
+        let mut next_u64 = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            seed
+        };
+
+        for case in 0..24u32 {
+            let sid = format!("claude-walk-rand-{case}");
+            let path = dir.join(format!("{sid}.jsonl"));
+            let mut rows: Vec<Value> = Vec::new();
+            let mut pre_compact_texts: Vec<String> = Vec::new();
+            let mut uuids: Vec<String> = Vec::new();
+
+            // Pre-compaction linear chain (always kept: no rewinds here).
+            let pre_turns = 2 + (next_u64() % 3) as usize;
+            let mut prev: Option<String> = None;
+            for t in 0..pre_turns {
+                let u = format!("pre-u-{t}");
+                let a = format!("pre-a-{t}");
+                let ut = format!("pre prompt {case}-{t}");
+                let at = format!("pre reply {case}-{t}");
+                rows.push(claude_user(&u, prev.as_deref(), &sid, &ut));
+                rows.push(claude_assistant(
+                    &a,
+                    Some(&u),
+                    &sid,
+                    &format!("pm-{t}"),
+                    &at,
+                ));
+                pre_compact_texts.push(ut);
+                pre_compact_texts.push(at);
+                uuids.push(u);
+                uuids.push(a.clone());
+                prev = Some(a);
+            }
+
+            // Compaction boundary with missing, self-loop, or forward-loop logicalParentUuid.
+            let cb_uuid = format!("cb-{case}");
+            let cb_mode = next_u64() % 3;
+            let cb_lp = match cb_mode {
+                0 => format!("missing-lp-{case}"),
+                1 => cb_uuid.clone(),
+                _ => "post-a-0".to_string(),
+            };
+            rows.push(claude_boundary(&cb_uuid, Some(&cb_lp), &sid));
+            uuids.push(cb_uuid.clone());
+            prev = Some(cb_uuid);
+
+            // Post-compaction rows with random missing parents, loops, and re-appended copies.
+            let post_turns = 3 + (next_u64() % 4) as usize;
+            for t in 0..post_turns {
+                let u = format!("post-u-{t}");
+                let a = format!("post-a-{t}");
+                let p_mode = next_u64() % 5;
+                let parent_u: Option<String> = match p_mode {
+                    0 => Some(format!("missing-u-{t}")),
+                    1 => Some(u.clone()), // 1-row loop
+                    2 => Some(a.clone()), // 2-row loop with assistant below
+                    _ => prev.clone(),
+                };
+                rows.push(claude_user(
+                    &u,
+                    parent_u.as_deref(),
+                    &sid,
+                    &format!("post prompt {case}-{t}"),
+                ));
+                rows.push(claude_assistant(
+                    &a,
+                    Some(&u),
+                    &sid,
+                    &format!("qm-{t}"),
+                    &format!("post reply {case}-{t}"),
+                ));
+                uuids.push(u.clone());
+                uuids.push(a.clone());
+                // Occasionally re-append the last pair with the same uuids.
+                if next_u64() % 3 == 0 {
+                    rows.push(claude_user(
+                        &u,
+                        parent_u.as_deref(),
+                        &sid,
+                        &format!("post prompt {case}-{t}"),
+                    ));
+                    rows.push(claude_assistant(
+                        &a,
+                        Some(&u),
+                        &sid,
+                        &format!("qm-{t}"),
+                        &format!("post reply {case}-{t}"),
+                    ));
+                }
+                prev = Some(a);
+            }
+
+            write_lines(&path, &rows);
+            let full =
+                collect_all_before_pages(ExternalFormat::Claude, &path, Some(&sid), MAX_TURNS);
+            let paged = collect_all_before_pages(ExternalFormat::Claude, &path, Some(&sid), 2);
+
+            assert_eq!(
+                duplicate_entry_ids(&full),
+                0,
+                "case {case}: duplicate entry ids in full read"
+            );
+            assert_eq!(paged, full, "case {case}: paged read must equal full read");
+            let texts = entry_texts(&full);
+            for expected in &pre_compact_texts {
+                assert!(
+                    texts.contains(&expected.as_str()),
+                    "case {case}: lost pre-compaction text {expected:?}"
+                );
+            }
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[ignore]
+    fn claude_walk_linear_speed_bench() {
+        let dir = temp_dir("claude-walk-speed");
+        for count in [8_000usize, 50_000usize] {
+            let sid = format!("claude-speed-{count}");
+            let path = dir.join(format!("{sid}.jsonl"));
+            {
+                let mut file = File::create(&path).unwrap();
+                for i in 0..count {
+                    writeln!(
+                        file,
+                        "{{\"type\":\"user\",\"uuid\":\"u{i}\",\"parentUuid\":\"missing-{i}\",\"sessionId\":\"{sid}\",\"timestamp\":\"2026-12-27T10:00:00.000Z\",\"message\":{{\"role\":\"user\",\"content\":\"msg {i}\"}}}}"
+                    )
+                    .unwrap();
+                }
+            }
+            let mut idx = ExternalIndex::new(ExternalFormat::Claude, &path);
+            let t0 = Instant::now();
+            idx.refresh().unwrap();
+            let total_ms = t0.elapsed().as_millis();
+            let t1 = Instant::now();
+            idx.rebuild_branch();
+            let rebuild_ms = t1.elapsed().as_millis();
+            assert_eq!(idx.branch.len(), count);
+            println!("bench_no_parents rows={count} refresh_ms={total_ms} rebuild_ms={rebuild_ms}");
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
     #[test]
     #[ignore]
     fn external_corpus_counts() {
@@ -5443,8 +6170,12 @@ mod tests {
             };
             let tree_calls = count_tree_tool_calls(format, path);
             total_tree_tool_calls += tree_calls;
+            let rows = fs::read_to_string(path)
+                .map(|s| s.lines().filter(|l| !l.trim().is_empty()).count())
+                .unwrap_or(0);
 
             let mut steps_served = 0usize;
+            let mut all_entries: Vec<TranscriptEntry> = Vec::new();
             let mut before: Option<String> = None;
             let mut failed = false;
             loop {
@@ -5460,6 +6191,7 @@ mod tests {
                             .iter()
                             .filter(|e| matches!(e, TranscriptEntry::Step { .. }))
                             .count();
+                        all_entries.extend(page.entries);
                         if page.before.is_none() {
                             break;
                         }
@@ -5475,6 +6207,19 @@ mod tests {
                 error_files += 1;
                 continue;
             }
+            let user_turns = all_entries
+                .iter()
+                .filter(|e| matches!(e, TranscriptEntry::User { .. }))
+                .count();
+            let duplicates = duplicate_entry_ids(&all_entries);
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("unknown");
+            println!(
+                "corpus_file name={name} rows={rows} entries={} user_turns={user_turns} duplicates={duplicates}",
+                all_entries.len()
+            );
             total_steps_served += steps_served;
             if tree_calls != steps_served {
                 diffs.push((file_idx, tree_calls, steps_served));

@@ -22,9 +22,10 @@ use super::external::ExternalFormat;
 use super::file_identity::{ctime_of_metadata, FileIdentity, UnixTimestamp};
 use super::inline_images::{
     advance_past_newline, continues_paragraph, count_byte_run, find_closing_backtick_run,
-    find_subslice, is_closing_fence, is_escaped, is_setext_underline, is_thematic_break,
-    line_position, list_marker_len, next_line_end, normalize_local_image_path, opening_fence,
-    opens_paragraph, starts_with_ascii_case_insensitive, strip_trailing_cr, text_column,
+    find_paragraph_end, find_subslice, is_closing_fence, is_escaped, is_setext_underline,
+    line_position, next_line_end, normalize_local_image_path, open_items, opening_fence,
+    opens_paragraph, starts_with_ascii_case_insensitive, strip_quotes, strip_trailing_cr,
+    text_column,
 };
 use super::TranscriptError;
 
@@ -603,6 +604,9 @@ pub(crate) fn extract_reply_file_mentions(markdown: &str) -> Vec<ExtractedMentio
     let mut in_paragraph = false;
     let mut in_quote = false;
     let mut items: Vec<usize> = Vec::new();
+    let mut quote_items: Vec<usize> = Vec::new();
+    // The end of the paragraph that the two memos below are about.
+    let mut paragraph_end = 0;
     let mut missing_tick_runs: u64 = 0;
     let mut missing_long_ticks: Vec<usize> = Vec::new();
     let mut missing_comment_end = false;
@@ -619,10 +623,9 @@ pub(crate) fn extract_reply_file_mentions(markdown: &str) -> Vec<ExtractedMentio
                 continue;
             }
             let (indent, depth, code_indent) = line_position(line, &items);
-            let goes_on = in_paragraph && continues_paragraph(line, &items, in_quote);
+            let goes_on = in_paragraph
+                && continues_paragraph(line, &items, in_quote.then_some(&quote_items[..]));
             if !goes_on {
-                missing_tick_runs = 0;
-                missing_long_ticks.clear();
                 in_paragraph &= depth == items.len() && !in_quote;
                 if depth < items.len() {
                     items.truncate(depth);
@@ -646,21 +649,8 @@ pub(crate) fn extract_reply_file_mentions(markdown: &str) -> Vec<ExtractedMentio
                     i = advance_past_newline(bytes, line_end);
                     continue;
                 }
-                let mut col = indent;
-                let mut is_break = is_thematic_break(text);
-                while let Some(marker_len) = list_marker_len(text).filter(|_| !is_break) {
-                    let marker = text[0];
-                    let after = &text[marker_len..];
-                    let marker_end = col + marker_len;
-                    col = text_column(after, marker_end);
-                    text = after.trim_ascii_start();
-                    if text.is_empty() || col > marker_end + 4 {
-                        col = marker_end + 1;
-                        text = &[];
-                    }
-                    items.push(col);
-                    is_break = text.first() != Some(&marker) && is_thematic_break(text);
-                }
+                let is_break;
+                (text, is_break) = open_items(text, indent, &mut items);
                 fence = opening_fence(text);
                 if text.is_empty() || is_break || fence.is_some() {
                     in_paragraph = false;
@@ -669,6 +659,12 @@ pub(crate) fn extract_reply_file_mentions(markdown: &str) -> Vec<ExtractedMentio
                 }
                 in_paragraph = opens_paragraph(text);
                 in_quote = text[0] == b'>';
+                quote_items.clear();
+                if in_quote {
+                    let quoted = strip_quotes(text);
+                    let col = text_column(quoted, 0);
+                    open_items(quoted.trim_ascii_start(), col, &mut quote_items);
+                }
             }
         }
 
@@ -676,16 +672,26 @@ pub(crate) fn extract_reply_file_mentions(markdown: &str) -> Vec<ExtractedMentio
             b'`' => {
                 let run_len = count_byte_run(bytes, i, b'`');
                 let after_open = i + run_len;
+                if paragraph_end < after_open {
+                    paragraph_end = find_paragraph_end(bytes, after_open, |line| {
+                        in_paragraph
+                            && continues_paragraph(
+                                line,
+                                &items,
+                                in_quote.then_some(&quote_items[..]),
+                            )
+                    });
+                    missing_tick_runs = 0;
+                    missing_long_ticks.clear();
+                }
                 let cached_miss = if run_len < 64 {
                     (missing_tick_runs & (1u64 << run_len)) != 0
                 } else {
                     missing_long_ticks.contains(&run_len)
                 };
                 if !cached_miss {
-                    let goes_on =
-                        |line: &[u8]| in_paragraph && continues_paragraph(line, &items, in_quote);
                     if let Some(close_end) =
-                        find_closing_backtick_run(bytes, after_open, run_len, goes_on)
+                        find_closing_backtick_run(&bytes[..paragraph_end], after_open, run_len)
                     {
                         let inner = &markdown[after_open..close_end - run_len];
                         if let Some(path) = extract_single_code_span_path(inner) {
@@ -1553,6 +1559,23 @@ mod tests {
         assert_ne!(guest.revision, owner.revision);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A lone backtick in one item of a quoted list must not hide the file that
+    /// the next item names.
+    #[test]
+    fn code_spans_in_quoted_lists_end_with_their_item_for_files_too() {
+        for markdown in [
+            "> 1. Press the ` key\n> 2. [report](/tmp/a.pdf)\n> 3. Press ` again",
+            "> - Press the ` key\n> - [report](/tmp/a.pdf)\n> - Press ` again",
+            "> > 1. Press the ` key\n> > 2. [report](/tmp/a.pdf)\n> > 3. Press ` again",
+        ] {
+            let paths: Vec<PathBuf> = extract_reply_file_mentions(markdown)
+                .into_iter()
+                .map(|mention| mention.path)
+                .collect();
+            assert_eq!(paths, [PathBuf::from("/tmp/a.pdf")], "{markdown:?}");
+        }
     }
 
     #[test]

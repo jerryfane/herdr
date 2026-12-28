@@ -394,13 +394,10 @@ pub struct TerminalState {
     pub metadata_tokens: crate::metadata_tokens::MetadataTokens,
     pub persisted_agent_session: Option<crate::agent_resume::PersistedAgentSession>,
     pub(crate) reported_agent_session_path: Option<ReportedAgentSessionPath>,
-    /// The exact omp session path on which this terminal has already observed a
-    /// completed turn or a second working report. Cleared when the active omp
-    /// session path changes (e.g. `/new`); kept across in-place relocation.
-    omp_session_with_content: Option<std::path::PathBuf>,
-    /// Tracks whether the current omp session path has already seen a working
-    /// report, so a second working report on the same path marks content.
-    omp_session_working_path: Option<std::path::PathBuf>,
+    /// Previous omp session path(s) relocated to the currently adopted path
+    /// after `/move`. Reports that still name a path we just relocated from
+    /// map to the adopted path so they stay part of the same live session.
+    relocated_omp_session_alias: Option<(Vec<std::path::PathBuf>, std::path::PathBuf)>,
     pub(crate) reported_agent_session_runtime: Option<ReportedAgentSessionRuntime>,
     /// In-process background jobs the agent counted with its newest accepted
     /// state report. `None` until this agent incarnation reports a count
@@ -581,8 +578,7 @@ impl TerminalState {
             metadata_tokens: crate::metadata_tokens::MetadataTokens::default(),
             persisted_agent_session: None,
             reported_agent_session_path: None,
-            omp_session_with_content: None,
-            omp_session_working_path: None,
+            relocated_omp_session_alias: None,
             reported_agent_session_runtime: None,
             reported_background_jobs: None,
             reported_compacting: None,
@@ -1579,6 +1575,8 @@ impl TerminalState {
         if crate::detect::session_identity_only_integration(&source, &agent_label) {
             return None;
         }
+        let session_ref =
+            session_ref.map(|r| self.canonicalize_relocated_omp_session_ref(&agent_label, r));
         if !crate::detect::full_lifecycle_hook_authority(&source, &agent_label)
             && self.recent_agent_process_exit.is_some_and(|exit| {
                 crate::detect::parse_agent_label(&agent_label) == Some(exit.agent)
@@ -1692,7 +1690,9 @@ impl TerminalState {
             self.agent_process_acquisition_pending = false;
         }
         let session_ref_changed = previous_session != current_session;
-        self.record_omp_session_activity(previous_state, state, session_ref_changed);
+        if session_ref_changed {
+            self.clear_stale_relocated_omp_session_alias();
+        }
         Some(TerminalStateMutation {
             effective_state_change,
             session_ref_changed,
@@ -2397,57 +2397,36 @@ impl TerminalState {
             })
     }
 
-    /// Whether this terminal has observed a completed turn or a second working
-    /// report while `path` was its active omp session path.
-    pub(crate) fn omp_session_known_to_have_content(&self, path: &std::path::Path) -> bool {
-        self.omp_session_with_content.as_deref() == Some(path)
-    }
-
-    fn sync_omp_session_content_path(&mut self) {
-        let current = self.current_omp_session_path();
-        if self.omp_session_with_content != current {
-            self.omp_session_with_content = None;
+    fn canonicalize_relocated_omp_session_ref(
+        &self,
+        agent_label: &str,
+        session_ref: crate::agent_resume::AgentSessionRef,
+    ) -> crate::agent_resume::AgentSessionRef {
+        if crate::detect::parse_agent_label(agent_label) != Some(crate::detect::Agent::Omp)
+            || session_ref.kind != crate::agent_resume::AgentSessionRefKind::Path
+        {
+            return session_ref;
         }
-        if self.omp_session_working_path != current {
-            self.omp_session_working_path = None;
-        }
-    }
-
-    fn record_omp_session_activity(
-        &mut self,
-        previous_state: AgentState,
-        reported_state: AgentState,
-        session_ref_changed: bool,
-    ) {
-        if session_ref_changed {
-            self.sync_omp_session_content_path();
-        }
-        let Some(path) = self.current_omp_session_path() else {
-            self.omp_session_with_content = None;
-            self.omp_session_working_path = None;
-            return;
-        };
-        if self.omp_session_with_content.as_ref() != Some(&path) {
-            self.omp_session_with_content = None;
-        }
-        if self.omp_session_working_path.as_ref() != Some(&path) {
-            self.omp_session_working_path = None;
-        }
-        if !session_ref_changed {
-            let turn_ended = matches!(previous_state, AgentState::Working | AgentState::Blocked)
-                && self.state == AgentState::Idle;
-            if turn_ended {
-                self.omp_session_with_content = Some(path.clone());
-            }
-            if reported_state == AgentState::Working && self.state == AgentState::Working {
-                if self.omp_session_working_path.as_ref() == Some(&path) {
-                    self.omp_session_with_content = Some(path.clone());
-                } else {
-                    self.omp_session_working_path = Some(path);
+        if let Some((old_paths, adopted_path)) = &self.relocated_omp_session_alias {
+            let incoming = std::path::Path::new(&session_ref.value);
+            if old_paths.iter().any(|old| old == incoming) {
+                if let Some(adopted_ref) = adopted_path
+                    .to_str()
+                    .and_then(crate::agent_resume::AgentSessionRef::path)
+                {
+                    return adopted_ref;
                 }
             }
-        } else if reported_state == AgentState::Working && self.state == AgentState::Working {
-            self.omp_session_working_path = Some(path);
+        }
+        session_ref
+    }
+
+    fn clear_stale_relocated_omp_session_alias(&mut self) {
+        let current = self.current_omp_session_path();
+        if let Some((_, adopted)) = &self.relocated_omp_session_alias {
+            if current.as_ref() != Some(adopted) {
+                self.relocated_omp_session_alias = None;
+            }
         }
     }
 
@@ -2507,11 +2486,18 @@ impl TerminalState {
                 changed = true;
             }
         }
-        if self.omp_session_with_content.as_deref() == Some(old_path) {
-            self.omp_session_with_content = Some(new_path.to_path_buf());
-        }
-        if self.omp_session_working_path.as_deref() == Some(old_path) {
-            self.omp_session_working_path = Some(new_path.to_path_buf());
+        if changed {
+            match &mut self.relocated_omp_session_alias {
+                Some((old_paths, adopted)) if adopted == old_path => {
+                    if !old_paths.iter().any(|p| p == old_path) {
+                        old_paths.push(old_path.to_path_buf());
+                    }
+                    *adopted = new_path.to_path_buf();
+                }
+                slot => {
+                    *slot = Some((vec![old_path.to_path_buf()], new_path.to_path_buf()));
+                }
+            }
         }
         changed
     }
@@ -2524,10 +2510,11 @@ impl TerminalState {
         cursor: Option<String>,
         process_pid: Option<u32>,
     ) {
+        let session_ref = self.canonicalize_relocated_omp_session_ref(agent, session_ref.clone());
         self.reported_agent_session_runtime = Some(ReportedAgentSessionRuntime {
             source: source.to_string(),
             agent: agent.to_string(),
-            session_ref: session_ref.clone(),
+            session_ref,
             cursor,
             process_pid,
         });
@@ -2566,7 +2553,7 @@ impl TerminalState {
         seq: Option<u64>,
         session_start_source: Option<String>,
     ) -> Option<TerminalStateMutation> {
-        let session_ref = session_ref?;
+        let session_ref = self.canonicalize_relocated_omp_session_ref(&agent_label, session_ref?);
         let known_agent = crate::detect::parse_agent_label(&agent_label);
         let process_present = known_agent.is_some()
             && self.detected_agent == known_agent
@@ -2792,7 +2779,7 @@ impl TerminalState {
         }
         let session_ref_changed = previous_session != current_session;
         if session_ref_changed {
-            self.sync_omp_session_content_path();
+            self.clear_stale_relocated_omp_session_alias();
         }
         let mutation = TerminalStateMutation {
             effective_state_change: self.recompute_effective_state(
@@ -3056,8 +3043,10 @@ impl TerminalState {
         session_ref: &crate::agent_resume::AgentSessionRef,
     ) -> bool {
         self.current_session_identity_for_persistence()
-            .is_some_and(|(_, _, kind, value)| {
-                kind == session_ref.kind && value == session_ref.value
+            .is_some_and(|(_, agent, kind, value)| {
+                let effective =
+                    self.canonicalize_relocated_omp_session_ref(&agent, session_ref.clone());
+                kind == effective.kind && value == effective.value
             })
     }
 
@@ -3815,8 +3804,7 @@ impl TerminalState {
         self.hook_authority = None;
         self.set_reported_resume(None);
         self.reported_agent_session_path = None;
-        self.omp_session_with_content = None;
-        self.omp_session_working_path = None;
+        self.relocated_omp_session_alias = None;
         self.reported_agent_session_runtime = None;
         self.reported_background_jobs = None;
         self.reported_compacting = None;
