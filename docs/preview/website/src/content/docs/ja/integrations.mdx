@@ -115,7 +115,7 @@ herdr integration install claude
 
 Claude 統合 v10 は、文書化された `SessionStart` の source 値 `startup`、`resume`、`clear`、`compact`、`fork` のみに一致します。これにより、ほかの Claude 互換フックを無効にせずに、Grok の `new` と `load` イベントがインポートされた Herdr の Claude フックを起動するのを防ぎます。アップグレード後に Claude 統合を再インストールして、従来のワイルドカードマッチャーを移行してください。Claude に新しい source 値が追加された場合は、統合の更新が必要です。
 
-Herdr はデフォルトで `~/.claude` を使い、`CLAUDE_CONFIG_DIR` が設定されていればそちらを使います。Claude の設定ディレクトリはあらかじめ存在している必要があります。インストールは `hooks/herdr-agent-state.sh` を書き込み、`settings.json` に Herdr のフックエントリを追加します。アンインストールは一致するフックエントリを削除し、フックスクリプトを削除します。
+Herdr はデフォルトで `~/.claude` を使い、`CLAUDE_CONFIG_DIR` が設定されていればそちらを使います。Claude の設定ディレクトリはあらかじめ存在している必要があります。インストールは `hooks/herdr-agent-state.sh` を書き込み、`settings.json` に Herdr のフックエントリを追加します。アンインストール時には該当するエントリを削除し、安全に削除できる場合はスクリプトも削除します。古いスクリプトが共有されている可能性がある場合、Herdr はファイルを残してパスを表示します。他の設定ディレクトリが使っていない場合に限り、手動で削除してください。
 
 Claude アカウントはそれぞれ独自の設定ディレクトリを持ち、そこにインテグレーションが必要です。アカウントを追加すると、Herdr がインテグレーションをインストールします。既存のアカウントでは `CLAUDE_CONFIG_DIR=<config_dir> herdr integration install claude` を実行し、エージェントを起動し直してください。インテグレーションがないと、Herdr からエージェントを再起動できません。1 つの `settings.json` を共有するアカウントでは、インストールは一度だけで十分です。別のアカウントから再度インストールすると、2 つ目のフックは追加されず、フックがそのアカウントに移ります。そのアカウントからアンインストールすると、フックはまだインストール済みの別のアカウントに戻ります。
 
@@ -129,7 +129,7 @@ herdr integration install codex
 
 Codex フックは、他のインテグレーションと同じローカルソケット API を通じてセッション識別を報告します。Codex の状態は Herdr の画面マニフェスト検出から得られます。
 
-Herdr はデフォルトで `~/.codex` を使い、`CODEX_HOME` が設定されていればそちらを使います。Codex の設定ディレクトリはあらかじめ存在している必要があります。インストールは `herdr-agent-state.sh` を書き込み、`hooks.json` を更新し、`config.toml` に `[features] hooks = true` があることを保証します。非推奨のトップレベル `codex_hooks` フラグが存在すれば削除もします。アンインストールは `hooks.json` から Herdr のエントリを削除してフックスクリプトを削除しますが、`config.toml` は変更しません。
+Herdr はデフォルトで `~/.codex` を使い、`CODEX_HOME` が設定されていればそちらを使います。Codex の設定ディレクトリはあらかじめ存在している必要があります。インストールは `herdr-agent-state.sh` を書き込み、`hooks.json` を更新し、`config.toml` に `[features] hooks = true` があることを保証します。非推奨のトップレベル `codex_hooks` フラグが存在すれば削除もします。アンインストール時には `hooks.json` から Herdr のエントリを削除し、安全に削除できる場合はスクリプトも削除します。`config.toml` は変更しません。古いスクリプトが共有されている可能性がある場合、Herdr はファイルを残してパスを表示します。他の設定ディレクトリが使っていない場合に限り、手動で削除してください。
 
 ## GitHub Copilot CLI
 

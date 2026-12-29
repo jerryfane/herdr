@@ -115,7 +115,7 @@ The hook reports Claude Code session identity to the local Herdr socket on sessi
 
 Claude integration v10 matches only the documented `SessionStart` sources: `startup`, `resume`, `clear`, `compact`, and `fork`. This prevents Grok's `new` and `load` events from launching the imported Herdr Claude hook, without disabling unrelated Claude-compatible hooks. Reinstall the Claude integration after upgrading to migrate the previous wildcard matcher. New Claude source values require an integration update.
 
-Herdr uses `~/.claude` by default, or `CLAUDE_CONFIG_DIR` when set. The Claude config directory must already exist. Install writes `hooks/herdr-agent-state.sh` and updates `settings.json` with Herdr hook entries. Uninstall removes the matching hook entries and deletes the hook script.
+Herdr uses `~/.claude` by default, or `CLAUDE_CONFIG_DIR` when set. The Claude config directory must already exist. Install writes `hooks/herdr-agent-state.sh` and updates `settings.json` with Herdr hook entries. Uninstall removes the matching entries and deletes the script when it is safe to do so. If an older script might still be shared, Herdr keeps it and prints its path. Delete it only if no other config directory uses it.
 
 Every Claude account has its own config directory and needs the integration there. Herdr installs it when you add an account. For an existing account, run `CLAUDE_CONFIG_DIR=<config_dir> herdr integration install claude`, then start its agents again; without it they cannot be restarted from Herdr. Accounts that share one `settings.json` need it only once: installing it again from another account moves the hook there instead of adding a second one. Uninstalling it from that account gives the hook back to an account that still has it installed.
 
@@ -129,7 +129,7 @@ herdr integration install codex
 
 The Codex hook reports session identity through the same local socket API used by other integrations. Codex state comes from Herdr's screen manifest detection.
 
-Herdr uses `~/.codex` by default, or `CODEX_HOME` when set. The Codex config directory must already exist. Install writes `herdr-agent-state.sh`, updates `hooks.json`, and ensures `[features] hooks = true` in `config.toml`. It also removes the deprecated top-level `codex_hooks` flag when present. Uninstall removes Herdr entries from `hooks.json` and deletes the hook script, but leaves `config.toml` unchanged.
+Herdr uses `~/.codex` by default, or `CODEX_HOME` when set. The Codex config directory must already exist. Install writes `herdr-agent-state.sh`, updates `hooks.json`, and ensures `[features] hooks = true` in `config.toml`. It also removes the deprecated top-level `codex_hooks` flag when present. Uninstall removes Herdr entries from `hooks.json`, leaves `config.toml` unchanged and deletes the script when it is safe to do so. If an older script might still be shared, Herdr keeps it and prints its path. Delete it only if no other config directory uses it.
 
 ## GitHub Copilot CLI
 
