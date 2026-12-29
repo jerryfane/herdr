@@ -427,14 +427,7 @@ fn topic_titles(session: &Path) -> Option<HashMap<String, String>> {
 /// `request.topic`'s, or of the subagent `request.subagent` or the gitmoot
 /// review `request.review` of either.
 pub(crate) fn read_page(path: &Path, request: &PageRequest) -> Result<Page, TranscriptError> {
-    let mut page = read_page_uncounted(path, request)?;
-    if request.guest {
-        for entry in &mut page.entries {
-            if let TranscriptEntry::Step { messages_sent, .. } = entry {
-                messages_sent.clear();
-            }
-        }
-    }
+    let page = read_page_uncounted(path, request)?;
     background_work::record_page(path, request, &page);
     Ok(page)
 }
@@ -1620,12 +1613,17 @@ impl View<'_> {
             };
             let mut entries = Vec::new();
             let start = match request.max_bytes {
-                Some(max_bytes) => {
-                    view.render_within(start, end, max_bytes as usize, &marks, &mut entries)?
-                }
+                Some(max_bytes) => view.render_within(
+                    start,
+                    end,
+                    max_bytes as usize,
+                    &marks,
+                    request.guest,
+                    &mut entries,
+                )?,
                 None => {
                     let owners = view.plan_owners(start, end);
-                    view.render_records(start, end, &mut entries, Some(&owners))?;
+                    view.render_records(start, end, &mut entries, Some(&owners), request.guest)?;
                     mark_origins(&mut entries, &marks);
                     start
                 }
@@ -1738,7 +1736,14 @@ impl View<'_> {
         };
         let mut entries = Vec::new();
         if let Some(seen) = changed_since {
-            self.resend_changed(seen, floor_at(served_floor), start, end, &mut entries)?;
+            self.resend_changed(
+                seen,
+                floor_at(served_floor),
+                start,
+                end,
+                request.guest,
+                &mut entries,
+            )?;
         }
         // Everything rendered so far precedes the new range: it is re-sent.
         let resent = changed_since.map(|_| {
@@ -1751,13 +1756,19 @@ impl View<'_> {
         let start = match request.max_bytes {
             Some(max_bytes) if changed_since.is_none() => {
                 let matched = marked()?;
-                let start =
-                    self.render_within(start, end, max_bytes as usize, &matched, &mut entries)?;
+                let start = self.render_within(
+                    start,
+                    end,
+                    max_bytes as usize,
+                    &matched,
+                    request.guest,
+                    &mut entries,
+                )?;
                 marks = Some(matched);
                 start
             }
             _ => {
-                self.render(start, end, &mut entries)?;
+                self.render(start, end, request.guest, &mut entries)?;
                 start
             }
         };
@@ -2287,9 +2298,10 @@ impl View<'_> {
         &self,
         start: usize,
         end: usize,
+        guest: bool,
         entries: &mut Vec<TranscriptEntry>,
     ) -> Result<(), TranscriptError> {
-        self.render_records(start, end, entries, None)
+        self.render_records(start, end, entries, None, guest)
     }
 
     /// The first todo result of every turn in `start..end`: the one its plan
@@ -2332,6 +2344,7 @@ impl View<'_> {
         end: usize,
         max_bytes: usize,
         marks: &[MarkedTurn],
+        guest: bool,
         entries: &mut Vec<TranscriptEntry>,
     ) -> Result<usize, TranscriptError> {
         if start == end {
@@ -2347,7 +2360,7 @@ impl View<'_> {
         let mut rendered: Vec<Vec<TranscriptEntry>> = Vec::new();
         for position in (start..end).rev() {
             let mut record = Vec::new();
-            self.render_records(position, position + 1, &mut record, Some(&owners))?;
+            self.render_records(position, position + 1, &mut record, Some(&owners), guest)?;
             mark_origins(&mut record, marks);
             let size: usize = record.iter().map(|entry| json_len(entry) + 1).sum();
             if size > 0 && kept_any && total + size > max_bytes {
@@ -2431,6 +2444,7 @@ impl View<'_> {
         end: usize,
         entries: &mut Vec<TranscriptEntry>,
         plan_owners: Option<&HashSet<usize>>,
+        guest: bool,
     ) -> Result<(), TranscriptError> {
         let mut planned = HashSet::new();
         for position in start..end {
@@ -2454,7 +2468,7 @@ impl View<'_> {
                         entries.push(user_entry(id.to_owned(), ts_ms, &text));
                     }
                 }
-                Kind::Assistant => self.render_assistant(position, None, entries)?,
+                Kind::Assistant => self.render_assistant(position, None, guest, entries)?,
                 Kind::TodoResult => {
                     let turn = self.turn_start(position);
                     let owns = match plan_owners {
@@ -2535,6 +2549,7 @@ impl View<'_> {
         &self,
         position: usize,
         changed_since: Option<u32>,
+        guest: bool,
         entries: &mut Vec<TranscriptEntry>,
     ) -> Result<(), TranscriptError> {
         let record = self.branch[position];
@@ -2651,7 +2666,7 @@ impl View<'_> {
                 None if lost => TranscriptStepStatus::Error,
                 None => TranscriptStepStatus::Running,
             };
-            let messages_sent = if tool == "bash" {
+            let messages_sent = if !guest && tool == "bash" {
                 if let Some(result_rec) = result {
                     let command = part
                         .arguments
@@ -2779,13 +2794,14 @@ impl View<'_> {
         floor: usize,
         start: usize,
         end: usize,
+        guest: bool,
         entries: &mut Vec<TranscriptEntry>,
     ) -> Result<(), TranscriptError> {
         if let Some(position) = (0..start)
             .rev()
             .find(|&position| self.kind(position) == Kind::Assistant)
         {
-            self.render_assistant(position, Some(seen), entries)?;
+            self.render_assistant(position, Some(seen), guest, entries)?;
         }
         entries.extend(self.continued_end(start)?);
         let mut resent = HashSet::new();

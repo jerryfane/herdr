@@ -6791,6 +6791,72 @@ fn guest_read_page_omits_messages_sent() {
 }
 
 #[test]
+fn guest_page_max_bytes_does_not_count_omitted_messages_sent() {
+    let mut session = Fixture::new("sent-guest-max-bytes");
+    let body = "x".repeat(3000);
+    for turn in 0..12 {
+        session.user(&format!("Turn {turn}"));
+        let call_id = format!("c{turn}");
+        let reply_to = 9000 + turn;
+        let saved_id = 9100 + turn;
+        session.assistant(
+            vec![call(
+                &call_id,
+                "bash",
+                Some("Send reply"),
+                json!({"command": format!("gitmoot message reply {reply_to} '{body}'")}),
+            )],
+            "toolUse",
+        );
+        session.result_text(
+            &call_id,
+            "bash",
+            false,
+            &format!(
+                "saved message {saved_id} from alpha to beta; notification=queued; no acknowledgment required\n"
+            ),
+            json!({}),
+        );
+    }
+
+    let owner = read_page(
+        &session.path,
+        &PageRequest {
+            max_bytes: Some(8192),
+            ..PageRequest::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        owner.before.is_some(),
+        "owner page should hit max_bytes budget with 3000-char messages_sent"
+    );
+    assert!(
+        owner.entries.len() < 24,
+        "owner page should be truncated by messages_sent payload"
+    );
+
+    let guest = read_page(
+        &session.path,
+        &PageRequest {
+            guest: true,
+            max_bytes: Some(8192),
+            ..PageRequest::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(guest.entries.len(), 24, "guest page must fit all 12 turns");
+    assert!(
+        guest.before.is_none(),
+        "guest page must not paginate early due to omitted messages_sent"
+    );
+    assert!(
+        step_messages_sent(&guest.entries).iter().all(Vec::is_empty),
+        "guest page must never carry messages_sent"
+    );
+}
+
+#[test]
 fn bash_step_does_not_pair_multiple_background_replies_but_pairs_and_and_2_to_1() {
     use crate::api::schema::TranscriptSentMessage;
 

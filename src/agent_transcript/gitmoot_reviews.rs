@@ -113,12 +113,22 @@ const GITMOOT_ORG_ROLE_ENV_VAR: &str = "GITMOOT_ORG_ROLE";
 static MESSAGE_PANES: LazyLock<Mutex<MessagePanes>> =
     LazyLock::new(|| Mutex::new(MessagePanes::default()));
 
+/// One entry in [`MessagePanes`].
+struct MessagePaneEntry {
+    pane_id: String,
+    seq: u64,
+    /// True when the pane was recorded from a received `Note` rather than a
+    /// sender's `Step`, so recipient panes take precedence over sender panes.
+    from_note: bool,
+}
+
 /// Bounded LRU map from gitmoot message ID to the Herdr pane ID whose
-/// transcript emitted a note referencing that message.
+/// transcript referenced that message. Received `Note` entries take precedence
+/// over sender `Step` entries regardless of load order.
 struct MessagePanes {
     capacity: usize,
     seq: u64,
-    entries: HashMap<String, (String, u64)>,
+    entries: HashMap<String, MessagePaneEntry>,
     order: std::collections::VecDeque<(String, u64)>,
 }
 
@@ -138,14 +148,28 @@ impl MessagePanes {
         }
     }
 
-    fn insert(&mut self, message_id: &str, pane_id: &str) {
+    fn insert(&mut self, message_id: &str, pane_id: &str, from_note: bool) {
         if self.capacity == 0 || message_id.is_empty() || pane_id.is_empty() {
+            return;
+        }
+        if !from_note
+            && self
+                .entries
+                .get(message_id)
+                .is_some_and(|entry| entry.from_note)
+        {
             return;
         }
         self.seq = self.seq.wrapping_add(1);
         let seq = self.seq;
-        self.entries
-            .insert(message_id.to_owned(), (pane_id.to_owned(), seq));
+        self.entries.insert(
+            message_id.to_owned(),
+            MessagePaneEntry {
+                pane_id: pane_id.to_owned(),
+                seq,
+                from_note,
+            },
+        );
         self.order.push_back((message_id.to_owned(), seq));
         while self.entries.len() > self.capacity {
             let Some((old_id, old_seq)) = self.order.pop_front() else {
@@ -154,24 +178,21 @@ impl MessagePanes {
             if self
                 .entries
                 .get(&old_id)
-                .is_some_and(|(_, current_seq)| *current_seq == old_seq)
+                .is_some_and(|entry| entry.seq == old_seq)
             {
                 self.entries.remove(&old_id);
             }
         }
         if self.order.len() > self.capacity.saturating_mul(2) {
-            self.order.retain(|(id, seq)| {
-                self.entries
-                    .get(id)
-                    .is_some_and(|(_, current_seq)| *current_seq == *seq)
-            });
+            self.order
+                .retain(|(id, seq)| self.entries.get(id).is_some_and(|entry| entry.seq == *seq));
         }
     }
 
     fn get(&self, message_id: &str) -> Option<String> {
         self.entries
             .get(message_id)
-            .map(|(pane_id, _)| pane_id.clone())
+            .map(|entry| entry.pane_id.clone())
     }
 
     fn remember_entries(&mut self, pane_id: &str, entries: &[TranscriptEntry]) {
@@ -183,18 +204,18 @@ impl MessagePanes {
                 TranscriptEntry::Note { message_ids, .. } => {
                     for id in message_ids {
                         if normalize::is_message_id(id) {
-                            self.insert(id, pane_id);
+                            self.insert(id, pane_id, true);
                         }
                     }
                 }
                 TranscriptEntry::Step { messages_sent, .. } => {
                     for sent in messages_sent {
                         if normalize::is_message_id(&sent.id) {
-                            self.insert(&sent.id, pane_id);
+                            self.insert(&sent.id, pane_id, false);
                         }
                         if let Some(reply_to) = sent.reply_to.as_deref() {
                             if normalize::is_message_id(reply_to) {
-                                self.insert(reply_to, pane_id);
+                                self.insert(reply_to, pane_id, false);
                             }
                         }
                     }
@@ -2472,6 +2493,10 @@ struct ShellWord {
 struct ShellSegment {
     words: Vec<ShellWord>,
     stdout_redirected: bool,
+    /// Its errors go to a file or `/dev/null`.
+    stderr_redirected: bool,
+    /// Inside a `$( )`: its output goes into a word, not to the terminal.
+    captured: bool,
     has_heredoc: bool,
     in_loop: bool,
     branch_tags: Vec<(usize, usize)>,
@@ -2497,6 +2522,8 @@ enum CompoundBlock {
     },
     Group {
         start_seg: usize,
+        /// A `$( )` rather than a subshell or `{ }`.
+        captured: bool,
     },
 }
 
@@ -2618,6 +2645,7 @@ impl ShellLexer {
                 "{" => {
                     self.block_stack.push(CompoundBlock::Group {
                         start_seg: self.segments.len(),
+                        captured: false,
                     });
                     return;
                 }
@@ -2640,6 +2668,7 @@ impl ShellLexer {
         let has_heredoc = std::mem::replace(&mut self.segment_has_heredoc, false);
         let eff_stdout_redir =
             self.stdout_redirected || (self.stdout_to_stderr && self.stderr_redirected);
+        let stderr_redirected = self.stderr_redirected;
         self.stdout_redirected = false;
         self.stdout_to_stderr = false;
         self.stderr_redirected = false;
@@ -2651,7 +2680,7 @@ impl ShellLexer {
                 .iter()
                 .rposition(|b| matches!(b, CompoundBlock::Group { .. }))
             {
-                if let CompoundBlock::Group { start_seg } = self.block_stack.remove(pos) {
+                if let CompoundBlock::Group { start_seg, .. } = self.block_stack.remove(pos) {
                     if eff_stdout_redir {
                         for seg in &mut self.segments[start_seg..] {
                             seg.stdout_redirected = true;
@@ -2680,7 +2709,7 @@ impl ShellLexer {
             let start_seg = match self.block_stack.remove(pos) {
                 CompoundBlock::Loop { start_seg }
                 | CompoundBlock::If { start_seg, .. }
-                | CompoundBlock::Group { start_seg } => start_seg,
+                | CompoundBlock::Group { start_seg, .. } => start_seg,
             };
             if eff_stdout_redir {
                 for seg in &mut self.segments[start_seg..] {
@@ -2715,10 +2744,16 @@ impl ShellLexer {
                     })
                     .collect()
             };
+            let captured = self
+                .block_stack
+                .iter()
+                .any(|b| matches!(b, CompoundBlock::Group { captured: true, .. }));
             let pushed_idx = self.segments.len();
             self.segments.push(ShellSegment {
                 words: std::mem::take(&mut self.words),
                 stdout_redirected: eff_stdout_redir,
+                stderr_redirected,
+                captured,
                 has_heredoc,
                 in_loop,
                 branch_tags,
@@ -2773,17 +2808,19 @@ fn consume_pending_heredocs(
 
 /// Tokenizes a shell command string into statement segments split on unquoted
 /// separators (`;`, `&&`, `||`, `|`, `|&`, `\n`, `(`, `)`, standalone `&`),
-/// stripping unquoted `#` shell comments, redirection operators and their
-/// target words (`>`, `>>`, `<`, `2>&1`, `&>`, etc.), heredoc bodies, and
-/// leading shell control keywords (`if`, `then`, `elif`, `else`, `do`, `while`,
-/// `until`, `!`, `{`), while preserving empty quoted arguments (`''`, `""`) so
-/// value-taking flags cannot swallow the following flag, and recording stdout
-/// redirection, heredocs, loop nesting, and enclosing `if`/`elif`/`else` branch
-/// groups.
+/// stripping unquoted `#` shell comments, arithmetic `((...))` / `$((...))`
+/// bodies, redirection operators and their target words (`>`, `>>`, `<`,
+/// `2>&1`, `&>`, etc.), heredoc bodies, and leading shell control keywords
+/// (`if`, `then`, `elif`, `else`, `do`, `while`, `until`, `!`, `{`), while
+/// preserving empty quoted arguments (`''`, `""`) so value-taking flags cannot
+/// swallow the following flag, and recording redirection, `$( )` capture,
+/// heredocs, loop nesting, and enclosing `if`/`elif`/`else` branch groups.
+/// The flag tells whether a statement runs in the background.
 fn tokenize_shell_segments_with_meta(command: &str) -> (Vec<ShellSegment>, bool) {
     let mut lexer = ShellLexer::default();
     let mut in_single = false;
     let mut in_double = false;
+    let mut arith_paren_depth: Option<usize> = None;
     let mut chars = command.chars().peekable();
 
     while let Some(ch) = chars.next() {
@@ -2796,6 +2833,9 @@ fn tokenize_shell_segments_with_meta(command: &str) -> (Vec<ShellSegment>, bool)
                     let _ = chars.next();
                     continue;
                 }
+                if arith_paren_depth.is_some() {
+                    continue;
+                }
                 if in_double && !matches!(next, '"' | '\\' | '$' | '`') {
                     lexer.current.push('\\');
                 }
@@ -2806,22 +2846,51 @@ fn tokenize_shell_segments_with_meta(command: &str) -> (Vec<ShellSegment>, bool)
         }
         if !in_double && ch == '\'' {
             in_single = !in_single;
-            lexer.saw_quote = true;
+            if arith_paren_depth.is_none() {
+                lexer.saw_quote = true;
+            }
             continue;
         }
         if !in_single && ch == '"' {
             in_double = !in_double;
-            lexer.saw_quote = true;
+            if arith_paren_depth.is_none() {
+                lexer.saw_quote = true;
+            }
             continue;
         }
         if in_double {
-            if matches!(ch, '$' | '`') {
-                lexer.current_has_expansion = true;
+            if arith_paren_depth.is_none() {
+                if matches!(ch, '$' | '`') {
+                    lexer.current_has_expansion = true;
+                }
+                lexer.current.push(ch);
             }
-            lexer.current.push(ch);
             continue;
         }
         if !in_single {
+            if let Some(paren_depth) = arith_paren_depth.as_mut() {
+                if ch == '(' {
+                    *paren_depth += 1;
+                } else if ch == ')' {
+                    if *paren_depth > 0 {
+                        *paren_depth -= 1;
+                    } else if chars.peek() == Some(&')') {
+                        let _ = chars.next();
+                        arith_paren_depth = None;
+                    }
+                }
+                continue;
+            }
+            if ch == '(' && chars.peek() == Some(&'(') {
+                let _ = chars.next();
+                if lexer.current.ends_with('$') {
+                    lexer.current_has_expansion = true;
+                } else {
+                    lexer.flush_word();
+                }
+                arith_paren_depth = Some(0);
+                continue;
+            }
             if ch == '#' && lexer.current.is_empty() && !lexer.saw_quote {
                 for c in chars.by_ref() {
                     if c == '\n' {
@@ -2848,12 +2917,14 @@ fn tokenize_shell_segments_with_meta(command: &str) -> (Vec<ShellSegment>, bool)
                         }
                     }
                 }
+                let captured = ch == '(' && lexer.current.ends_with('$');
                 lexer.flush_segment(continues_pipeline);
                 if ch == '\n' {
                     consume_pending_heredocs(&mut lexer, &mut chars);
                 } else if ch == '(' {
                     lexer.block_stack.push(CompoundBlock::Group {
                         start_seg: lexer.segments.len(),
+                        captured,
                     });
                 } else if ch == ')' {
                     lexer.pending_close_paren = true;
@@ -2966,7 +3037,9 @@ fn tokenize_shell_segments_with_meta(command: &str) -> (Vec<ShellSegment>, bool)
                 lexer.current_has_expansion = true;
             }
         }
-        lexer.current.push(ch);
+        if arith_paren_depth.is_none() {
+            lexer.current.push(ch);
+        }
     }
     if in_single || in_double {
         lexer.current_has_expansion = true;
@@ -3082,8 +3155,11 @@ struct MessageDispatch {
     reply_to: Option<String>,
     send_to: Option<String>,
     text: Option<String>,
-    in_loop: bool,
-    has_branch: bool,
+    stdout_redirected: bool,
+    /// Whether the output shows this send's receipt or its error, once and in
+    /// the order of the command. Without that, a receipt read from a file or
+    /// printed later can stand in its place.
+    outcome_shown: bool,
 }
 
 /// Parsed `gitmoot message reply|send` invocations in a single `bash` command.
@@ -3122,7 +3198,7 @@ fn message_command_args(words: &[ShellWord]) -> Option<(MessageKind, &[ShellWord
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum MessageOutcome {
     Saved { id: String, to: String },
-    Refused { kind: MessageKind },
+    Failed { kind: MessageKind },
 }
 
 fn parse_saved_receipt(raw_line: &str) -> Option<MessageOutcome> {
@@ -3159,15 +3235,15 @@ fn parse_saved_receipt(raw_line: &str) -> Option<MessageOutcome> {
     })
 }
 
-fn parse_refusal_line(raw_line: &str) -> Option<MessageOutcome> {
+fn parse_error_line(raw_line: &str) -> Option<MessageOutcome> {
     let line = raw_line.trim();
-    if line.starts_with("message reply: refusing") || line.contains(": message reply: refusing") {
-        return Some(MessageOutcome::Refused {
+    if line.starts_with("message reply: ") || line.contains(": message reply: ") {
+        return Some(MessageOutcome::Failed {
             kind: MessageKind::Reply,
         });
     }
-    if line.starts_with("message send: refusing") || line.contains(": message send: refusing") {
-        return Some(MessageOutcome::Refused {
+    if line.starts_with("message send: ") || line.contains(": message send: ") {
+        return Some(MessageOutcome::Failed {
             kind: MessageKind::Send,
         });
     }
@@ -3182,9 +3258,8 @@ fn truncate_sent_text(text: &str) -> (String, bool) {
 }
 
 impl SentMessageCommand {
-    /// Parses `gitmoot message reply|send` invocations in `command` whose
-    /// stdout is not redirected. Returns `None` when the command does not
-    /// invoke `gitmoot message reply|send` with visible output.
+    /// Parses `gitmoot message reply|send` invocations in `command`. Returns
+    /// `None` when there are none or the output of all of them is redirected.
     pub(super) fn parse(command: &str) -> Option<Self> {
         if !may_send_gitmoot_message(command) {
             return None;
@@ -3192,9 +3267,6 @@ impl SentMessageCommand {
         let mut dispatches = Vec::new();
         let (segments, has_background) = tokenize_shell_segments_with_meta(command);
         for segment in segments {
-            if segment.stdout_redirected {
-                continue;
-            }
             let Some((kind, arg_words)) = message_command_args(&segment.words) else {
                 continue;
             };
@@ -3263,11 +3335,15 @@ impl SentMessageCommand {
                 reply_to,
                 send_to,
                 text,
-                in_loop: segment.in_loop,
-                has_branch: !segment.branch_tags.is_empty(),
+                stdout_redirected: segment.stdout_redirected,
+                outcome_shown: !segment.stdout_redirected
+                    && !segment.stderr_redirected
+                    && !segment.captured
+                    && !segment.in_loop
+                    && segment.branch_tags.is_empty(),
             });
         }
-        (!dispatches.is_empty()).then_some(Self {
+        (!dispatches.iter().all(|d| d.stdout_redirected)).then_some(Self {
             dispatches,
             has_background,
         })
@@ -3275,8 +3351,8 @@ impl SentMessageCommand {
 
     /// Extracts sent-message entries from the `bash` tool result `output`.
     /// Only receipts (`saved message ...`) produce items; `reply_to` and `text`
-    /// are attached only when every receipt and refusal pairs unambiguously
-    /// with the parsed dispatches in order and count.
+    /// are attached only when the output shows the outcome of every dispatch
+    /// and those pair with the dispatches in order and count.
     pub(super) fn extract_sent(&self, output: &str) -> Vec<TranscriptSentMessage> {
         if !output.contains("saved message ") {
             return Vec::new();
@@ -3287,7 +3363,7 @@ impl SentMessageCommand {
             if let Some(outcome) = parse_saved_receipt(line) {
                 has_saved = true;
                 outcomes.push(outcome);
-            } else if let Some(outcome) = parse_refusal_line(line) {
+            } else if let Some(outcome) = parse_error_line(line) {
                 outcomes.push(outcome);
             }
         }
@@ -3296,10 +3372,10 @@ impl SentMessageCommand {
         }
         let can_pair = self.dispatches.len() == outcomes.len()
             && !(self.has_background && self.dispatches.len() > 1)
-            && self.dispatches.iter().all(|d| !d.in_loop && !d.has_branch)
+            && self.dispatches.iter().all(|d| d.outcome_shown)
             && self.dispatches.iter().zip(outcomes.iter()).all(
                 |(dispatch, outcome)| match outcome {
-                    MessageOutcome::Refused { kind } => dispatch.kind == *kind,
+                    MessageOutcome::Failed { kind } => dispatch.kind == *kind,
                     MessageOutcome::Saved { to, .. } => match dispatch.kind {
                         MessageKind::Reply => true,
                         MessageKind::Send => dispatch
@@ -6898,6 +6974,48 @@ mod tests {
         assert_eq!(panes.get("102").as_deref(), Some("w1:p3"));
     }
 
+    #[test]
+    fn message_panes_note_wins_over_sent_step_in_either_order() {
+        let recipient_note = TranscriptEntry::Note {
+            id: "n1".into(),
+            ts_ms: 1,
+            source: crate::api::schema::TranscriptNoteSource::Gitmoot,
+            title: "message from alpha".into(),
+            from: Some("alpha".into()),
+            body: "hi".into(),
+            message_ids: vec!["990011".into()],
+        };
+        let sender_step = TranscriptEntry::Step {
+            id: "a1:c1".into(),
+            ts_ms: 1,
+            tool: "bash".into(),
+            intent: "Send message".into(),
+            status: crate::api::schema::TranscriptStepStatus::Ok,
+            detail: Some("GITMOOT_ORG_ROLE=alpha gitmoot message send beta 'hi'".into()),
+            messages_sent: vec![TranscriptSentMessage {
+                id: "990011".into(),
+                to: "beta".into(),
+                reply_to: None,
+                text: Some("hi".into()),
+                text_truncated: false,
+            }],
+        };
+
+        // Recipient page loaded first, then sender page.
+        let mut panes = MessagePanes::with_capacity(8);
+        panes.remember_entries("paneB", std::slice::from_ref(&recipient_note));
+        assert_eq!(panes.get("990011").as_deref(), Some("paneB"));
+        panes.remember_entries("paneA", std::slice::from_ref(&sender_step));
+        assert_eq!(panes.get("990011").as_deref(), Some("paneB"));
+
+        // Sender page loaded first, then recipient page.
+        let mut panes = MessagePanes::with_capacity(8);
+        panes.remember_entries("paneA", &[sender_step]);
+        assert_eq!(panes.get("990011").as_deref(), Some("paneA"));
+        panes.remember_entries("paneB", &[recipient_note]);
+        assert_eq!(panes.get("990011").as_deref(), Some("paneB"));
+    }
+
     struct TrackingRunner {
         shows: Mutex<HashMap<String, Value>>,
         exports: Mutex<HashMap<String, Vec<Reply>>>,
@@ -7718,5 +7836,142 @@ mod tests {
         assert!(format!("{:?}", p_final.entries).contains("final verdict"));
         assert!(lock(&gm.exports).slots["run-live"].complete());
         let _ = std::fs::remove_dir_all(&gm.dir);
+    }
+
+    #[test]
+    fn arithmetic_shift_does_not_start_heredoc_for_review_or_sent_message() {
+        let review_cmd = "N=$((1<<4))\ngitmoot review request --repo a/b --pr 5 --head-sha abc123 --message \"hi\"";
+        let parsed_review = RequestCommand::parse(review_cmd).expect("review request parsed");
+        assert_eq!(parsed_review.dispatches.len(), 1);
+        assert_eq!(
+            parsed_review.dispatches[0].args.repo.as_deref(),
+            Some("a/b")
+        );
+        assert_eq!(parsed_review.dispatches[0].args.pull_request, Some(5));
+        assert_eq!(
+            parsed_review.dispatches[0].args.head_sha.as_deref(),
+            Some("abc123")
+        );
+
+        let reply_cmd = "N=$((1<<4))\ngitmoot message reply 10 'x'";
+        let parsed_reply = SentMessageCommand::parse(reply_cmd).expect("reply parsed");
+        let sent = parsed_reply.extract_sent(
+            "saved message 101 from alpha to beta; notification=queued; no acknowledgment required\n",
+        );
+        assert_eq!(
+            sent,
+            vec![TranscriptSentMessage {
+                id: "101".into(),
+                to: "beta".into(),
+                reply_to: Some("10".into()),
+                text: Some("x".into()),
+                text_truncated: false,
+            }]
+        );
+
+        let arith_stmt_cmd = "(( x <<= 2 ))\ngitmoot message reply 12 'y'";
+        let parsed_arith = SentMessageCommand::parse(arith_stmt_cmd).expect("reply after (( ))");
+        let sent_arith = parsed_arith.extract_sent(
+            "saved message 102 from alpha to beta; notification=queued; no acknowledgment required\n",
+        );
+        assert_eq!(
+            sent_arith,
+            vec![TranscriptSentMessage {
+                id: "102".into(),
+                to: "beta".into(),
+                reply_to: Some("12".into()),
+                text: Some("y".into()),
+                text_truncated: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn sent_message_text_needs_a_visible_outcome_of_its_own_send() {
+        // Redirected first send + failed second send + cat of redirected file.
+        let redir_cmd =
+            "gitmoot message reply 10 'x' > /tmp/o; gitmoot message reply 11 'y'; cat /tmp/o";
+        let redir = SentMessageCommand::parse(redir_cmd).expect("redir command parsed");
+        assert_eq!(
+            redir.extract_sent(concat!(
+                "message reply: message 11 not found\n",
+                "saved message 201 from alpha to beta; notification=queued; no acknowledgment required\n",
+            )),
+            vec![TranscriptSentMessage {
+                id: "201".into(),
+                to: "beta".into(),
+                reply_to: None,
+                text: None,
+                text_truncated: false,
+            }]
+        );
+
+        // Captured in variables and printed in reverse order.
+        let capture_cmd = r#"a=$(gitmoot message reply 10 'x'); b=$(gitmoot message reply 11 'y'); echo "$b"; echo "$a""#;
+        let capture = SentMessageCommand::parse(capture_cmd).expect("capture command parsed");
+        assert_eq!(
+            capture.extract_sent(concat!(
+                "saved message 202 from alpha to gamma; notification=queued; no acknowledgment required\n",
+                "saved message 201 from alpha to beta; notification=queued; no acknowledgment required\n",
+            )),
+            vec![
+                TranscriptSentMessage {
+                    id: "202".into(),
+                    to: "gamma".into(),
+                    reply_to: None,
+                    text: None,
+                    text_truncated: false,
+                },
+                TranscriptSentMessage {
+                    id: "201".into(),
+                    to: "beta".into(),
+                    reply_to: None,
+                    text: None,
+                    text_truncated: false,
+                },
+            ]
+        );
+
+        // Failed send followed by tail of a log containing an older receipt.
+        let tail_cmd = "gitmoot message reply 10 'x'; tail -1 sent.log";
+        let tail = SentMessageCommand::parse(tail_cmd).expect("tail command parsed");
+        assert_eq!(
+            tail.extract_sent(concat!(
+                "message reply: message 10 not found\n",
+                "saved message 199 from alpha to beta; notification=queued; no acknowledgment required\n",
+            )),
+            vec![TranscriptSentMessage {
+                id: "199".into(),
+                to: "beta".into(),
+                reply_to: None,
+                text: None,
+                text_truncated: false,
+            }]
+        );
+
+        let receipt = "saved message 203 from alpha to beta; notification=queued; no acknowledgment required\n";
+        let pairs = |command: &str| {
+            let sent = SentMessageCommand::parse(command)
+                .expect("command parsed")
+                .extract_sent(receipt);
+            assert_eq!(sent.len(), 1, "{command}");
+            assert_eq!(sent[0].text.is_some(), sent[0].reply_to.is_some());
+            sent[0].text.is_some()
+        };
+        // A hidden error, or a receipt that went into a variable, leaves the
+        // shown one to any other statement.
+        assert!(!pairs(
+            "gitmoot message reply 10 'x' 2>/dev/null; tail -1 sent.log"
+        ));
+        assert!(!pairs(
+            "m=$(gitmoot message reply 10 'x'); tail -1 sent.log"
+        ));
+        // The usual ways to send show it.
+        assert!(pairs("gitmoot message reply 10 'x' | tail -1"));
+        assert!(pairs("gitmoot message reply 10 'x' 2>&1 | tail -1"));
+        assert!(pairs(
+            "git push -q; (cd /tmp && gitmoot message reply 10 'x' | cut -c1-200); date -u"
+        ));
+        assert!(SentMessageCommand::parse("gitmoot message reply 10 'x' > /tmp/o").is_none());
     }
 }
