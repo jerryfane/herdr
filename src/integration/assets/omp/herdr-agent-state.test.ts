@@ -11,6 +11,7 @@ const environmentNames = [
   "HERDR_OMP_IDLE_DEBOUNCE_MS",
   "HERDR_OMP_RETRY_GRACE_MS",
   "HERDR_OMP_STATUS_RESEND_MS",
+  "HERDR_OMP_HEARTBEAT_MS",
   "HERDR_PANE_ID",
   "HERDR_SOCKET_PATH",
   "OMPCODE",
@@ -22,6 +23,8 @@ type Report = {
   method: string;
   params: {
     state?: string;
+    state_seq?: number;
+    heartbeat?: boolean;
     message?: string;
     stop_reason?: string;
     seq: number;
@@ -82,6 +85,7 @@ beforeEach(async () => {
   process.env.HERDR_PANE_ID = "test:p1";
   process.env.HERDR_SOCKET_PATH = socketPath;
   process.env.HERDR_OMP_IDLE_DEBOUNCE_MS = "0";
+  process.env.HERDR_OMP_HEARTBEAT_MS = "0";
 });
 
 afterEach(async () => {
@@ -133,6 +137,51 @@ async function waitFor(predicate: () => boolean): Promise<void> {
 }
 
 const states = (reports: Report[]) => reports.map(({ params }) => params.state);
+
+test("an idle reporter pulses for its current state without replaying it", async () => {
+  process.env.HERDR_OMP_HEARTBEAT_MS = "20";
+  const emit = await installExtension();
+  const context = agentContext(true);
+  const pulses = () => taken.filter((r) => r.method === "pane.report_agent_heartbeat");
+  const reports = () => taken.filter((r) => r.method === "pane.report_agent");
+  try {
+    emit("session_start", {}, context);
+    await waitFor(() => pulses().length >= 2);
+    expect(states(reports())).toEqual(["idle"]);
+    expect(reports()[0].params.heartbeat).toBe(true);
+    expect(pulses()[0].params.state_seq).toBe(reports()[0].params.seq);
+    expect(pulses()[1].params.seq).toBeGreaterThan(pulses()[0].params.seq);
+    emit("agent_start", {}, agentContext(false));
+    await waitFor(() => reports().length === 2);
+    await waitFor(() => pulses().at(-1)?.params.state_seq === reports()[1].params.seq);
+    expect(states(reports())).toEqual(["idle", "working"]);
+    expect(pulses().every((r) => r.params.state === undefined)).toBe(true);
+  } finally {
+    emit("session_shutdown", {}, context);
+  }
+  // Use another live reporter as the clock: the old one must stay silent
+  // while the replacement completes two intervals across the same socket.
+  const replacement = await installExtension();
+  try {
+    replacement("session_start", {}, context);
+    await waitFor(() => reports().length === 3);
+    const current = reports()[2].params.seq;
+    const start = taken.indexOf(reports()[2]);
+    await waitFor(() => pulses().filter((r) => r.params.state_seq === current).length >= 2);
+    expect(taken.slice(start + 1).every((r) => r.params.state_seq === current)).toBe(true);
+  } finally {
+    replacement("session_shutdown", {}, context);
+  }
+  // The host may also reuse the same extension instance after shutdown.
+  try {
+    emit("session_start", {}, context);
+    await waitFor(() => reports().length === 4);
+    await waitFor(() => pulses().at(-1)?.params.state_seq === reports()[3].params.seq);
+    expect(states(reports())).toEqual(["idle", "working", "idle", "idle"]);
+  } finally {
+    emit("session_shutdown", {}, context);
+  }
+});
 
 test("only a run that omp ended on the account's usage limit reports it", async () => {
   process.env.HERDR_OMP_RETRY_GRACE_MS = "20";

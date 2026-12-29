@@ -536,6 +536,7 @@ pub enum AppEvent {
         stop_reason: Option<crate::api::schema::AgentStopReason>,
         /// The provider wait that holds the current run.
         provider_wait: Option<crate::terminal::ProviderWait>,
+        heartbeat: bool,
     },
     /// Agent session identity was reported without state authority.
     AgentSessionReported {

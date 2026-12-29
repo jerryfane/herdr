@@ -201,6 +201,7 @@ fn pane_scroll_result(
             tokens: HashMap::new(),
             agent_session: None,
             last_completed_turn: None,
+            state_stale: None,
             turn: None,
             turn_epoch: None,
             scroll: Some(crate::api::schema::PaneScrollInfo {

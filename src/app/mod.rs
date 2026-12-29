@@ -5751,6 +5751,7 @@ mod tests {
                         stop_reason: None,
                         provider_wait: None,
                         provider_reset_unix_ms: None,
+                        heartbeat: false,
                     },
                 ),
             });

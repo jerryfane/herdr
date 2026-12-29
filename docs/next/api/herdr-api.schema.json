@@ -1607,6 +1607,13 @@
               },
               "type": "object"
             },
+            "state_stale": {
+              "description": "The reporter missed three one-minute heartbeats. Status and turn\ninformation are last known, not current. Absent for unmonitored agents.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
             "stop_reason": {
               "anyOf": [
                 {
@@ -6168,6 +6175,38 @@
           ],
           "type": "object"
         },
+        "PaneReportAgentHeartbeatParams": {
+          "description": "Liveness only. A pulse refers to the exact state this reporter last sent.\nSession reports and heartbeats do not replace that state.",
+          "properties": {
+            "agent": {
+              "type": "string"
+            },
+            "pane_id": {
+              "type": "string"
+            },
+            "seq": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "source": {
+              "type": "string"
+            },
+            "state_seq": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "pane_id",
+            "source",
+            "agent",
+            "state_seq",
+            "seq"
+          ],
+          "type": "object"
+        },
         "PaneReportAgentParams": {
           "properties": {
             "agent": {
@@ -6218,6 +6257,10 @@
                 }
               ],
               "description": "Active context compaction state reported by the agent hook."
+            },
+            "heartbeat": {
+              "description": "The reporter will send a separate heartbeat every minute while this state holds.",
+              "type": "boolean"
             },
             "message": {
               "type": [
@@ -11777,6 +11820,22 @@
             "params"
           ],
           "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "pane.report_agent_heartbeat",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/PaneReportAgentHeartbeatParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
         }
       ],
       "properties": {
@@ -12346,6 +12405,13 @@
                 "type": "string"
               },
               "type": "object"
+            },
+            "state_stale": {
+              "description": "The reporter missed three one-minute heartbeats. Status and turn\ninformation are last known, not current. Absent for unmonitored agents.",
+              "type": [
+                "boolean",
+                "null"
+              ]
             },
             "stop_reason": {
               "anyOf": [
@@ -14370,6 +14436,13 @@
               },
               "type": "object"
             },
+            "state_stale": {
+              "description": "The reporter missed three one-minute heartbeats. Status and turn\ninformation are last known, not current. Absent for unmonitored agents.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
             "stop_reason": {
               "anyOf": [
                 {
@@ -15772,6 +15845,13 @@
                 "type": "string"
               },
               "type": "object"
+            },
+            "state_stale": {
+              "description": "The reporter missed three one-minute heartbeats. Status and turn\ninformation are last known, not current. Absent for unmonitored agents.",
+              "type": [
+                "boolean",
+                "null"
+              ]
             },
             "status_since_unix_ms": {
               "description": "Wall-clock ms when the agent entered its CURRENT status (its last transition).\n`None` until the first detected transition, and after a restore/respawn (time in\nstate restarts). The app derives a compact \"5m/2h/3d\" badge from `now - this` (#173).",
@@ -19914,6 +19994,13 @@
                 "type": "string"
               },
               "type": "object"
+            },
+            "state_stale": {
+              "description": "The reporter missed three one-minute heartbeats. Status and turn\ninformation are last known, not current. Absent for unmonitored agents.",
+              "type": [
+                "boolean",
+                "null"
+              ]
             },
             "stop_reason": {
               "anyOf": [

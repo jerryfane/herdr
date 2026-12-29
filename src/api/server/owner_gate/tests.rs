@@ -215,6 +215,7 @@ const TABLE: &[(&str, &str)] = &[
     ("plugin.pane.close", "-"),
     ("pane.report_agent_control", "-"),
     ("pane.report_agent_prompt", "-"),
+    ("pane.report_agent_heartbeat", "-"),
     ("agent.topics.list", "chat"),
     ("agent.topics.new", "chat"),
     ("agent.topics.send", "chat"),
