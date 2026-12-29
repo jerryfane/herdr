@@ -195,7 +195,7 @@ With `relay_entries: true`, `agent.transcript` shows the messages omp hands betw
 
 `agent.rename` also takes two optional preconditions, checked in the same step that applies the change, so a rename that lands after a caller read `agent.list` is not overwritten. `expected_name` applies the rename or clear only while the agent's current name is that value (`""` expects no name); otherwise it answers `agent_name_changed`, whose message gives the current name or says it is unset. `expect_inactive: true` refuses with `agent_active` while a live agent runs in the pane, so only a name an agent left behind, as above, is changed. Both are absent by default. Only servers whose `ping` reports `capabilities.rename_preconditions: true` enforce them; older servers ignore both fields and apply the rename unconditionally, so check the capability before relying on them. `herdr agent rename` does, and for an agent on a federation peer the home refuses a guarded rename with `precondition_unsupported`, forwarding nothing, until the peer's poll has reported the capability. Guests cannot call `agent.rename`.
 
-`agent.wait` is server-owned and event-driven. It pins the resolved pane occupant so a replacement cannot satisfy the wait. `agent.prompt` accepts an optional `wait` object with `until` and `timeout_ms`; this combines a prompt write with submission observation and, only after verified submission, a status wait. If the resolved agent is already `blocked`, it returns `agent_blocked` before writing. Successful prompts include `delivery: "written_to_pty"` after a complete text+Enter PTY write, or `delivery: "submitted"` after an attributable lifecycle advance from a settled agent or an observed same-attempt composer clear. A successful `written_to_pty` with `wait` means submission was not verified; the request does not continue waiting for status, and callers must inspect the pane before resending. A persistent same-attempt draft returns `agent_prompt_unsubmitted`; a visible modal returns `agent_input_pending` before any write. Bracketed paste relies on writer provenance rather than rendered token text.
+`agent.wait` is server-owned and event-driven. It pins the resolved pane occupant so a replacement cannot satisfy the wait. `agent.prompt` accepts an optional `wait` object with `until` and `timeout_ms`; this combines a prompt write with submission observation and, only after verified submission, a status wait. If the resolved agent is already `blocked` without a `provider_wait`, it returns `agent_blocked` before writing. Successful prompts include `delivery: "written_to_pty"` after a complete text+Enter PTY write, or `delivery: "submitted"` after an attributable lifecycle advance from a settled agent or an observed same-attempt composer clear. A successful `written_to_pty` with `wait` means submission was not verified; the request does not continue waiting for status, and callers must inspect the pane before resending. A persistent same-attempt draft returns `agent_prompt_unsubmitted`; a visible modal returns `agent_input_pending` before any write. Bracketed paste relies on writer provenance rather than rendered token text.
 
 If submission was confirmed but a requested status is not observed by the deadline, the error is `agent_status_unobserved_after_submit`; the prompt was submitted, so clients must not resend it. A direct transition to a requested settled status is accepted without requiring a sampled `working` frame.
 
@@ -926,9 +926,10 @@ integrations, only omp reports it.
 An agent whose current run waits for its account's usage limit to reset can
 report `state: "blocked"` with `provider_wait: "usage_limit"` and, if it knows
 the time, `provider_reset_unix_ms`. The same responses and event carry both
-fields. No answer ends the wait: the run goes on by itself after the reset. The
-next accepted report without the fields clears them. Of the official
-integrations, only omp reports it.
+fields. No answer ends the wait: the run goes on by itself after the reset, and
+`agent.prompt` still delivers a message for later. The next accepted report
+without the fields clears them. Of the official integrations, only omp reports
+it.
 
 Session-only official integrations report native session references with `pane.report_agent_session`. State-reporting integrations can still include native session references in `pane.report_agent`. State-independent session reports do not affect waits, notifications, or rollups.
 

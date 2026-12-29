@@ -751,7 +751,8 @@ fn note_message_ids(
 /// once the wrapper tag and the "This is information for you…" preamble are
 /// gone; the body is what follows it. A Gitmoot notice names every message, its
 /// sender and its kind in that first line, so when the title cuts it the body
-/// repeats it whole.
+/// repeats it whole. A finished job says how it ended on its last line, so its
+/// body loses the middle, not the end.
 pub(super) fn note(line: &NoteLine) -> Option<Note> {
     let custom_type = line.custom_type.as_deref().unwrap_or_default();
     let source = match custom_type {
@@ -794,7 +795,11 @@ pub(super) fn note(line: &NoteLine) -> Option<Note> {
         source,
         title: truncate_chars(title, NOTE_TITLE_MAX_CHARS),
         from,
-        body: truncate_chars(body.trim(), NOTE_BODY_MAX_CHARS),
+        body: if source == TranscriptNoteSource::AsyncResult {
+            truncate_middle(body.trim(), NOTE_BODY_MAX_CHARS)
+        } else {
+            truncate_chars(body.trim(), NOTE_BODY_MAX_CHARS)
+        },
         message_ids,
     })
 }
@@ -1001,6 +1006,25 @@ fn is_wrapper_tag(line: &str) -> bool {
 }
 
 /// At most `max` characters, ending in `…` when cut.
+/// Cuts `text` to `max` characters by replacing its middle with a "…" line.
+fn truncate_middle(text: &str, max: usize) -> String {
+    const CUT: &str = "\n…\n";
+    if text.chars().nth(max).is_none() {
+        return text.to_owned();
+    }
+    let keep = max - CUT.chars().count();
+    let tail = keep / 2;
+    let start = text
+        .char_indices()
+        .nth(keep - tail)
+        .map_or(text.len(), |(at, _)| at);
+    let end = text
+        .char_indices()
+        .nth_back(tail - 1)
+        .map_or(0, |(at, _)| at);
+    format!("{}{CUT}{}", &text[..start], &text[end..])
+}
+
 pub(super) fn truncate_chars(text: &str, max: usize) -> String {
     match text.char_indices().nth(max.saturating_sub(1)) {
         Some((cut, _)) if text.len() > cut && text[cut..].chars().nth(1).is_some() => {

@@ -2146,7 +2146,10 @@ impl App {
                 ),
             ));
         }
-        if terminal.state == crate::detect::AgentState::Blocked {
+        // A wait for the provider asks nothing, and the agent queues what is typed meanwhile.
+        if terminal.state == crate::detect::AgentState::Blocked
+            && terminal.provider_wait().is_none()
+        {
             return Err(encode_error(
                 id,
                 "agent_blocked",
@@ -5155,6 +5158,69 @@ mod tests {
             .is_err(),
             "blocked prompt wrote or scheduled terminal input"
         );
+    }
+    #[tokio::test]
+    async fn agent_prompt_reaches_an_agent_that_waits_for_its_usage_limit() {
+        for (provider_wait, delivered) in [
+            (
+                Some(crate::terminal::ProviderWait {
+                    reason: crate::api::schema::AgentProviderWait::UsageLimit,
+                    reset_unix_ms: None,
+                }),
+                true,
+            ),
+            (None, false),
+        ] {
+            let mut app = app_with_agent();
+            let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+            let terminal_id = app.state.workspaces[0].tabs[0].panes[&pane_id]
+                .attached_terminal_id
+                .clone();
+            let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+            terminal.set_agent_name("reviewer".into());
+            terminal.set_detected_state(Some(Agent::Omp), AgentState::Working);
+            terminal.report_hook_state(
+                "herdr:omp".into(),
+                "omp".into(),
+                AgentState::Blocked,
+                None,
+                None,
+                provider_wait,
+                None,
+                Some(1),
+                std::time::Instant::now(),
+            );
+            assert_eq!(terminal.state, AgentState::Blocked);
+            let (runtime, mut rx) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+            app.state.insert_test_runtime(pane_id, runtime);
+
+            let response = run_deferred_agent_prompt(
+                &mut app,
+                "req",
+                AgentPromptParams {
+                    input_source: None,
+                    guest_prompt: None,
+                    expected_occupant: None,
+                    target: "reviewer".into(),
+                    text: "for later".into(),
+                    wait: None,
+                },
+            );
+
+            if delivered {
+                let success: SuccessResponse = serde_json::from_str(&response).unwrap();
+                assert!(matches!(
+                    success.result,
+                    ResponseResult::AgentPrompted { .. }
+                ));
+                assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"for later"));
+            } else {
+                let error: crate::api::schema::ErrorResponse =
+                    serde_json::from_str(&response).unwrap();
+                assert_eq!(error.error.code, "agent_blocked");
+                assert!(rx.try_recv().is_err());
+            }
+        }
     }
 
     #[tokio::test]
