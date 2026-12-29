@@ -182,6 +182,7 @@ pub struct PaneStateUpdate {
     pub previous_input_pending: bool,
     pub previous_input_prompt_kind: Option<crate::detect::InputPromptKind>,
     pub previous_stop_reason: Option<crate::api::schema::AgentStopReason>,
+    pub previous_provider_wait: Option<crate::terminal::ProviderWait>,
     pub agent_label: Option<String>,
     pub known_agent: Option<Agent>,
     pub state: AgentState,
@@ -190,6 +191,7 @@ pub struct PaneStateUpdate {
     pub input_pending: bool,
     pub input_prompt_kind: Option<crate::detect::InputPromptKind>,
     pub stop_reason: Option<crate::api::schema::AgentStopReason>,
+    pub provider_wait: Option<crate::terminal::ProviderWait>,
     pub agent_name_changed: bool,
     pub compacting_changed: bool,
     pub agent_released: bool,
@@ -323,12 +325,13 @@ impl AppState {
                     .get_mut(&terminal_id)?
                     .expire_agent_metadata_at(scheduled_deadline, now)?;
                 let change = mutation.effective_state_change?;
-                let (input_pending, input_prompt_kind, stop_reason) =
+                let (input_pending, input_prompt_kind, stop_reason, provider_wait) =
                     self.terminals.get(&terminal_id).map(|terminal| {
                         (
                             terminal.input_pending,
                             terminal.input_prompt_kind,
                             terminal.stop_reason(),
+                            terminal.provider_wait(),
                         )
                     })?;
                 let (turn, turn_epoch) = self
@@ -349,6 +352,7 @@ impl AppState {
                     previous_input_pending: input_pending,
                     previous_input_prompt_kind: input_prompt_kind,
                     previous_stop_reason: stop_reason,
+                    previous_provider_wait: provider_wait,
                     agent_label: change.agent_label.clone(),
                     known_agent: change.known_agent,
                     state: change.state,
@@ -357,6 +361,7 @@ impl AppState {
                     input_pending,
                     input_prompt_kind,
                     stop_reason,
+                    provider_wait,
                     agent_name_changed: false,
                     compacting_changed: false,
                     agent_released: false,
@@ -1605,6 +1610,7 @@ impl AppState {
                 background_jobs,
                 compacting,
                 stop_reason,
+                provider_wait,
             } => {
                 let native_state_only =
                     crate::agent_resume::is_reserved_native_state_source(&source, &agent_label);
@@ -1622,6 +1628,7 @@ impl AppState {
                             state,
                             message,
                             stop_reason,
+                            provider_wait,
                             session_ref,
                             seq,
                             Instant::now(),
@@ -1907,6 +1914,7 @@ impl AppState {
             previous_input_pending,
             previous_input_prompt_kind,
             previous_stop_reason,
+            previous_provider_wait,
             suppress_acquisition_completion,
             completion_reset,
         ) = {
@@ -1917,6 +1925,7 @@ impl AppState {
             let previous_input_pending = terminal.input_pending;
             let previous_input_prompt_kind = terminal.input_prompt_kind;
             let previous_stop_reason = terminal.stop_reason();
+            let previous_provider_wait = terminal.provider_wait();
             let had_completion = terminal.last_agent_completion_seq.is_some() || !previous_seen;
             let resume_revision = terminal.reported_resume_revision();
             let mutation = update(terminal);
@@ -1944,6 +1953,7 @@ impl AppState {
                 || agent_name_changed
                 || compacting_changed
                 || terminal.stop_reason() != previous_stop_reason
+                || terminal.provider_wait() != previous_provider_wait
                 || (completion_reset && had_completion))
                 .then(|| terminal.unchanged_effective_state_change_at(now));
             (
@@ -1956,6 +1966,7 @@ impl AppState {
                 previous_input_pending,
                 previous_input_prompt_kind,
                 previous_stop_reason,
+                previous_provider_wait,
                 suppress_acquisition_completion,
                 completion_reset,
             )
@@ -2070,6 +2081,7 @@ impl AppState {
             previous_input_pending,
             previous_input_prompt_kind,
             previous_stop_reason,
+            previous_provider_wait,
             agent_label: if agent_released {
                 change.previous_agent_label.clone()
             } else {
@@ -2086,6 +2098,7 @@ impl AppState {
             input_pending: self.terminals[&terminal_id].input_pending,
             input_prompt_kind: self.terminals[&terminal_id].input_prompt_kind,
             stop_reason: self.terminals[&terminal_id].stop_reason(),
+            provider_wait: self.terminals[&terminal_id].provider_wait(),
             agent_name_changed,
             compacting_changed,
             agent_released,
@@ -2120,6 +2133,7 @@ impl AppState {
             input_pending,
             input_prompt_kind,
             stop_reason,
+            provider_wait,
             turn,
             turn_epoch,
         ) = {
@@ -2136,6 +2150,7 @@ impl AppState {
                 terminal.input_pending,
                 terminal.input_prompt_kind,
                 terminal.stop_reason(),
+                terminal.provider_wait(),
                 terminal.turn,
                 terminal.turn_epoch,
             )
@@ -2152,6 +2167,7 @@ impl AppState {
             previous_input_pending,
             previous_input_prompt_kind,
             previous_stop_reason: stop_reason,
+            previous_provider_wait: provider_wait,
             agent_label: change.agent_label.clone(),
             known_agent: change.known_agent,
             state: change.state,
@@ -2161,6 +2177,7 @@ impl AppState {
             input_pending,
             input_prompt_kind,
             stop_reason,
+            provider_wait,
             agent_name_changed: false,
             compacting_changed: false,
             agent_released: false,
@@ -3780,6 +3797,7 @@ mod tests {
                 background_jobs: None,
                 compacting: None,
                 stop_reason: None,
+                provider_wait: None,
             });
             if seq == 2 {
                 assert!(!app.workspaces[1].panes[&pane_id].seen);
@@ -4171,6 +4189,7 @@ mod tests {
             background_jobs: None,
             compacting: None,
             stop_reason: None,
+            provider_wait: None,
         });
         state.handle_app_event(AppEvent::AgentResumeReported {
             pane_id,
@@ -4294,6 +4313,7 @@ mod tests {
                 background_jobs: jobs,
                 compacting: None,
                 stop_reason: None,
+                provider_wait: None,
             });
             assert_eq!(state.terminals[&terminal_id].reported_background_jobs, jobs);
 
@@ -4343,6 +4363,7 @@ mod tests {
             background_jobs: None,
             compacting: None,
             stop_reason: None,
+            provider_wait: None,
         });
 
         assert!(state.terminals[&terminal_id].reported_resume().is_none());
@@ -4454,6 +4475,7 @@ mod tests {
             background_jobs: None,
             compacting: None,
             stop_reason: None,
+            provider_wait: None,
         });
         assert!(!state.terminals[&terminal_id].self_reported_agent_active());
 
@@ -4488,6 +4510,7 @@ mod tests {
             background_jobs: None,
             compacting: None,
             stop_reason: None,
+            provider_wait: None,
         });
 
         let toast = state.toast.as_ref().unwrap();
@@ -4532,6 +4555,7 @@ mod tests {
             background_jobs: None,
             compacting: None,
             stop_reason: None,
+            provider_wait: None,
         });
         state.handle_app_event(AppEvent::StateChanged {
             runtime_epoch: None,
@@ -4587,6 +4611,7 @@ mod tests {
             background_jobs: None,
             compacting: None,
             stop_reason: None,
+            provider_wait: None,
         });
         let terminal = state.terminals.get(&terminal_id).unwrap();
         assert_eq!(terminal.state, AgentState::Working);
@@ -4704,6 +4729,7 @@ mod tests {
             background_jobs: None,
             compacting: None,
             stop_reason: None,
+            provider_wait: None,
         });
 
         let terminal = state.terminals.get(&terminal_id).unwrap();
@@ -4733,6 +4759,7 @@ mod tests {
             background_jobs: None,
             compacting: None,
             stop_reason: None,
+            provider_wait: None,
         });
         assert_eq!(first_updates.len(), 1);
         state.session_dirty = false;
@@ -4750,6 +4777,7 @@ mod tests {
             background_jobs: None,
             compacting: None,
             stop_reason: None,
+            provider_wait: None,
         });
 
         assert!(second_updates.is_empty());

@@ -534,6 +534,8 @@ pub enum AppEvent {
         compacting: Option<crate::api::schema::PaneAgentCompacting>,
         /// Why the run that this report ends stopped.
         stop_reason: Option<crate::api::schema::AgentStopReason>,
+        /// The provider wait that holds the current run.
+        provider_wait: Option<crate::terminal::ProviderWait>,
     },
     /// Agent session identity was reported without state authority.
     AgentSessionReported {

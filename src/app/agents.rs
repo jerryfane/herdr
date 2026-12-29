@@ -1622,6 +1622,8 @@ impl App {
             composer: pane.composer.clone(),
             screen_detection_skipped: terminal.full_lifecycle_hook_authority_active(),
             stop_reason: pane.stop_reason,
+            provider_wait: pane.provider_wait,
+            provider_reset_unix_ms: pane.provider_reset_unix_ms,
             state_labels: pane.state_labels.clone(),
             tokens: pane.tokens.clone(),
             agent_session: pane.agent_session.clone(),
@@ -2021,6 +2023,8 @@ fn archived_agent_info(
         composer: Default::default(),
         screen_detection_skipped: false,
         stop_reason: None,
+        provider_wait: None,
+        provider_reset_unix_ms: None,
         state_labels: Default::default(),
         tokens: Default::default(),
         agent_session: Some(crate::api::schema::AgentSessionInfo {

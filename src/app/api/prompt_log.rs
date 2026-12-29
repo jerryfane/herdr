@@ -879,6 +879,7 @@ mod tests {
             state: AgentState::Working,
             message: None,
             stop_reason: None,
+            provider_wait: None,
             reported_at: Instant::now(),
             session_ref: None,
         });

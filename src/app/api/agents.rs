@@ -12766,6 +12766,7 @@ How is Antigravity doing this session? (optional)
                 background_jobs: None,
                 compacting: None,
                 stop_reason: None,
+                provider_wait: None,
             });
         };
         let rename = |app: &mut App, target: &str, name: Option<&str>| -> serde_json::Value {

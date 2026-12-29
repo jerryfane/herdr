@@ -68,6 +68,21 @@
           ],
           "type": "object"
         },
+        "AgentProviderWait": {
+          "description": "What an agent's current run waits for at its model provider. The run goes on\nby itself afterwards; no input to its pane ends the wait.",
+          "oneOf": [
+            {
+              "const": "usage_limit",
+              "description": "The account's usage limit is reached and the run waits for its reset.",
+              "type": "string"
+            },
+            {
+              "const": "unknown",
+              "description": "A wait this version does not know yet.",
+              "type": "string"
+            }
+          ]
+        },
         "AgentSessionInfo": {
           "properties": {
             "agent": {
@@ -915,6 +930,24 @@
                 "pane_id": {
                   "type": "string"
                 },
+                "provider_reset_unix_ms": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "provider_wait": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/schemas/event/$defs/AgentProviderWait"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
                 "state_labels": {
                   "additionalProperties": {
                     "type": "string"
@@ -1525,6 +1558,26 @@
             },
             "pane_id": {
               "type": "string"
+            },
+            "provider_reset_unix_ms": {
+              "description": "When the provider ends `provider_wait`, in Unix milliseconds, if known.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "provider_wait": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/event/$defs/AgentProviderWait"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "What the agent's current run waits for at its model provider. Absent as\nsoon as the run goes on or ends."
             },
             "restore_error": {
               "description": "Why this pane could not be brought back after a restore. While it is set and\nnothing runs in the pane, `agent_status` is `unknown` and `pane.process_info`\nfails with `pane_unavailable`.",
@@ -2549,6 +2602,21 @@
             }
           },
           "type": "object"
+        },
+        "AgentProviderWait": {
+          "description": "What an agent's current run waits for at its model provider. The run goes on\nby itself afterwards; no input to its pane ends the wait.",
+          "oneOf": [
+            {
+              "const": "usage_limit",
+              "description": "The account's usage limit is reached and the run waits for its reset.",
+              "type": "string"
+            },
+            {
+              "const": "unknown",
+              "description": "A wait this version does not know yet.",
+              "type": "string"
+            }
+          ]
         },
         "AgentReadParams": {
           "properties": {
@@ -6159,6 +6227,26 @@
             },
             "pane_id": {
               "type": "string"
+            },
+            "provider_reset_unix_ms": {
+              "description": "When the provider ends `provider_wait`, in Unix milliseconds, if known.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "provider_wait": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/request/$defs/AgentProviderWait"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "What the current run waits for at its model provider. A later report\nwithout it clears it."
             },
             "resume_argv": {
               "description": "Command that resumes this agent's session after a Herdr restart. The\nfirst element must be a plain command name.",
@@ -11761,6 +11849,21 @@
     },
     "subscription_event": {
       "$defs": {
+        "AgentProviderWait": {
+          "description": "What an agent's current run waits for at its model provider. The run goes on\nby itself afterwards; no input to its pane ends the wait.",
+          "oneOf": [
+            {
+              "const": "usage_limit",
+              "description": "The account's usage limit is reached and the run waits for its reset.",
+              "type": "string"
+            },
+            {
+              "const": "unknown",
+              "description": "A wait this version does not know yet.",
+              "type": "string"
+            }
+          ]
+        },
         "AgentSessionInfo": {
           "properties": {
             "agent": {
@@ -12023,6 +12126,24 @@
             "pane_id": {
               "type": "string"
             },
+            "provider_reset_unix_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "provider_wait": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/subscription_event/$defs/AgentProviderWait"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "state_labels": {
               "additionalProperties": {
                 "type": "string"
@@ -12177,6 +12298,26 @@
             },
             "pane_id": {
               "type": "string"
+            },
+            "provider_reset_unix_ms": {
+              "description": "When the provider ends `provider_wait`, in Unix milliseconds, if known.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "provider_wait": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/subscription_event/$defs/AgentProviderWait"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "What the agent's current run waits for at its model provider. Absent as\nsoon as the run goes on or ends."
             },
             "restore_error": {
               "description": "Why this pane could not be brought back after a restore. While it is set and\nnothing runs in the pane, `agent_status` is `unknown` and `pane.process_info`\nfails with `pane_unavailable`.",
@@ -12572,6 +12713,21 @@
             "ci_checks"
           ],
           "type": "object"
+        },
+        "AgentProviderWait": {
+          "description": "What an agent's current run waits for at its model provider. The run goes on\nby itself afterwards; no input to its pane ends the wait.",
+          "oneOf": [
+            {
+              "const": "usage_limit",
+              "description": "The account's usage limit is reached and the run waits for its reset.",
+              "type": "string"
+            },
+            {
+              "const": "unknown",
+              "description": "A wait this version does not know yet.",
+              "type": "string"
+            }
+          ]
         },
         "AgentSessionInfo": {
           "properties": {
@@ -13420,6 +13576,24 @@
                 "pane_id": {
                   "type": "string"
                 },
+                "provider_reset_unix_ms": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "provider_wait": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/schemas/subscription_stream_event/$defs/AgentProviderWait"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
                 "state_labels": {
                   "additionalProperties": {
                     "type": "string"
@@ -13975,6 +14149,24 @@
             "pane_id": {
               "type": "string"
             },
+            "provider_reset_unix_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "provider_wait": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/subscription_stream_event/$defs/AgentProviderWait"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "state_labels": {
               "additionalProperties": {
                 "type": "string"
@@ -14129,6 +14321,26 @@
             },
             "pane_id": {
               "type": "string"
+            },
+            "provider_reset_unix_ms": {
+              "description": "When the provider ends `provider_wait`, in Unix milliseconds, if known.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "provider_wait": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/subscription_stream_event/$defs/AgentProviderWait"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "What the agent's current run waits for at its model provider. Absent as\nsoon as the run goes on or ends."
             },
             "restore_error": {
               "description": "Why this pane could not be brought back after a restore. While it is set and\nnothing runs in the pane, `agent_status` is `unknown` and `pane.process_info`\nfails with `pane_unavailable`.",
@@ -15492,6 +15704,26 @@
               "items": true,
               "type": "array"
             },
+            "provider_reset_unix_ms": {
+              "description": "When the provider ends `provider_wait`, in Unix milliseconds, if known.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "provider_wait": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/AgentProviderWait"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "What the agent's current run waits for at its model provider. Absent as\nsoon as the run goes on or ends."
+            },
             "reachability": {
               "anyOf": [
                 {
@@ -15737,6 +15969,21 @@
             "submitted"
           ],
           "type": "string"
+        },
+        "AgentProviderWait": {
+          "description": "What an agent's current run waits for at its model provider. The run goes on\nby itself afterwards; no input to its pane ends the wait.",
+          "oneOf": [
+            {
+              "const": "usage_limit",
+              "description": "The account's usage limit is reached and the run waits for its reset.",
+              "type": "string"
+            },
+            {
+              "const": "unknown",
+              "description": "A wait this version does not know yet.",
+              "type": "string"
+            }
+          ]
         },
         "AgentSessionInfo": {
           "properties": {
@@ -17316,6 +17563,24 @@
                 },
                 "pane_id": {
                   "type": "string"
+                },
+                "provider_reset_unix_ms": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "provider_wait": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/schemas/success_response/$defs/AgentProviderWait"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 },
                 "state_labels": {
                   "additionalProperties": {
@@ -19601,6 +19866,26 @@
             },
             "pane_id": {
               "type": "string"
+            },
+            "provider_reset_unix_ms": {
+              "description": "When the provider ends `provider_wait`, in Unix milliseconds, if known.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "provider_wait": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/AgentProviderWait"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "What the agent's current run waits for at its model provider. Absent as\nsoon as the run goes on or ends."
             },
             "restore_error": {
               "description": "Why this pane could not be brought back after a restore. While it is set and\nnothing runs in the pane, `agent_status` is `unknown` and `pane.process_info`\nfails with `pane_unavailable`.",

@@ -1220,6 +1220,7 @@ impl App {
             || update.previous_input_pending != update.input_pending
             || update.previous_input_prompt_kind != update.input_prompt_kind
             || update.previous_stop_reason != update.stop_reason
+            || update.previous_provider_wait != update.provider_wait
             || update.compacting_changed
         {
             let presentation = update.presentation.clone();
@@ -1232,6 +1233,10 @@ impl App {
                     input_pending: update.input_pending,
                     input_prompt_kind: update.input_prompt_kind,
                     stop_reason: update.stop_reason,
+                    provider_wait: update.provider_wait.map(|wait| wait.reason),
+                    provider_reset_unix_ms: update
+                        .provider_wait
+                        .and_then(|wait| wait.reset_unix_ms),
                     agent: update.agent_label.clone(),
                     title: presentation.title,
                     display_agent: presentation.display_agent,

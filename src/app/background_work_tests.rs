@@ -258,6 +258,8 @@ fn an_agent_running_background_jobs_refuses_to_hibernate() {
                 background_jobs,
                 compacting: None,
                 stop_reason: None,
+                provider_wait: None,
+                provider_reset_unix_ms: None,
             }),
         }))
         .expect("pane.report_agent response");

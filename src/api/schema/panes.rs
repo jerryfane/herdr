@@ -620,6 +620,18 @@ pub enum AgentStopReason {
     Unknown,
 }
 
+/// What an agent's current run waits for at its model provider. The run goes on
+/// by itself afterwards; no input to its pane ends the wait.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentProviderWait {
+    /// The account's usage limit is reached and the run waits for its reset.
+    UsageLimit,
+    /// A wait this version does not know yet.
+    #[serde(other)]
+    Unknown,
+}
+
 crate::cli::projection::cli_params! {
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
     pub struct PaneReportAgentParams => PaneReportAgentProjection {
@@ -656,6 +668,13 @@ crate::cli::projection::cli_params! {
         /// clears it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub stop_reason: Option<AgentStopReason> => Field::new(None::<AgentStopReason>),
+        /// What the current run waits for at its model provider. A later report
+        /// without it clears it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub provider_wait: Option<AgentProviderWait> => Field::new(None::<AgentProviderWait>),
+        /// When the provider ends `provider_wait`, in Unix milliseconds, if known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub provider_reset_unix_ms: Option<u64> => Field::new(None::<u64>),
     }
 }
 
@@ -890,6 +909,13 @@ pub struct PaneInfo {
     /// that no input to the pane resolves. The next run clears it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_reason: Option<AgentStopReason>,
+    /// What the agent's current run waits for at its model provider. Absent as
+    /// soon as the run goes on or ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_wait: Option<AgentProviderWait>,
+    /// When the provider ends `provider_wait`, in Unix milliseconds, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_reset_unix_ms: Option<u64>,
     /// Best-effort composer state. Older daemons omit this field; consumers
     /// must treat that as `unknown`, never as an empty composer.
     #[serde(default)]

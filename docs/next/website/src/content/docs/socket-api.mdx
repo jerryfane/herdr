@@ -921,6 +921,13 @@ The next accepted report without the field clears it, and
 says how the last run ended, not whether the limit still holds. Of the official
 integrations, only omp reports it.
 
+An agent whose current run waits for its account's usage limit to reset can
+report `state: "blocked"` with `provider_wait: "usage_limit"` and, if it knows
+the time, `provider_reset_unix_ms`. The same responses and event carry both
+fields. No answer ends the wait: the run goes on by itself after the reset. The
+next accepted report without the fields clears them. Of the official
+integrations, only omp reports it.
+
 Session-only official integrations report native session references with `pane.report_agent_session`. State-reporting integrations can still include native session references in `pane.report_agent`. State-independent session reports do not affect waits, notifications, or rollups.
 
 ```json

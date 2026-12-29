@@ -18,7 +18,7 @@ pub use id::TerminalId;
 pub use runtime::TerminalRuntime;
 pub(crate) use runtime_registry::TerminalRuntimeRegistry;
 pub use state::{
-    AgentMetadataReport, EffectivePresentation, EffectiveStateChange, RestoreDirWait,
+    AgentMetadataReport, EffectivePresentation, EffectiveStateChange, ProviderWait, RestoreDirWait,
     TerminalState, TerminalStateMutation, TurnOrigin, TurnOutcome,
 };
 pub(crate) use state::{AgySurveyDismissState, TurnCounterResetPath, TurnRecord, TurnReplayError};

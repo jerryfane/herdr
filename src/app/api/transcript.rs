@@ -1775,6 +1775,8 @@ mod tests {
                 background_jobs,
                 compacting: None,
                 stop_reason: None,
+                provider_wait: None,
+                provider_reset_unix_ms: None,
             }),
         }))
         .expect("state report json");
@@ -2000,7 +2002,7 @@ mod tests {
     }
 
     #[test]
-    fn omp_move_there_and_back_keeps_fresh_report_and_drops_alias() {
+    fn omp_move_there_and_back_keeps_the_session_at_its_current_path() {
         let dir = std::env::temp_dir().join(format!(
             "herdr-omp-move-back-{}-{}",
             std::process::id(),
@@ -2072,8 +2074,8 @@ mod tests {
             "active session path must exist on disk"
         );
 
-        // Also test moving A -> B and back B -> A via relocation events: the
-        // alias must be dropped so a stale report naming B is not rewritten to A.
+        // Also test moving A -> B and back B -> A via relocation events: a late
+        // report still naming B must not bring back the path that is gone.
         std::fs::rename(&path_a, &path_b).unwrap();
         app.handle_internal_event_with_render_impact(
             crate::events::AppEvent::OmpSessionPathRelocated {
@@ -2094,13 +2096,19 @@ mod tests {
             .current_session()
             .expect("active session after relocation back to A");
         assert_eq!(active_back.value, path_a.display().to_string());
-        // With the alias dropped, a stale report naming B must not match current session.
-        assert!(
-            !app.state.terminals[&terminal_id].session_ref_is_current(
-                &crate::agent_resume::AgentSessionRef::path(path_b.display().to_string()).unwrap()
-            ),
-            "moving back to A must drop the alias"
+        report_omp_session(&mut app, &pane_id, &path_b, 5, "startup");
+        report_omp_state(
+            &mut app,
+            &pane_id,
+            &path_b,
+            6,
+            crate::api::schema::PaneAgentState::Idle,
+            None,
         );
+        let (_, _, after_late_report) = app.state.terminals[&terminal_id]
+            .current_session()
+            .expect("active session after a late report naming B");
+        assert_eq!(after_late_report.value, path_a.display().to_string());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
