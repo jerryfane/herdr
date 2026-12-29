@@ -2479,6 +2479,7 @@ impl View<'_> {
                                 from: note.from,
                                 body: note.body,
                                 message_ids: note.message_ids,
+                                job_statuses: note.job_statuses,
                             });
                         }
                     }

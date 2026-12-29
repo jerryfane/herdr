@@ -6884,6 +6884,7 @@ mod tests {
             from: None,
             body: "note".into(),
             message_ids: ids.iter().map(|s| (*s).to_owned()).collect(),
+            job_statuses: Vec::new(),
         };
         panes.remember_entries("w1:p1", &[note(&["100", "bad-id", "101"])]);
         assert_eq!(panes.get("100").as_deref(), Some("w1:p1"));

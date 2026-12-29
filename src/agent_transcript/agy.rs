@@ -3103,6 +3103,7 @@ fn render_step(
                 from: None,
                 body: truncate_chars(body.trim(), NOTE_BODY_MAX_CHARS),
                 message_ids: Vec::new(),
+                job_statuses: Vec::new(),
             });
         }
         StepPayload::Checkpoint {

@@ -6,8 +6,8 @@ use serde_json::Value;
 
 use crate::api::schema::{
     AskForm, AskFormAnswer, AskFormStatus, AskQuestion, TopicSuggestionState, TranscriptAuthor,
-    TranscriptNoteSource, TranscriptPlanItem, TranscriptSubagentStatus, TranscriptTaskStatus,
-    TranscriptTurnStatus,
+    TranscriptJobStatus, TranscriptNoteSource, TranscriptPlanItem, TranscriptSubagentStatus,
+    TranscriptTaskStatus, TranscriptTurnStatus,
 };
 
 pub(super) const DETAIL_MAX_CHARS: usize = 300;
@@ -599,6 +599,7 @@ pub(super) struct Note {
     pub(super) from: Option<String>,
     pub(super) body: String,
     pub(super) message_ids: Vec<String>,
+    pub(super) job_statuses: Vec<TranscriptJobStatus>,
 }
 
 /// Maximum number of gitmoot message IDs attached to a single note entry.
@@ -747,6 +748,30 @@ fn note_message_ids(
     out
 }
 
+/// How the jobs of an `async-result` message ended, by omp's own status for
+/// each; empty when one has none it names here (omp before the field).
+fn note_job_statuses(
+    source: TranscriptNoteSource,
+    details: Option<&Value>,
+) -> Vec<TranscriptJobStatus> {
+    if source != TranscriptNoteSource::AsyncResult {
+        return Vec::new();
+    }
+    details
+        .and_then(|details| details.get("jobs")?.as_array())
+        .and_then(|jobs| {
+            jobs.iter()
+                .map(|job| match job.get("status")?.as_str()? {
+                    "completed" => Some(TranscriptJobStatus::Completed),
+                    "failed" => Some(TranscriptJobStatus::Failed),
+                    "cancelled" => Some(TranscriptJobStatus::Cancelled),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// A `custom_message` as a note card: the title is the first meaningful line
 /// once the wrapper tag and the "This is information for you…" preamble are
 /// gone; the body is what follows it. A Gitmoot notice names every message, its
@@ -801,6 +826,7 @@ pub(super) fn note(line: &NoteLine) -> Option<Note> {
             truncate_chars(body.trim(), NOTE_BODY_MAX_CHARS)
         },
         message_ids,
+        job_statuses: note_job_statuses(source, line.details.as_ref()),
     })
 }
 
@@ -1005,8 +1031,7 @@ fn is_wrapper_tag(line: &str) -> bool {
             .starts_with(|c: char| c.is_ascii_alphabetic())
 }
 
-/// At most `max` characters, ending in `…` when cut.
-/// Cuts `text` to `max` characters by replacing its middle with a "…" line.
+/// At most `max` characters, a "…" line standing for the middle when cut.
 fn truncate_middle(text: &str, max: usize) -> String {
     const CUT: &str = "\n…\n";
     if text.chars().nth(max).is_none() {
@@ -1025,6 +1050,7 @@ fn truncate_middle(text: &str, max: usize) -> String {
     format!("{}{CUT}{}", &text[..start], &text[end..])
 }
 
+/// At most `max` characters, ending in `…` when cut.
 pub(super) fn truncate_chars(text: &str, max: usize) -> String {
     match text.char_indices().nth(max.saturating_sub(1)) {
         Some((cut, _)) if text.len() > cut && text[cut..].chars().nth(1).is_some() => {

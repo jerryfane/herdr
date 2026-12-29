@@ -8496,6 +8496,7 @@ pub(super) mod tests {
             from: None,
             body: "fleet note".into(),
             message_ids: Vec::new(),
+            job_statuses: Vec::new(),
         };
         let page = |resent: Option<Vec<String>>| ResponseResult::AgentTranscript {
             agent: "a".into(),
