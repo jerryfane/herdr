@@ -3083,6 +3083,7 @@ fn render_step(
                 intent,
                 status,
                 detail,
+                messages_sent: Vec::new(),
             });
         }
         StepPayload::Ephemeral { tag, body } => {

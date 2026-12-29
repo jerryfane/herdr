@@ -26118,6 +26118,13 @@
                   "const": "step",
                   "type": "string"
                 },
+                "messages_sent": {
+                  "description": "Gitmoot messages sent by this `bash` step (at most 16); owner only.",
+                  "items": {
+                    "$ref": "#/schemas/success_response/$defs/TranscriptSentMessage"
+                  },
+                  "type": "array"
+                },
                 "status": {
                   "$ref": "#/schemas/success_response/$defs/TranscriptStepStatus"
                 },
@@ -26693,6 +26700,42 @@
               "type": "string"
             }
           ]
+        },
+        "TranscriptSentMessage": {
+          "description": "A gitmoot message sent by an omp agent's `bash` tool call (owner only).",
+          "properties": {
+            "id": {
+              "description": "Numeric gitmoot message ID from the receipt (1 to 20 ASCII digits).",
+              "type": "string"
+            },
+            "reply_to": {
+              "description": "The message ID passed to `gitmoot message reply`; absent for `send` or\nwhen the command could not be paired with certainty.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "text": {
+              "description": "The message text when the command supplied it as a pure literal, at\nmost 4000 characters; absent otherwise.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "text_truncated": {
+              "description": "True when `text` was cut at 4000 characters.",
+              "type": "boolean"
+            },
+            "to": {
+              "description": "Recipient role from the receipt.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "to"
+          ],
+          "type": "object"
         },
         "TranscriptStepStatus": {
           "enum": [

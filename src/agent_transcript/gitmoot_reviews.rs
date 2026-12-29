@@ -28,6 +28,7 @@ use serde_json::{json, Value};
 
 use crate::api::schema::{
     TranscriptEntry, TranscriptReview, TranscriptReviewLocation, TranscriptReviewStatus,
+    TranscriptSentMessage,
 };
 
 use super::background_work::Tally;
@@ -178,26 +179,41 @@ impl MessagePanes {
             return;
         }
         for entry in entries {
-            if let TranscriptEntry::Note { message_ids, .. } = entry {
-                for id in message_ids {
-                    if normalize::is_message_id(id) {
-                        self.insert(id, pane_id);
+            match entry {
+                TranscriptEntry::Note { message_ids, .. } => {
+                    for id in message_ids {
+                        if normalize::is_message_id(id) {
+                            self.insert(id, pane_id);
+                        }
                     }
                 }
+                TranscriptEntry::Step { messages_sent, .. } => {
+                    for sent in messages_sent {
+                        if normalize::is_message_id(&sent.id) {
+                            self.insert(&sent.id, pane_id);
+                        }
+                        if let Some(reply_to) = sent.reply_to.as_deref() {
+                            if normalize::is_message_id(reply_to) {
+                                self.insert(reply_to, pane_id);
+                            }
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }
 }
 
-/// Records `message_id -> pane_id` for any gitmoot notes emitted in a pane's
-/// transcript page so `gitmoot.message.show` can resolve that pane's role.
+/// Records `message_id -> pane_id` for any gitmoot notes or sent messages
+/// emitted in a pane's transcript page so `gitmoot.message.show` can resolve
+/// that pane's role.
 pub(crate) fn remember_message_panes(pane_id: &str, entries: &[TranscriptEntry]) {
     if pane_id.is_empty()
-        || !entries.iter().any(|entry| {
-            matches!(
-                entry,
-                TranscriptEntry::Note { message_ids, .. } if !message_ids.is_empty()
-            )
+        || !entries.iter().any(|entry| match entry {
+            TranscriptEntry::Note { message_ids, .. } => !message_ids.is_empty(),
+            TranscriptEntry::Step { messages_sent, .. } => !messages_sent.is_empty(),
+            _ => false,
         })
     {
         return;
@@ -2444,9 +2460,19 @@ pub(super) fn extract_requested_runs(output: &str) -> ExtractedRuns {
 }
 
 #[derive(Debug, Clone)]
+struct ShellWord {
+    text: String,
+    /// True when the word has no unquoted/un-escaped shell expansions (`$`,
+    /// `` ` ``, unquoted globs `*`/`?`/`[`/`]`, unquoted `{`/`}`, unquoted
+    /// leading `~`, or unterminated quotes).
+    literal: bool,
+}
+
+#[derive(Debug, Clone)]
 struct ShellSegment {
-    words: Vec<String>,
+    words: Vec<ShellWord>,
     stdout_redirected: bool,
+    has_heredoc: bool,
     in_loop: bool,
     branch_tags: Vec<(usize, usize)>,
 }
@@ -2477,10 +2503,14 @@ enum CompoundBlock {
 #[derive(Default)]
 struct ShellLexer {
     segments: Vec<ShellSegment>,
-    words: Vec<String>,
+    words: Vec<ShellWord>,
     current: String,
+    current_has_expansion: bool,
     saw_quote: bool,
     pending_redir: Option<PendingRedir>,
+    pending_heredoc_delim: Option<bool>,
+    pending_heredocs: std::collections::VecDeque<(String, bool)>,
+    segment_has_heredoc: bool,
     stdout_redirected: bool,
     stdout_to_stderr: bool,
     stderr_redirected: bool,
@@ -2488,6 +2518,7 @@ struct ShellLexer {
     next_if_group: usize,
     pending_close_paren: bool,
     pipeline_start: Option<usize>,
+    has_background: bool,
 }
 
 impl ShellLexer {
@@ -2497,6 +2528,14 @@ impl ShellLexer {
         }
         let word = std::mem::take(&mut self.current);
         let quoted = std::mem::replace(&mut self.saw_quote, false);
+        let has_expansion = std::mem::replace(&mut self.current_has_expansion, false);
+        if let Some(strip_tabs) = self.pending_heredoc_delim.take() {
+            if !word.is_empty() {
+                self.pending_heredocs.push_back((word, strip_tabs));
+            }
+            self.segment_has_heredoc = true;
+            return;
+        }
         if let Some(redir) = self.pending_redir.take() {
             match redir {
                 PendingRedir::SkipOnly => {}
@@ -2588,12 +2627,17 @@ impl ShellLexer {
                 _ => {}
             }
         }
-        self.words.push(word);
+        self.words.push(ShellWord {
+            text: word,
+            literal: !has_expansion,
+        });
     }
 
     fn flush_segment(&mut self, continues_pipeline: bool) {
         self.flush_word();
         self.pending_redir = None;
+        self.pending_heredoc_delim = None;
+        let has_heredoc = std::mem::replace(&mut self.segment_has_heredoc, false);
         let eff_stdout_redir =
             self.stdout_redirected || (self.stdout_to_stderr && self.stderr_redirected);
         self.stdout_redirected = false;
@@ -2618,15 +2662,15 @@ impl ShellLexer {
         }
 
         let closing_block = match self.words.as_slice() {
-            [w] if w == "done" => self
+            [w] if w.text == "done" => self
                 .block_stack
                 .iter()
                 .rposition(|b| matches!(b, CompoundBlock::Loop { .. })),
-            [w] if w == "fi" => self
+            [w] if w.text == "fi" => self
                 .block_stack
                 .iter()
                 .rposition(|b| matches!(b, CompoundBlock::If { .. })),
-            [w] if w == "}" => self
+            [w] if w.text == "}" => self
                 .block_stack
                 .iter()
                 .rposition(|b| matches!(b, CompoundBlock::Group { .. })),
@@ -2675,6 +2719,7 @@ impl ShellLexer {
             self.segments.push(ShellSegment {
                 words: std::mem::take(&mut self.words),
                 stdout_redirected: eff_stdout_redir,
+                has_heredoc,
                 in_loop,
                 branch_tags,
             });
@@ -2701,15 +2746,41 @@ impl ShellLexer {
     }
 }
 
+fn consume_pending_heredocs(
+    lexer: &mut ShellLexer,
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+) {
+    while let Some((delim, strip_tabs)) = lexer.pending_heredocs.pop_front() {
+        let mut line = String::new();
+        for c in chars.by_ref() {
+            if c == '\n' {
+                let candidate = line.strip_suffix('\r').unwrap_or(&line);
+                let candidate = if strip_tabs {
+                    candidate.trim_start_matches('\t')
+                } else {
+                    candidate
+                };
+                if candidate == delim {
+                    break;
+                }
+                line.clear();
+            } else {
+                line.push(c);
+            }
+        }
+    }
+}
+
 /// Tokenizes a shell command string into statement segments split on unquoted
 /// separators (`;`, `&&`, `||`, `|`, `|&`, `\n`, `(`, `)`, standalone `&`),
 /// stripping unquoted `#` shell comments, redirection operators and their
-/// target words (`>`, `>>`, `<`, `2>&1`, `&>`, etc.), and leading shell
-/// control keywords (`if`, `then`, `elif`, `else`, `do`, `while`, `until`,
-/// `!`, `{`), while preserving empty quoted arguments (`''`, `""`) so
+/// target words (`>`, `>>`, `<`, `2>&1`, `&>`, etc.), heredoc bodies, and
+/// leading shell control keywords (`if`, `then`, `elif`, `else`, `do`, `while`,
+/// `until`, `!`, `{`), while preserving empty quoted arguments (`''`, `""`) so
 /// value-taking flags cannot swallow the following flag, and recording stdout
-/// redirection, loop nesting, and enclosing `if`/`elif`/`else` branch groups.
-fn tokenize_shell_segments(command: &str) -> Vec<ShellSegment> {
+/// redirection, heredocs, loop nesting, and enclosing `if`/`elif`/`else` branch
+/// groups.
+fn tokenize_shell_segments_with_meta(command: &str) -> (Vec<ShellSegment>, bool) {
     let mut lexer = ShellLexer::default();
     let mut in_single = false;
     let mut in_double = false;
@@ -2724,6 +2795,9 @@ fn tokenize_shell_segments(command: &str) -> Vec<ShellSegment> {
                 if next == '\r' && chars.peek() == Some(&'\n') {
                     let _ = chars.next();
                     continue;
+                }
+                if in_double && !matches!(next, '"' | '\\' | '$' | '`') {
+                    lexer.current.push('\\');
                 }
                 lexer.current.push(next);
                 lexer.saw_quote = true;
@@ -2740,7 +2814,14 @@ fn tokenize_shell_segments(command: &str) -> Vec<ShellSegment> {
             lexer.saw_quote = true;
             continue;
         }
-        if !in_single && !in_double {
+        if in_double {
+            if matches!(ch, '$' | '`') {
+                lexer.current_has_expansion = true;
+            }
+            lexer.current.push(ch);
+            continue;
+        }
+        if !in_single {
             if ch == '#' && lexer.current.is_empty() && !lexer.saw_quote {
                 for c in chars.by_ref() {
                     if c == '\n' {
@@ -2748,6 +2829,7 @@ fn tokenize_shell_segments(command: &str) -> Vec<ShellSegment> {
                     }
                 }
                 lexer.flush_segment(false);
+                consume_pending_heredocs(&mut lexer, &mut chars);
                 continue;
             }
             if matches!(ch, ';' | '|' | '\n' | '(' | ')') {
@@ -2767,7 +2849,9 @@ fn tokenize_shell_segments(command: &str) -> Vec<ShellSegment> {
                     }
                 }
                 lexer.flush_segment(continues_pipeline);
-                if ch == '(' {
+                if ch == '\n' {
+                    consume_pending_heredocs(&mut lexer, &mut chars);
+                } else if ch == '(' {
                     lexer.block_stack.push(CompoundBlock::Group {
                         start_seg: lexer.segments.len(),
                     });
@@ -2793,12 +2877,13 @@ fn tokenize_shell_segments(command: &str) -> Vec<ShellSegment> {
                     lexer.pending_redir = Some(PendingRedir::SkipOnly);
                     continue;
                 }
+                lexer.has_background = true;
                 lexer.flush_segment(false);
                 continue;
             }
             if matches!(ch, '<' | '>') {
                 let mut fd: Option<u32> = None;
-                if lexer.pending_redir.is_some() {
+                if lexer.pending_redir.is_some() || lexer.pending_heredoc_delim.is_some() {
                     lexer.flush_word();
                 } else if !lexer.current.is_empty()
                     && !lexer.saw_quote
@@ -2850,10 +2935,20 @@ fn tokenize_shell_segments(command: &str) -> Vec<ShellSegment> {
                     }
                     ('<', Some('<')) => {
                         let _ = chars.next();
-                        if matches!(chars.peek(), Some(&'<' | &'-')) {
-                            let _ = chars.next();
+                        match chars.peek().copied() {
+                            Some('<') => {
+                                let _ = chars.next();
+                                lexer.segment_has_heredoc = true;
+                                lexer.pending_redir = Some(PendingRedir::SkipOnly);
+                            }
+                            Some('-') => {
+                                let _ = chars.next();
+                                lexer.pending_heredoc_delim = Some(true);
+                            }
+                            _ => {
+                                lexer.pending_heredoc_delim = Some(false);
+                            }
                         }
-                        lexer.pending_redir = Some(PendingRedir::SkipOnly);
                     }
                     _ => {
                         lexer.pending_redir = Some(PendingRedir::SkipOnly);
@@ -2865,11 +2960,23 @@ fn tokenize_shell_segments(command: &str) -> Vec<ShellSegment> {
                 lexer.flush_word();
                 continue;
             }
+            if matches!(ch, '$' | '`' | '*' | '?' | '[' | ']' | '{' | '}')
+                || (ch == '~' && lexer.current.is_empty() && !lexer.saw_quote)
+            {
+                lexer.current_has_expansion = true;
+            }
         }
         lexer.current.push(ch);
     }
+    if in_single || in_double {
+        lexer.current_has_expansion = true;
+    }
     lexer.flush_segment(false);
-    lexer.segments
+    (lexer.segments, lexer.has_background)
+}
+
+fn tokenize_shell_segments(command: &str) -> Vec<ShellSegment> {
+    tokenize_shell_segments_with_meta(command).0
 }
 
 fn is_env_assignment(word: &str) -> bool {
@@ -2884,43 +2991,45 @@ fn is_env_assignment(word: &str) -> bool {
         && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-/// Returns the slice of CLI tokens following `gitmoot review request` when
-/// `words` invokes `gitmoot review request` in command position (skipping
-/// leading env assignments and transparent command wrappers).
-fn review_request_arg_slice(words: &[String]) -> Option<&[String]> {
+/// Index of the invoked command in `words`, skipping leading env assignments
+/// and transparent command wrappers.
+fn command_start_index(words: &[ShellWord]) -> usize {
     let mut i = 0;
     while i < words.len() {
-        if is_env_assignment(&words[i]) {
+        if is_env_assignment(&words[i].text) {
             i += 1;
             continue;
         }
-        match words[i].as_str() {
+        match words[i].text.as_str() {
             "command" | "exec" | "nohup" | "time" => {
                 i += 1;
-                while i < words.len() && words[i].starts_with('-') {
+                while i < words.len() && words[i].text.starts_with('-') {
                     i += 1;
                 }
             }
             "env" => {
                 i += 1;
-                while i < words.len() && (words[i].starts_with('-') || is_env_assignment(&words[i]))
+                while i < words.len()
+                    && (words[i].text.starts_with('-') || is_env_assignment(&words[i].text))
                 {
                     i += 1;
                 }
             }
             "nice" => {
                 i += 1;
-                if words.get(i).map(String::as_str) == Some("-n") {
+                if words.get(i).map(|w| w.text.as_str()) == Some("-n") {
                     i += 2;
-                } else if words.get(i).is_some_and(|w| w.starts_with('-')) {
+                } else if words.get(i).is_some_and(|w| w.text.starts_with('-')) {
                     i += 1;
                 }
             }
             "timeout" => {
                 i += 1;
-                while i < words.len() && words[i].starts_with('-') {
-                    let takes_val =
-                        matches!(words[i].as_str(), "-k" | "-s" | "--kill-after" | "--signal");
+                while i < words.len() && words[i].text.starts_with('-') {
+                    let takes_val = matches!(
+                        words[i].text.as_str(),
+                        "-k" | "-s" | "--kill-after" | "--signal"
+                    );
                     i += if takes_val { 2 } else { 1 };
                 }
                 // Skip duration positional argument.
@@ -2930,21 +3039,311 @@ fn review_request_arg_slice(words: &[String]) -> Option<&[String]> {
             }
             "stdbuf" => {
                 i += 1;
-                while i < words.len() && words[i].starts_with('-') {
+                while i < words.len() && words[i].text.starts_with('-') {
                     i += 1;
                 }
             }
             _ => break,
         }
     }
+    i
+}
+
+/// Returns the slice of CLI tokens following `gitmoot review request` when
+/// `words` invokes `gitmoot review request` in command position (skipping
+/// leading env assignments and transparent command wrappers).
+fn review_request_arg_slice(words: &[ShellWord]) -> Option<&[ShellWord]> {
+    let i = command_start_index(words);
     if i + 2 >= words.len() {
         return None;
     }
-    let bin = words[i].rsplit('/').next().unwrap_or(&words[i]);
-    if bin == "gitmoot" && words[i + 1] == "review" && words[i + 2] == "request" {
+    let bin = words[i].text.rsplit('/').next().unwrap_or(&words[i].text);
+    if bin == "gitmoot" && words[i + 1].text == "review" && words[i + 2].text == "request" {
         Some(&words[i + 3..])
     } else {
         None
+    }
+}
+
+/// Maximum number of sent gitmoot messages attached to a single step entry.
+const MAX_SENT_MESSAGES: usize = 16;
+/// Maximum character length of `TranscriptSentMessage::text`.
+const SENT_MESSAGE_TEXT_MAX_CHARS: usize = 4000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MessageKind {
+    Reply,
+    Send,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MessageDispatch {
+    kind: MessageKind,
+    reply_to: Option<String>,
+    send_to: Option<String>,
+    text: Option<String>,
+    in_loop: bool,
+    has_branch: bool,
+}
+
+/// Parsed `gitmoot message reply|send` invocations in a single `bash` command.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct SentMessageCommand {
+    dispatches: Vec<MessageDispatch>,
+    has_background: bool,
+}
+
+fn may_send_gitmoot_message(command: &str) -> bool {
+    command.contains("gitmoot")
+        && command.contains("message")
+        && (command.contains("reply") || command.contains("send"))
+}
+
+fn message_command_args(words: &[ShellWord]) -> Option<(MessageKind, &[ShellWord])> {
+    let i = command_start_index(words);
+    if i + 2 >= words.len() {
+        return None;
+    }
+    if !words[i].literal || !words[i + 1].literal || !words[i + 2].literal {
+        return None;
+    }
+    let bin = words[i].text.rsplit('/').next().unwrap_or(&words[i].text);
+    if bin != "gitmoot" || words[i + 1].text != "message" {
+        return None;
+    }
+    let kind = match words[i + 2].text.as_str() {
+        "reply" => MessageKind::Reply,
+        "send" => MessageKind::Send,
+        _ => return None,
+    };
+    Some((kind, &words[i + 3..]))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MessageOutcome {
+    Saved { id: String, to: String },
+    Refused { kind: MessageKind },
+}
+
+fn parse_saved_receipt(raw_line: &str) -> Option<MessageOutcome> {
+    let line = raw_line.trim();
+    if !line.starts_with("saved message ") {
+        return None;
+    }
+    let header = line.split_once(';').map_or(line, |(header, _)| header);
+    let mut parts = header.split_ascii_whitespace();
+    if parts.next()? != "saved" || parts.next()? != "message" {
+        return None;
+    }
+    let id = parts.next()?;
+    if !normalize::is_message_id(id) {
+        return None;
+    }
+    if parts.next()? != "from" {
+        return None;
+    }
+    let from = parts.next()?;
+    if from.is_empty() {
+        return None;
+    }
+    if parts.next()? != "to" {
+        return None;
+    }
+    let to = parts.next()?;
+    if to.is_empty() || parts.next().is_some() {
+        return None;
+    }
+    Some(MessageOutcome::Saved {
+        id: id.to_owned(),
+        to: to.to_owned(),
+    })
+}
+
+fn parse_refusal_line(raw_line: &str) -> Option<MessageOutcome> {
+    let line = raw_line.trim();
+    if line.starts_with("message reply: refusing") || line.contains(": message reply: refusing") {
+        return Some(MessageOutcome::Refused {
+            kind: MessageKind::Reply,
+        });
+    }
+    if line.starts_with("message send: refusing") || line.contains(": message send: refusing") {
+        return Some(MessageOutcome::Refused {
+            kind: MessageKind::Send,
+        });
+    }
+    None
+}
+
+fn truncate_sent_text(text: &str) -> (String, bool) {
+    match text.char_indices().nth(SENT_MESSAGE_TEXT_MAX_CHARS) {
+        Some((cut, _)) => (text[..cut].to_owned(), true),
+        None => (text.to_owned(), false),
+    }
+}
+
+impl SentMessageCommand {
+    /// Parses `gitmoot message reply|send` invocations in `command` whose
+    /// stdout is not redirected. Returns `None` when the command does not
+    /// invoke `gitmoot message reply|send` with visible output.
+    pub(super) fn parse(command: &str) -> Option<Self> {
+        if !may_send_gitmoot_message(command) {
+            return None;
+        }
+        let mut dispatches = Vec::new();
+        let (segments, has_background) = tokenize_shell_segments_with_meta(command);
+        for segment in segments {
+            if segment.stdout_redirected {
+                continue;
+            }
+            let Some((kind, arg_words)) = message_command_args(&segment.words) else {
+                continue;
+            };
+            let mut after_double_dash = false;
+            let mut is_help = false;
+            let mut unknown_flag_before_text = false;
+            let mut positionals: Vec<&ShellWord> = Vec::new();
+            let mut idx = 0;
+            while idx < arg_words.len() {
+                let w = &arg_words[idx];
+                idx += 1;
+                if !after_double_dash && w.literal && w.text == "--" {
+                    after_double_dash = true;
+                    continue;
+                }
+                if !after_double_dash && w.literal && w.text.starts_with('-') && w.text.len() > 1 {
+                    let (raw_flag, inline) = match w.text.split_once('=') {
+                        Some((flag, val)) => (flag, Some(val)),
+                        None => (w.text.as_str(), None),
+                    };
+                    let flag = raw_flag
+                        .strip_prefix("--")
+                        .or_else(|| raw_flag.strip_prefix('-'))
+                        .unwrap_or(raw_flag);
+                    if matches!(flag, "h" | "help") {
+                        is_help = true;
+                        break;
+                    }
+                    if matches!(flag, "urgent" | "fyi" | "json") {
+                        continue;
+                    }
+                    if matches!(flag, "role" | "org-role" | "home" | "campaign") {
+                        if inline.is_none() && idx < arg_words.len() {
+                            idx += 1;
+                        }
+                        continue;
+                    }
+                    if positionals.len() < 2 {
+                        unknown_flag_before_text = true;
+                    }
+                    continue;
+                }
+                positionals.push(w);
+            }
+            if is_help {
+                continue;
+            }
+            let (reply_to, send_to, text) = if !unknown_flag_before_text && positionals.len() == 2 {
+                let target = positionals[0];
+                let body = positionals[1];
+                let reply_to = (kind == MessageKind::Reply
+                    && target.literal
+                    && normalize::is_message_id(&target.text))
+                .then(|| target.text.clone());
+                let send_to =
+                    (kind == MessageKind::Send && target.literal && !target.text.is_empty())
+                        .then(|| target.text.clone());
+                let text = (!segment.has_heredoc && body.literal && !body.text.is_empty())
+                    .then(|| body.text.clone());
+                (reply_to, send_to, text)
+            } else {
+                (None, None, None)
+            };
+            dispatches.push(MessageDispatch {
+                kind,
+                reply_to,
+                send_to,
+                text,
+                in_loop: segment.in_loop,
+                has_branch: !segment.branch_tags.is_empty(),
+            });
+        }
+        (!dispatches.is_empty()).then_some(Self {
+            dispatches,
+            has_background,
+        })
+    }
+
+    /// Extracts sent-message entries from the `bash` tool result `output`.
+    /// Only receipts (`saved message ...`) produce items; `reply_to` and `text`
+    /// are attached only when every receipt and refusal pairs unambiguously
+    /// with the parsed dispatches in order and count.
+    pub(super) fn extract_sent(&self, output: &str) -> Vec<TranscriptSentMessage> {
+        if !output.contains("saved message ") {
+            return Vec::new();
+        }
+        let mut outcomes = Vec::new();
+        let mut has_saved = false;
+        for line in output.lines() {
+            if let Some(outcome) = parse_saved_receipt(line) {
+                has_saved = true;
+                outcomes.push(outcome);
+            } else if let Some(outcome) = parse_refusal_line(line) {
+                outcomes.push(outcome);
+            }
+        }
+        if !has_saved {
+            return Vec::new();
+        }
+        let can_pair = self.dispatches.len() == outcomes.len()
+            && !(self.has_background && self.dispatches.len() > 1)
+            && self.dispatches.iter().all(|d| !d.in_loop && !d.has_branch)
+            && self.dispatches.iter().zip(outcomes.iter()).all(
+                |(dispatch, outcome)| match outcome {
+                    MessageOutcome::Refused { kind } => dispatch.kind == *kind,
+                    MessageOutcome::Saved { to, .. } => match dispatch.kind {
+                        MessageKind::Reply => true,
+                        MessageKind::Send => dispatch
+                            .send_to
+                            .as_deref()
+                            .is_none_or(|expected| expected == to),
+                    },
+                },
+            );
+        let mut sent = Vec::new();
+        for (idx, outcome) in outcomes.into_iter().enumerate() {
+            let MessageOutcome::Saved { id, to } = outcome else {
+                continue;
+            };
+            if sent.len() >= MAX_SENT_MESSAGES {
+                break;
+            }
+            if can_pair {
+                let dispatch = &self.dispatches[idx];
+                let (text, text_truncated) = match dispatch.text.as_deref() {
+                    Some(raw) => {
+                        let (cut, truncated) = truncate_sent_text(raw);
+                        (Some(cut), truncated)
+                    }
+                    None => (None, false),
+                };
+                sent.push(TranscriptSentMessage {
+                    id,
+                    to,
+                    reply_to: dispatch.reply_to.clone(),
+                    text,
+                    text_truncated,
+                });
+            } else {
+                sent.push(TranscriptSentMessage {
+                    id,
+                    to,
+                    reply_to: None,
+                    text: None,
+                    text_truncated: false,
+                });
+            }
+        }
+        sent
     }
 }
 
@@ -2980,6 +3379,7 @@ impl RequestCommand {
             let mut is_json = false;
             let mut iter = arg_words.iter();
             while let Some(word) = iter.next() {
+                let word = word.text.as_str();
                 if word == "--" {
                     break;
                 }
@@ -2988,7 +3388,7 @@ impl RequestCommand {
                 }
                 let (raw_flag, inline) = match word.split_once('=') {
                     Some((flag, value)) => (flag, Some(value)),
-                    None => (word.as_str(), None),
+                    None => (word, None),
                 };
                 let flag = raw_flag
                     .strip_prefix("--")
@@ -3035,7 +3435,7 @@ impl RequestCommand {
                 if !matches!(flag, "repo" | "pr" | "head-sha" | "head") {
                     continue;
                 }
-                let Some(value) = inline.or_else(|| iter.next().map(String::as_str)) else {
+                let Some(value) = inline.or_else(|| iter.next().map(|w| w.text.as_str())) else {
                     break;
                 };
                 let value = value.trim_matches(|c| c == '"' || c == '\'');

@@ -749,7 +749,9 @@ fn note_message_ids(
 
 /// A `custom_message` as a note card: the title is the first meaningful line
 /// once the wrapper tag and the "This is information for you…" preamble are
-/// gone; the body is what follows it.
+/// gone; the body is what follows it. A Gitmoot notice names every message, its
+/// sender and its kind in that first line, so when the title cuts it the body
+/// repeats it whole.
 pub(super) fn note(line: &NoteLine) -> Option<Note> {
     let custom_type = line.custom_type.as_deref().unwrap_or_default();
     let source = match custom_type {
@@ -765,7 +767,14 @@ pub(super) fn note(line: &NoteLine) -> Option<Note> {
         !is_wrapper_tag(trimmed) && !trimmed.contains("This is information for you")
     });
     let title = lines.by_ref().find(|line| !line.trim().is_empty())?.trim();
-    let body = lines.collect::<Vec<_>>().join("\n");
+    let rest = lines.collect::<Vec<_>>().join("\n");
+    let body = if source == TranscriptNoteSource::Gitmoot
+        && title.chars().count() > NOTE_TITLE_MAX_CHARS
+    {
+        format!("{title}\n{rest}")
+    } else {
+        rest
+    };
     let from = line.details.as_ref().and_then(|details| {
         details
             .get("from")

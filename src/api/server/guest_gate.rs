@@ -1387,6 +1387,23 @@ fn project_transcript(result: ResponseResult) -> Option<serde_json::Value> {
                 author_name,
                 origin: origin.filter(|origin| *origin == crate::terminal::TurnOrigin::Other),
             },
+            TranscriptEntry::Step {
+                id,
+                ts_ms,
+                tool,
+                intent,
+                status,
+                detail,
+                ..
+            } => TranscriptEntry::Step {
+                id,
+                ts_ms,
+                tool,
+                intent,
+                status,
+                detail,
+                messages_sent: Vec::new(),
+            },
             other => other,
         })
         .collect();
@@ -8552,6 +8569,53 @@ pub(super) mod tests {
                 "reason": "threshold",
                 "manual": false,
             })
+        );
+    }
+
+    #[test]
+    fn a_guest_transcript_strips_step_messages_sent() {
+        use crate::api::schema::{TranscriptSentMessage, TranscriptStepStatus};
+        let step = TranscriptEntry::Step {
+            id: "a1:c1".into(),
+            ts_ms: 1,
+            tool: "bash".into(),
+            intent: "Send reply".into(),
+            status: TranscriptStepStatus::Ok,
+            detail: Some("gitmoot message reply 900 \"hi\"".into()),
+            messages_sent: vec![TranscriptSentMessage {
+                id: "901".into(),
+                to: "beta".into(),
+                reply_to: Some("900".into()),
+                text: Some("hi".into()),
+                text_truncated: false,
+            }],
+        };
+        let projected = project_transcript(ResponseResult::AgentTranscript {
+            agent: "a".into(),
+            pane_id: "p".into(),
+            session_id: "s".into(),
+            entries: vec![step],
+            before: None,
+            after: "cursor".into(),
+            pending_ask: None,
+            working: None,
+            compacting: None,
+            model: None,
+            plan: None,
+            recap: None,
+            subagents: None,
+            reviews: None,
+            ci_checks: Vec::new(),
+            resent: None,
+            origin_updates: Vec::new(),
+            relay_entries: false,
+        })
+        .unwrap();
+        let entry = &projected["entries"][0];
+        assert_eq!(entry["kind"], "step");
+        assert!(
+            entry.get("messages_sent").is_none(),
+            "guest page must not include messages_sent: {entry}"
         );
     }
 
