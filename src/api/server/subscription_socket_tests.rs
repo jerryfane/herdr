@@ -235,6 +235,8 @@ fn reply_to_probe(request: ApiRequestMessage) {
                 input_pending: false,
                 input_prompt_kind: None,
                 stop_reason: None,
+                provider_wait: None,
+                provider_reset_unix_ms: None,
                 composer: Default::default(),
                 state_labels: Default::default(),
                 tokens: Default::default(),

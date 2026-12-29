@@ -215,6 +215,55 @@ for (const error of [
   });
 }
 
+test("only explicit usage waits block the running agent until the next request", async () => {
+  const emit = await installExtension();
+  const context = agentContext(false);
+  const reset = "2026-12-28T23:00:00.000Z";
+  const retry = { delayMs: 46_800_000, resetAtMs: Date.parse(reset) };
+  emit("session_start", {}, context);
+  await waitFor(() => taken.length === 1);
+  emit("auto_retry_start", { ...retry, errorMessage: "429" }, context);
+  emit("auto_retry_start", { ...retry, usageLimit: true }, context);
+  await waitFor(() => taken.length === 2);
+  expect(taken[1].params).toMatchObject({
+    state: "blocked", message: `Usage limit reached; resets at ${reset}`,
+    provider_wait: "usage_limit", provider_reset_unix_ms: retry.resetAtMs,
+  });
+  // The run goes on after the wait, so no run has stopped.
+  expect(taken[1].params.stop_reason).toBeUndefined();
+  emit("tool_approval_requested", { toolName: "bash" }, context);
+  await waitFor(() => taken.length === 3);
+  expect(taken[2].params.message).toBe("bash approval");
+  expect(taken[2].params.provider_wait).toBeUndefined();
+  emit("tool_approval_resolved", {}, context);
+  await waitFor(() => taken.length === 4);
+  expect(taken[3].params.provider_wait).toBe("usage_limit");
+  emit("agent_start", {}, context);
+  await waitFor(() => taken.length === 5);
+  expect(taken[4].params.provider_wait).toBeUndefined();
+  expect(taken[4].params.provider_reset_unix_ms).toBeUndefined();
+  expect(states(taken)).toEqual(["working", "blocked", "blocked", "blocked", "working"]);
+});
+
+test("cancelled or ended usage waits leave no stale block", async () => {
+  const emit = await installExtension();
+  const context = agentContext(false);
+  emit("session_start", {}, context);
+  await waitFor(() => taken.length === 1);
+  for (const end of ["auto_retry_end", "agent_end", "session_shutdown"]) {
+    emit("agent_start", {}, context);
+    await waitFor(() => taken.at(-1)?.params.state === "working");
+    emit("auto_retry_start", { usageLimit: true }, context);
+    await waitFor(() => taken.at(-1)?.params.state === "blocked");
+    expect(taken.at(-1)?.params.message).toBe("Usage limit reached");
+    expect(taken.at(-1)?.params.provider_wait).toBe("usage_limit");
+    expect(taken.at(-1)?.params.provider_reset_unix_ms).toBeUndefined();
+    emit(end, {}, context);
+    await waitFor(() => taken.at(-1)?.params.state === (end === "auto_retry_end" ? "working" : "idle"));
+    expect(taken.at(-1)?.params.provider_wait).toBeUndefined();
+  }
+});
+
 // omp before 16.0.5: `auto_retry_start` and its wait follow `agent_end`.
 test("a run waiting for its announced retry stays working past the grace", async () => {
   process.env.HERDR_OMP_RETRY_GRACE_MS = "20";

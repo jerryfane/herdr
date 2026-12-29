@@ -2,7 +2,7 @@
 // managed by herdr; reinstalling or updating the integration overwrites this file.
 // add custom hooks/plugins beside this file instead of editing it.
 // HERDR_INTEGRATION_ID=omp
-// HERDR_INTEGRATION_VERSION=21
+// HERDR_INTEGRATION_VERSION=22
 // @ts-nocheck
 
 import net from "node:net";
@@ -350,6 +350,7 @@ function stateRequest(
   message?: string,
   compacting?: CompactingPayload,
   stopReason?: StopReason,
+  usageWait?: UsageWait,
 ): unknown {
   reportedBackgroundJobs = runningBackgroundJobs(jobContext);
   return {
@@ -365,6 +366,9 @@ function stateRequest(
       ...(reportedBackgroundJobs === undefined ? {} : { background_jobs: reportedBackgroundJobs }),
       ...(compacting === undefined ? {} : { compacting }),
       ...(stopReason === undefined ? {} : { stop_reason: stopReason }),
+      ...(usageWait === undefined
+        ? {}
+        : { provider_wait: "usage_limit", provider_reset_unix_ms: usageWait.resetUnixMs }),
     }),
   };
 }
@@ -428,9 +432,10 @@ function queueState(
   boundary: boolean,
   compacting?: CompactingPayload,
   stopReason?: StopReason,
+  usageWait?: UsageWait,
 ): void {
   const item = {
-    request: stateRequest(state, message, compacting, stopReason),
+    request: stateRequest(state, message, compacting, stopReason, usageWait),
     replaceable: !boundary,
     status: true,
   };
@@ -459,6 +464,8 @@ function lastAssistantMessage(messages: unknown[]): any | undefined {
 const OMP_ERROR_USAGE_LIMIT = 0x0008_0000;
 
 type StopReason = "usage_limit";
+// omp holds the run until the account's limit resets, at a time it may not know.
+type UsageWait = { resetUnixMs?: number };
 type RunFailure = { message?: string; stopReason?: StopReason };
 
 // Empty when the run did not fail.
@@ -490,6 +497,7 @@ export default function (pi) {
 
   let agentActive = false;
   let retryHoldActive = false;
+  let usageWait: UsageWait | undefined;
   let failure: RunFailure = {};
   let blockedCount = 0;
   let blockedMessage: string | undefined;
@@ -538,12 +546,20 @@ export default function (pi) {
 
   function clearFailureState() {
     retryHoldActive = false;
+    usageWait = undefined;
     failure = {};
   }
 
   function desiredState() {
     if (blockedCount > 0) {
       return { state: "blocked" as const, message: blockedMessage };
+    }
+    if (usageWait) {
+      const { resetUnixMs } = usageWait;
+      const message = resetUnixMs === undefined
+        ? "Usage limit reached"
+        : `Usage limit reached; resets at ${new Date(resetUnixMs).toISOString()}`;
+      return { state: "blocked" as const, message, usageWait };
     }
     if (agentActive || retryHoldActive) {
       return { state: "working" as const, message: undefined };
@@ -575,14 +591,23 @@ export default function (pi) {
       !force &&
       !compactingChanged &&
       next.state === published?.state &&
-      next.message === published.message
+      next.message === published.message &&
+      next.stopReason === published.stopReason &&
+      next.usageWait === published.usageWait
     ) {
       return;
     }
     const compactingPayload =
       activeCompacting() ?? (compactingChanged ? { active: false as const } : undefined);
     published = { ...next, compactingKey: nextCompactingKey };
-    queueState(next.state, next.message, boundary || compactingChanged, compactingPayload, next.stopReason);
+    queueState(
+      next.state,
+      next.message,
+      boundary || compactingChanged,
+      compactingPayload,
+      next.stopReason,
+      next.usageWait,
+    );
     syncJobRefresh();
   }
 
@@ -593,7 +618,14 @@ export default function (pi) {
     resendTimer = undefined;
     void reportSession();
     if (published) {
-      queueState(published.state, published.message, true, activeCompacting(), published.stopReason);
+      queueState(
+        published.state,
+        published.message,
+        true,
+        activeCompacting(),
+        published.stopReason,
+        published.usageWait,
+      );
       syncJobRefresh();
     }
   }
@@ -851,9 +883,11 @@ export default function (pi) {
       // cancel the retry hold and publish a false Idle.
       return;
     }
+    usageWait = undefined;
     if (event?.willContinue === true && event?.awaitingAsyncWork !== true) {
       // A continuation is already scheduled, so this end is not a settle.
       // Older builds omit the field and fall through as before.
+      publishState();
       return;
     }
 
@@ -887,13 +921,28 @@ export default function (pi) {
   // Before 16.0.5 omp ends the run, then announces the retry and how long it
   // waits. Later builds announce it and wait while the run is still active.
   pi.on("auto_retry_start", (event) => {
-    if (rootSession && !agentActive) {
+    if (!rootSession) return;
+    // A long wait or a 429 alone is not an account limit. Only omp can tell.
+    if (event.usageLimit === true) {
+      clearPendingTimers();
+      retryHoldActive = false;
+      const reset = event.resetAtMs;
+      // The upper bound is the last time a Date can hold.
+      usageWait = Number.isSafeInteger(reset) && reset > 0 && reset <= 8_640_000_000_000_000
+        ? { resetUnixMs: reset }
+        : {};
+      publishState();
+    } else if (!agentActive) {
       holdForRetry(event.delayMs + retryGraceMs);
     }
   });
 
   // No retry follows: they are used up, or the user cancelled the wait.
   pi.on("auto_retry_end", () => {
+    if (usageWait) {
+      usageWait = undefined;
+      publishState();
+    }
     if (retryHoldActive) {
       endRetryHold();
     }
@@ -901,6 +950,10 @@ export default function (pi) {
 
   pi.on("session_shutdown", () => {
     if (rootSession) {
+      if (usageWait) {
+        resetSessionState();
+        publishState(false, true);
+      }
       clearPendingTimers();
       onStatusLost = undefined;
       clearTimer(resendTimer);

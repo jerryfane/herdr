@@ -5749,6 +5749,8 @@ mod tests {
                         background_jobs: None,
                         compacting: None,
                         stop_reason: None,
+                        provider_wait: None,
+                        provider_reset_unix_ms: None,
                     },
                 ),
             });

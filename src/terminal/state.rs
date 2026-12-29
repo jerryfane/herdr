@@ -154,6 +154,14 @@ fn truncate_turn_message(message: String) -> (String, bool) {
 mod metadata;
 pub use metadata::{AgentMetadata, AgentMetadataReport, EffectivePresentation};
 
+/// A model provider wait that holds the agent's current run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ProviderWait {
+    pub reason: crate::api::schema::AgentProviderWait,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_unix_ms: Option<u64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct HookAuthority {
     pub source: String,
@@ -162,6 +170,8 @@ pub struct HookAuthority {
     pub message: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_reason: Option<crate::api::schema::AgentStopReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_wait: Option<ProviderWait>,
     #[serde(skip, default = "Instant::now")]
     pub reported_at: Instant,
     pub session_ref: Option<crate::agent_resume::AgentSessionRef>,
@@ -1548,6 +1558,7 @@ impl TerminalState {
             state,
             message,
             None,
+            None,
             session_ref,
             seq,
             now,
@@ -1561,6 +1572,13 @@ impl TerminalState {
             .and_then(|authority| authority.stop_reason)
     }
 
+    /// What the agent's current run waits for, as its current report says.
+    pub(crate) fn provider_wait(&self) -> Option<ProviderWait> {
+        self.hook_authority
+            .as_ref()
+            .and_then(|authority| authority.provider_wait)
+    }
+
     pub fn report_hook_state(
         &mut self,
         source: String,
@@ -1568,6 +1586,7 @@ impl TerminalState {
         state: AgentState,
         message: Option<String>,
         stop_reason: Option<crate::api::schema::AgentStopReason>,
+        provider_wait: Option<ProviderWait>,
         session_ref: Option<crate::agent_resume::AgentSessionRef>,
         seq: Option<u64>,
         now: Instant,
@@ -1590,6 +1609,7 @@ impl TerminalState {
             state,
             message.as_deref(),
             stop_reason,
+            provider_wait,
             &session_ref,
             seq,
             now,
@@ -1675,6 +1695,7 @@ impl TerminalState {
             state,
             message,
             stop_reason,
+            provider_wait,
             reported_at: now,
             session_ref,
         });
@@ -1817,6 +1838,7 @@ impl TerminalState {
         state: AgentState,
         message: Option<&str>,
         stop_reason: Option<crate::api::schema::AgentStopReason>,
+        provider_wait: Option<ProviderWait>,
         session_ref: &Option<crate::agent_resume::AgentSessionRef>,
         seq: Option<u64>,
         reported_at: Instant,
@@ -1935,6 +1957,7 @@ impl TerminalState {
                     state,
                     message: message.map(str::to_string),
                     stop_reason,
+                    provider_wait,
                     reported_at,
                     session_ref: Some(session_ref),
                 },
@@ -2491,14 +2514,13 @@ impl TerminalState {
         if changed {
             match &mut self.relocated_omp_session_alias {
                 Some((old_paths, adopted)) if adopted == old_path => {
-                    if old_paths.iter().any(|p| p == new_path) {
-                        self.relocated_omp_session_alias = None;
-                    } else {
-                        if !old_paths.iter().any(|p| p == old_path) {
-                            old_paths.push(old_path.to_path_buf());
-                        }
-                        *adopted = new_path.to_path_buf();
+                    // Moved back: the path is current again. Late reports may
+                    // still name the folder the session just left.
+                    old_paths.retain(|p| p != new_path);
+                    if !old_paths.iter().any(|p| p == old_path) {
+                        old_paths.push(old_path.to_path_buf());
                     }
+                    *adopted = new_path.to_path_buf();
                 }
                 slot => {
                     *slot = Some((vec![old_path.to_path_buf()], new_path.to_path_buf()));
@@ -8497,6 +8519,7 @@ mod tests {
             state: AgentState::Idle,
             message: Some(format!("{}é", "x".repeat(TURN_MESSAGE_MAX_BYTES - 1))),
             stop_reason: None,
+            provider_wait: None,
             reported_at: Instant::now(),
             session_ref: Some(
                 crate::agent_resume::AgentSessionRef::path(absolute_session_path(

@@ -82,6 +82,7 @@ fn pi_report(app: &mut AppState, pane_id: PaneId, state: AgentState, seq: u64) {
         background_jobs: None,
         compacting: None,
         stop_reason: None,
+        provider_wait: None,
     });
 }
 
@@ -342,6 +343,7 @@ fn omp_starts_on(
         background_jobs: None,
         compacting: None,
         stop_reason: None,
+        provider_wait: None,
     });
 }
 

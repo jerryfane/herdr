@@ -1228,6 +1228,8 @@ impl App {
             input_pending: terminal.input_pending,
             input_prompt_kind: terminal.input_prompt_kind,
             stop_reason: terminal.stop_reason(),
+            provider_wait: terminal.provider_wait().map(|wait| wait.reason),
+            provider_reset_unix_ms: terminal.provider_wait().and_then(|wait| wait.reset_unix_ms),
             composer,
             state_labels: presentation.state_labels,
             tokens: terminal.metadata_tokens.values(),

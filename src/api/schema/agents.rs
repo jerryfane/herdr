@@ -632,6 +632,13 @@ pub struct AgentInfo {
     /// that no input to the pane resolves. The next run clears it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_reason: Option<super::panes::AgentStopReason>,
+    /// What the agent's current run waits for at its model provider. Absent as
+    /// soon as the run goes on or ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_wait: Option<super::panes::AgentProviderWait>,
+    /// When the provider ends `provider_wait`, in Unix milliseconds, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_reset_unix_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub state_labels: HashMap<String, String>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]

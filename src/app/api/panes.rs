@@ -2411,6 +2411,12 @@ impl App {
             background_jobs: params.background_jobs,
             compacting: params.compacting,
             stop_reason: params.stop_reason,
+            provider_wait: params
+                .provider_wait
+                .map(|reason| crate::terminal::ProviderWait {
+                    reason,
+                    reset_unix_ms: params.provider_reset_unix_ms,
+                }),
         });
         #[cfg(unix)]
         self.reconcile_agent_control(ws_idx, pane_id);
@@ -3467,6 +3473,8 @@ mod tests {
                 background_jobs: None,
                 compacting: None,
                 stop_reason: None,
+                provider_wait: None,
+                provider_reset_unix_ms: None,
             };
 
         let response = app
@@ -3549,6 +3557,8 @@ mod tests {
             background_jobs,
             compacting: None,
             stop_reason: None,
+            provider_wait: None,
+            provider_reset_unix_ms: None,
         };
         let jobs = |app: &App| app.state.terminals[&terminal_id].reported_background_jobs;
 
@@ -3962,6 +3972,83 @@ mod tests {
     }
 
     #[test]
+    fn a_usage_wait_is_reported_until_the_run_goes_on() {
+        let (mut app, public_pane_id) = app_with_test_workspace();
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.terminal_id_for_pane(0, pane_id).unwrap();
+        let session_path = std::env::current_dir()
+            .unwrap()
+            .join("omp-usage-wait.jsonl")
+            .display()
+            .to_string();
+        let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+        terminal.set_detected_state(Some(Agent::Omp), AgentState::Idle);
+        terminal.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+            source: "herdr:omp".into(),
+            agent: "omp".into(),
+            session_ref: crate::agent_resume::AgentSessionRef::path(session_path.clone()).unwrap(),
+        });
+
+        let none = serde_json::Value::Null;
+        let usage_limit = serde_json::json!("usage_limit");
+        for (seq, state, wait, reset) in [
+            (
+                10,
+                "blocked",
+                &usage_limit,
+                serde_json::json!(1_799_000_000_000_u64),
+            ),
+            // The provider moved the reset; the state and reason stay the same.
+            (
+                11,
+                "blocked",
+                &usage_limit,
+                serde_json::json!(1_799_000_060_000_u64),
+            ),
+            (12, "blocked", &usage_limit, none.clone()),
+            (13, "working", &none, none.clone()),
+        ] {
+            let params = serde_json::from_value(serde_json::json!({
+                "pane_id": public_pane_id,
+                "source": "herdr:omp",
+                "agent": "omp",
+                "state": state,
+                "seq": seq,
+                "agent_session_path": session_path,
+                "provider_wait": wait,
+                "provider_reset_unix_ms": reset,
+            }))
+            .unwrap();
+            let response = app.handle_pane_report_agent("report".into(), params);
+            let _: SuccessResponse = serde_json::from_str(&response).unwrap();
+
+            let response = app.handle_agent_get(
+                "get".into(),
+                crate::api::schema::AgentTarget {
+                    target: public_pane_id.clone(),
+                },
+            );
+            let response: serde_json::Value = serde_json::from_str(&response).unwrap();
+            let agent = &response["result"]["agent"];
+            let (_, event) = app
+                .event_hub
+                .events_after(0)
+                .into_iter()
+                .rfind(|(_, event)| {
+                    event.event == crate::api::schema::EventKind::PaneAgentStatusChanged
+                })
+                .expect("the report should emit a status event");
+            let event = serde_json::to_value(event.data).unwrap();
+            for shown in [agent, &event] {
+                assert_eq!(shown["agent_status"], state);
+                assert_eq!(&shown["provider_wait"], wait);
+                assert_eq!(shown["provider_reset_unix_ms"], reset);
+                assert_eq!(shown["stop_reason"], none);
+            }
+        }
+    }
+
+    #[test]
     fn a_report_held_for_process_detection_keeps_its_stop_reason() {
         let (mut app, public_pane_id) = app_with_test_workspace();
         let pane_id = app.state.workspaces[0].tabs[0].root_pane;
@@ -4068,6 +4155,8 @@ mod tests {
                 background_jobs: None,
                 compacting,
                 stop_reason: None,
+                provider_wait: None,
+                provider_reset_unix_ms: None,
             };
         let status_events = |app: &App| {
             app.event_hub
