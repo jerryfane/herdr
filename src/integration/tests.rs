@@ -1639,6 +1639,73 @@ fn claude_uninstall_tells_how_to_finish_with_an_older_script() {
     let _ = fs::remove_dir_all(base);
 }
 
+#[cfg(unix)]
+#[test]
+fn shared_settings_report_the_oldest_registered_hook_until_updated() {
+    let _lock = integration_env_lock();
+    for agent in [&CLAUDE_SHARING, &CODEX_SHARING] {
+        let base = unique_base();
+        let [first, second] = ["first", "second"].map(|name| base.join(name));
+        share_config_file(&base, &[&first, &second], agent.config);
+        let hooks = [&first, &second].map(|home| {
+            let script = home.join(agent.script);
+            fs::create_dir_all(script.parent().unwrap()).unwrap();
+            let id = integration_target_label(agent.target);
+            fs::write(
+                &script,
+                format!("# HERDR_INTEGRATION_ID={id}\n# HERDR_INTEGRATION_VERSION=4\n"),
+            )
+            .unwrap();
+            json!({"type": "command", "command": hook_command(&script, Some("idle"))})
+        });
+        let config = json!({"hooks": {"SessionStart": [{"hooks": hooks}]}});
+        fs::write(base.join(agent.config), config.to_string()).unwrap();
+        agent.install(&first);
+        for home in [&first, &second] {
+            let status = agent.status(home);
+            assert_eq!(status.state, IntegrationStatusKind::Outdated);
+            assert_eq!(status.installed_version, Some(4));
+            assert_eq!(status.path, second.join(agent.script));
+        }
+        agent.install(&second);
+        assert_eq!(agent.status(&first).state, IntegrationStatusKind::Current);
+        assert_eq!(agent.status(&second).state, IntegrationStatusKind::Current);
+        clear_integration_path_env();
+        let _ = fs::remove_dir_all(base);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn linked_home_recognizes_its_own_unmarked_hook_only() {
+    let _lock = integration_env_lock();
+    for agent in [&CLAUDE_SHARING, &CODEX_SHARING] {
+        let base = unique_base();
+        let [home, alias, other] = ["home", "alias", "other"].map(|name| base.join(name));
+        let script = home.join(agent.script);
+        let config = home.join(agent.config);
+        fs::create_dir_all(script.parent().unwrap()).unwrap();
+        fs::write(&script, "#!/bin/sh\n").unwrap();
+        register_start_hook(&config, &script, "idle");
+        std::os::unix::fs::symlink(&home, &alias).unwrap();
+        let status = agent.status(&alias);
+        assert_eq!(status.state, IntegrationStatusKind::Outdated);
+        assert_eq!(status.installed_version, None);
+        assert_eq!(status.path, script);
+
+        let unrelated = other.join(agent.script);
+        fs::create_dir_all(unrelated.parent().unwrap()).unwrap();
+        fs::copy(&script, &unrelated).unwrap();
+        register_start_hook(&config, &unrelated, "idle");
+        assert_eq!(
+            agent.status(&alias).state,
+            IntegrationStatusKind::NotInstalled
+        );
+        clear_integration_path_env();
+        let _ = fs::remove_dir_all(base);
+    }
+}
+
 /// Before the participant list, an old peer could use the owner's script
 /// without leaving any record in the owner's home.
 #[cfg(unix)]

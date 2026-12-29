@@ -380,6 +380,9 @@ pub(crate) fn hook_command_variants(hook_path: &Path, action: Option<&str>) -> V
     commands
 }
 
+/// Before session reporting, Claude and Codex ran `idle` at SessionStart.
+pub(super) const SESSION_START_ACTIONS: &[&str] = &["session", "idle"];
+
 /// The herdr scripts named `script_name` that nested hook groups run when a
 /// session starts, whichever config home each was installed from. Homes can
 /// share one file, so a script need not belong to the home it is read from. A

@@ -472,26 +472,29 @@ fn integration_state_for_version(
 fn registered_hook(path: &Path, config: &Path, id: &str) -> Option<(PathBuf, Option<u32>)> {
     let name = path.file_name()?.to_str()?;
     let config = serde_json::from_slice(&fs::read(config).ok()?).ok()?;
-    // Before session reporting, both agents ran `idle` at SessionStart.
-    for action in ["session", "idle"] {
-        for script in super::config_edit::session_start_scripts(&config, name, action) {
+    // Shared settings may run multiple hooks. An unversioned one is the oldest.
+    super::config_edit::SESSION_START_ACTIONS
+        .iter()
+        .flat_map(|action| super::config_edit::session_start_scripts(&config, name, action))
+        .filter_map(|script| {
             let content = fs::read_to_string(&script).ok();
-            // The user can also register an unrelated script with the same name.
+            // Earliest scripts have no ID. Count them only in this home, including
+            // aliases of it, not an unrelated script with the same name elsewhere.
             if script != path
                 && !content.as_deref().is_some_and(|text| {
                     text.lines()
                         .any(|line| line.trim().strip_prefix("# HERDR_INTEGRATION_ID=") == Some(id))
                 })
+                && !super::shared_hook::is_same_file(&script, path)
             {
-                continue;
+                return None;
             }
-            return Some((
+            Some((
                 script,
                 content.as_deref().and_then(parse_integration_version),
-            ));
-        }
-    }
-    None
+            ))
+        })
+        .min_by_key(|(_, version)| *version)
 }
 
 pub(crate) fn integration_status_at(
