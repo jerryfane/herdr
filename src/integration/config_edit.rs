@@ -391,6 +391,45 @@ pub(crate) fn session_hook_scripts(config: &Value, script_name: &str) -> Vec<Pat
     session_start_scripts(config, script_name, "session").collect()
 }
 
+/// An explicit install also replaces the old `idle` registration. Unlike a
+/// `session` hook it doesn't report the session, so it must not suppress setup.
+pub(super) fn hooks_to_replace(config: &Value, path: &Path, name: &str, id: &str) -> Vec<PathBuf> {
+    let mut scripts = Vec::new();
+    for action in SESSION_START_ACTIONS {
+        for script in session_start_scripts(config, name, action) {
+            if scripts.contains(&script) {
+                continue;
+            }
+            if script != path
+                && is_registered_script(
+                    &script,
+                    path,
+                    id,
+                    std::fs::read_to_string(&script).ok().as_deref(),
+                )
+            {
+                scripts.push(script);
+            }
+        }
+    }
+    scripts
+}
+
+/// Early hooks had no ID. Only trust those at the home's own path or an alias.
+pub(super) fn is_registered_script(
+    script: &Path,
+    path: &Path,
+    id: &str,
+    content: Option<&str>,
+) -> bool {
+    script == path
+        || content.is_some_and(|text| {
+            text.lines()
+                .any(|line| line.trim().strip_prefix("# HERDR_INTEGRATION_ID=") == Some(id))
+        })
+        || super::shared_hook::is_same_file(script, path)
+}
+
 pub(super) fn session_start_scripts<'a>(
     config: &'a Value,
     script_name: &'a str,

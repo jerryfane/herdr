@@ -132,9 +132,7 @@ pub(crate) fn extract_local_image_paths(markdown: &str) -> Vec<PathBuf> {
     let mut text_end = 0;
     // An HTML block holds tags and comments, but no Markdown (CommonMark §4.6).
     let mut in_html = false;
-    // Bit `k` (1..=63) set means no closing run of `k` backticks exists in it.
-    let mut missing_tick_runs: u64 = 0;
-    let mut missing_long_ticks: Vec<usize> = Vec::new();
+    let mut spans = CodeSpans::default();
     let mut cursors = ScanCursors::default();
 
     while i < len {
@@ -145,8 +143,7 @@ pub(crate) fn extract_local_image_paths(markdown: &str) -> Vec<PathBuf> {
                 continue;
             }
             in_html = kind == BlockKind::Html;
-            missing_tick_runs = 0;
-            missing_long_ticks.clear();
+            spans.reset();
             cursors = ScanCursors::default();
         }
 
@@ -157,27 +154,7 @@ pub(crate) fn extract_local_image_paths(markdown: &str) -> Vec<PathBuf> {
         }
         match bytes[i] {
             b'`' if !in_html => {
-                let run_len = count_byte_run(bytes, i, b'`');
-                let after_open = i + run_len;
-                let cached_miss = if run_len < 64 {
-                    (missing_tick_runs & (1u64 << run_len)) != 0
-                } else {
-                    missing_long_ticks.contains(&run_len)
-                };
-                if !cached_miss {
-                    if let Some(close_end) =
-                        find_closing_backtick_run(text.as_bytes(), after_open, run_len)
-                    {
-                        i = close_end;
-                        continue;
-                    }
-                    if run_len < 64 {
-                        missing_tick_runs |= 1u64 << run_len;
-                    } else {
-                        missing_long_ticks.push(run_len);
-                    }
-                }
-                i = after_open;
+                spans.advance(text.as_bytes(), &mut i);
             }
             b'!' if !in_html && bytes[i + 1..].starts_with(b"[") && !is_escaped(bytes, i) => {
                 if let MdImageParse::Found { dest, next } =
@@ -596,7 +573,7 @@ fn is_closing_fence(text: &[u8], fence_ch: u8, min_len: usize) -> bool {
     count >= min_len && text[count..].iter().all(|&b| b == b' ' || b == b'\t')
 }
 
-pub(super) fn count_byte_run(bytes: &[u8], start: usize, needle: u8) -> usize {
+fn count_byte_run(bytes: &[u8], start: usize, needle: u8) -> usize {
     let mut n = 0;
     while start + n < bytes.len() && bytes[start + n] == needle {
         n += 1;
@@ -636,6 +613,7 @@ fn list_marker_len(text: &[u8]) -> Option<usize> {
 }
 
 /// An open list item.
+#[derive(Clone)]
 struct OpenItem {
     /// How many of the open quotes are around it.
     quotes: usize,
@@ -644,7 +622,7 @@ struct OpenItem {
 }
 
 /// The open quotes and list items, in the order in which they are nested.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Containers {
     quotes: usize,
     items: Vec<OpenItem>,
@@ -695,6 +673,8 @@ pub(super) struct Blocks {
     empty_item: bool,
     /// Raw HTML can outlive a blank line that ends a Markdown HTML block.
     html_text_end: usize,
+    /// The first line outside the current quotes and list items, found lazily.
+    container_end: Option<usize>,
     /// Don't rescan a paragraph or reply for a delimiter known to be absent.
     missing_through: [usize; HtmlText::COUNT],
 }
@@ -704,6 +684,12 @@ impl Blocks {
     /// over that one line if it holds no text. Sets `end` to where the next
     /// block starts.
     pub(super) fn enter(&mut self, bytes: &[u8], start: usize, end: &mut usize) -> BlockKind {
+        // The text up to a confirmed closer is not Markdown. Only resume tag
+        // parsing on the rest of the closing line, then start a fresh block.
+        if start < self.html_text_end {
+            *end = advance_past_newline(bytes, next_line_end(bytes, self.html_text_end));
+            return BlockKind::Html;
+        }
         let line_end = next_line_end(bytes, start);
         *end = advance_past_newline(bytes, line_end);
         let line = &bytes[start..line_end];
@@ -715,11 +701,12 @@ impl Blocks {
         if !inside {
             self.open.close_to(depth);
             self.fence = None;
-            self.html_text_end = 0;
+            self.container_end = None;
         }
         if line.text.is_empty() {
             if after_empty_item {
                 self.open.items.pop();
+                self.container_end = None;
             }
             return BlockKind::NoText;
         }
@@ -733,6 +720,9 @@ impl Blocks {
             return BlockKind::NoText;
         }
         let is_break = line.open_containers(&mut self.open);
+        if self.open.depth() != depth {
+            self.container_end = None;
+        }
         if line.text.is_empty() {
             self.empty_item = self.open.innermost_is_item();
             return BlockKind::NoText;
@@ -777,9 +767,31 @@ impl Blocks {
         open: HtmlText,
         in_html: bool,
     ) -> usize {
+        // An opener cannot hide text in a sibling item or the next quote.
+        // Bound the search itself, not just the subsequent skip: otherwise
+        // each item can parse every later item looking for the same closer.
+        let search = if block_end < search.len()
+            && self.open.depth() != (0, 0)
+            && self.missing_through[open.slot()] < search.len()
+        {
+            let end = *self.container_end.get_or_insert_with(|| {
+                let mut pos = block_end;
+                while pos < search.len() {
+                    let end = next_line_end(search, pos);
+                    if Line::enter(&search[pos..end], &self.open).1 != self.open.depth() {
+                        break;
+                    }
+                    pos = advance_past_newline(search, end);
+                }
+                pos
+            });
+            &search[..end]
+        } else {
+            search
+        };
         let missing = &mut self.missing_through[open.slot()];
         if *missing < search.len() {
-            if let Some(len) = open.end(&search[start..], block_end - start) {
+            if let Some(len) = open.end(&search[start..], block_end - start, &self.open) {
                 self.html_text_end = start + len;
                 return self.html_text_end.min(block_end);
             }
@@ -915,7 +927,7 @@ impl HtmlText {
         }
     }
 
-    fn end(&self, bytes: &[u8], block_end: usize) -> Option<usize> {
+    fn end(&self, bytes: &[u8], block_end: usize, containers: &Containers) -> Option<usize> {
         let delimited = |end: &[u8]| find_subslice(bytes, end).map(|pos| pos + end.len());
         match self {
             Self::Comment => delimited(b"-->"),
@@ -923,7 +935,8 @@ impl HtmlText {
             Self::Cdata => delimited(b"]]>"),
             Self::Element(index) => {
                 let name = RAW_TEXT_TAGS[*index];
-                let mut examples = CodeExamples::default();
+                let mut examples = None;
+                let later = &bytes[block_end..];
                 let mut offset = 0;
                 while let Some(pos) = find_subslice(&bytes[offset..], b"</") {
                     offset += pos + 2;
@@ -935,16 +948,31 @@ impl HtmlText {
                     {
                         if let Some(end) = tag_end(rest, name.len()) {
                             let start = offset - 2;
-                            if start >= block_end
-                                && examples.contains(&bytes[block_end..], start - block_end)
-                            {
-                                continue;
+                            if start >= block_end {
+                                let examples = examples.get_or_insert_with(|| CodeExamples {
+                                    blocks: Blocks {
+                                        open: containers.clone(),
+                                        ..Blocks::default()
+                                    },
+                                    ..CodeExamples::default()
+                                });
+                                if examples.contains(later, start - block_end) {
+                                    // A lone fence in raw text is not an example.
+                                    // Defer this closer until we know if it pairs.
+                                    if examples.blocks.fence.is_some() {
+                                        examples.fenced_close.get_or_insert(offset + end);
+                                    }
+                                    continue;
+                                }
                             }
                             return Some(offset + end);
                         }
                     }
                 }
-                None
+                let mut examples = examples?;
+                examples.fenced_close?;
+                examples.contains(later, later.len() - 1);
+                examples.fenced_close
             }
         }
     }
@@ -959,38 +987,36 @@ struct CodeExamples {
     end: usize,
     pos: usize,
     code_end: usize,
-    missing_ticks: Vec<usize>,
+    fenced_close: Option<usize>,
+    spans: CodeSpans,
 }
 
 impl CodeExamples {
     fn contains(&mut self, bytes: &[u8], at: usize) -> bool {
         while self.end <= at {
             self.pos = self.end;
-            self.missing_ticks.clear();
+            self.spans.reset();
             match self.blocks.enter(bytes, self.pos, &mut self.end) {
                 BlockKind::NoText => self.code_end = self.end,
                 BlockKind::Html => self.pos = self.end,
                 BlockKind::Markdown => {}
+            }
+            if self.blocks.fence.is_none() {
+                self.fenced_close = None;
             }
         }
         if at < self.code_end {
             return true;
         }
         while self.pos < at {
-            if bytes[self.pos] != b'`' || is_escaped(bytes, self.pos) {
+            if bytes[self.pos] != b'`' {
                 self.pos += 1;
-                continue;
-            }
-            let run = count_byte_run(bytes, self.pos, b'`');
-            self.pos += run;
-            if self.missing_ticks.contains(&run) {
-                continue;
-            }
-            if let Some(end) = find_closing_backtick_run(&bytes[..self.end], self.pos, run) {
-                self.pos = end;
-                self.code_end = end;
-            } else {
-                self.missing_ticks.push(run);
+            } else if self
+                .spans
+                .advance(&bytes[..self.end], &mut self.pos)
+                .is_some()
+            {
+                self.code_end = self.pos;
             }
         }
         at < self.code_end
@@ -1337,13 +1363,57 @@ fn find_text_end(bytes: &[u8], mut end: usize, mut goes_on: impl FnMut(&[u8]) ->
     end
 }
 
+/// Per-block cache of backtick run lengths with no matching closer.
+#[derive(Default)]
+pub(super) struct CodeSpans {
+    missing: u64,
+    long: Vec<usize>,
+}
+
+impl CodeSpans {
+    pub(super) fn reset(&mut self) {
+        self.missing = 0;
+        self.long.clear();
+    }
+
+    /// Consume an escaped tick, a literal run or a complete span. Only a
+    /// complete span has a content range, excluding both delimiters.
+    pub(super) fn advance(
+        &mut self,
+        text: &[u8],
+        pos: &mut usize,
+    ) -> Option<std::ops::Range<usize>> {
+        if is_escaped(text, *pos) {
+            *pos += 1;
+            return None;
+        }
+        let run = count_byte_run(text, *pos, b'`');
+        *pos += run;
+        let known_missing = if run < 64 {
+            self.missing & (1 << run) != 0
+        } else {
+            self.long.contains(&run)
+        };
+        if known_missing {
+            return None;
+        }
+        if let Some(end) = find_closing_backtick_run(text, *pos, run) {
+            let content = *pos..end - run;
+            *pos = end;
+            return Some(content);
+        }
+        if run < 64 {
+            self.missing |= 1 << run;
+        } else {
+            self.long.push(run);
+        }
+        None
+    }
+}
+
 /// The end of the next run of exactly `target_len` backticks. `bytes` ends with
 /// the paragraph.
-pub(super) fn find_closing_backtick_run(
-    bytes: &[u8],
-    mut i: usize,
-    target_len: usize,
-) -> Option<usize> {
+fn find_closing_backtick_run(bytes: &[u8], mut i: usize, target_len: usize) -> Option<usize> {
     while i < bytes.len() {
         if bytes[i] != b'`' {
             i += 1;
@@ -2057,6 +2127,29 @@ Must ignore everything below:
     }
 
     #[test]
+    fn raw_text_does_not_open_markdown_blocks() {
+        for raw in [
+            "<style>\nbody {}\n\n* { margin: 0 }\n\n<img src='/tmp/no.png'>\n</style>",
+            "<script>\n\n> doc\n\n<img src='/tmp/no.png'>\n</script>",
+            "<textarea>\n\n```\n</textarea>",
+            "- step\n  - nested\n\n    <script>\n\n    x = \"<img src='/tmp/no.png'>\"\n    </script>",
+            "<script> is configurable.\n\n```html\n</script>\n```",
+        ] {
+            let reply = format!("{raw}\n\n![p](/tmp/p.png)");
+            assert_eq!(extract_local_image_paths(&reply), [PathBuf::from("/tmp/p.png")], "{raw}");
+        }
+    }
+
+    #[test]
+    fn escaped_ticks_do_not_hide_picture_links() {
+        let reply = r"\` ![p](/tmp/p.png) `![x](/tmp/x.png)`";
+        assert_eq!(
+            extract_local_image_paths(reply),
+            [PathBuf::from("/tmp/p.png")]
+        );
+    }
+
+    #[test]
     fn adjacent_image_attributes_are_allowed_only_in_html_blocks() {
         for tag in [
             r#"<img src="/tmp/a.png"alt="x">"#,
@@ -2195,6 +2288,22 @@ Must ignore everything below:
                 "html_block_with_late_end",
                 format!("{}--> <img src=\"/tmp/a.png\">", "<!--\n".repeat(40_000)),
                 vec![PathBuf::from("/tmp/a.png")],
+            ),
+            (
+                "raw_tags_in_separate_list_items",
+                format!(
+                    "{}</title>\n\n![p](/tmp/p.png)",
+                    "- <title>\n".repeat(20_000)
+                ),
+                vec![PathBuf::from("/tmp/p.png")],
+            ),
+            (
+                "raw_tags_in_separate_quotes",
+                format!(
+                    "{}</title>\n\n![p](/tmp/p.png)",
+                    "> <title>\n\n".repeat(20_000)
+                ),
+                vec![PathBuf::from("/tmp/p.png")],
             ),
             (
                 "html_blocks_without_end",

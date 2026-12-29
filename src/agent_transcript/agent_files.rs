@@ -21,9 +21,8 @@ use crate::api::schema::{AgentFileItem, AgentFileKind};
 use super::external::ExternalFormat;
 use super::file_identity::{ctime_of_metadata, FileIdentity, UnixTimestamp};
 use super::inline_images::{
-    count_byte_run, find_closing_backtick_run, html_tag_len, is_escaped,
-    normalize_local_image_path, starts_with_ascii_case_insensitive, uri_autolink, BlockKind,
-    Blocks,
+    html_tag_len, is_escaped, normalize_local_image_path, starts_with_ascii_case_insensitive,
+    uri_autolink, BlockKind, Blocks, CodeSpans,
 };
 use super::TranscriptError;
 
@@ -772,8 +771,7 @@ pub(crate) fn extract_reply_file_mentions(markdown: &str) -> Vec<ExtractedMentio
     // the state below is about it.
     let mut text_end = 0;
     let mut in_html = false;
-    let mut missing_tick_runs: u64 = 0;
-    let mut missing_long_ticks: Vec<usize> = Vec::new();
+    let mut spans = CodeSpans::default();
 
     while i < len {
         if i == text_end {
@@ -783,8 +781,7 @@ pub(crate) fn extract_reply_file_mentions(markdown: &str) -> Vec<ExtractedMentio
                 continue;
             }
             in_html = kind == BlockKind::Html;
-            missing_tick_runs = 0;
-            missing_long_ticks.clear();
+            spans.reset();
         }
 
         let text = &markdown[..text_end];
@@ -794,31 +791,11 @@ pub(crate) fn extract_reply_file_mentions(markdown: &str) -> Vec<ExtractedMentio
         }
         match bytes[i] {
             b'`' if !in_html => {
-                let run_len = count_byte_run(bytes, i, b'`');
-                let after_open = i + run_len;
-                let cached_miss = if run_len < 64 {
-                    (missing_tick_runs & (1u64 << run_len)) != 0
-                } else {
-                    missing_long_ticks.contains(&run_len)
-                };
-                if !cached_miss {
-                    if let Some(close_end) =
-                        find_closing_backtick_run(text.as_bytes(), after_open, run_len)
-                    {
-                        let inner = &markdown[after_open..close_end - run_len];
-                        if let Some(path) = extract_single_code_span_path(inner) {
-                            out.push(ExtractedMention { path, title: None });
-                        }
-                        i = close_end;
-                        continue;
-                    }
-                    if run_len < 64 {
-                        missing_tick_runs |= 1u64 << run_len;
-                    } else {
-                        missing_long_ticks.push(run_len);
+                if let Some(content) = spans.advance(text.as_bytes(), &mut i) {
+                    if let Some(path) = extract_single_code_span_path(&text[content]) {
+                        out.push(ExtractedMention { path, title: None });
                     }
                 }
-                i = after_open;
             }
             b'!' if !in_html && bytes[i + 1..].starts_with(b"[") && !is_escaped(bytes, i) => {
                 if let Some((label, dest, next)) = parse_markdown_link_or_image(text, i + 1) {
@@ -2029,6 +2006,20 @@ mod tests {
             let mentions = extract_reply_file_mentions(text);
             let paths: Vec<_> = mentions.iter().map(|m| m.path.as_path()).collect();
             assert_eq!(paths, [Path::new("/tmp/report.pdf")], "{text}");
+        }
+    }
+
+    #[test]
+    fn files_after_raw_blocks_and_escaped_ticks_remain_visible() {
+        for text in [
+            "<style>\nbody {}\n\n* { margin: 0 }\n\np { background: url(\"/tmp/no.png\") }\n</style>\n\n[p](/tmp/p.pdf)",
+            "<textarea>\n\n```\n</textarea>\n\n[p](/tmp/p.pdf)",
+            "- step\n  - nested\n\n    <script>\n\n    x = \"<img src='/tmp/no.png'>\"\n    </script>\n\n[p](/tmp/p.pdf)",
+            r"\` [p](/tmp/p.pdf) `",
+        ] {
+            let mentions = extract_reply_file_mentions(text);
+            let paths: Vec<_> = mentions.iter().map(|m| m.path.as_path()).collect();
+            assert_eq!(paths, [Path::new("/tmp/p.pdf")], "{text}");
         }
     }
 

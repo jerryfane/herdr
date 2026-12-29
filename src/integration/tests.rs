@@ -1647,29 +1647,45 @@ fn shared_settings_report_the_oldest_registered_hook_until_updated() {
         let base = unique_base();
         let [first, second] = ["first", "second"].map(|name| base.join(name));
         share_config_file(&base, &[&first, &second], agent.config);
-        let hooks = [&first, &second].map(|home| {
-            let script = home.join(agent.script);
-            fs::create_dir_all(script.parent().unwrap()).unwrap();
-            let id = integration_target_label(agent.target);
-            fs::write(
-                &script,
-                format!("# HERDR_INTEGRATION_ID={id}\n# HERDR_INTEGRATION_VERSION=4\n"),
-            )
-            .unwrap();
-            json!({"type": "command", "command": hook_command(&script, Some("idle"))})
-        });
-        let config = json!({"hooks": {"SessionStart": [{"hooks": hooks}]}});
-        fs::write(base.join(agent.config), config.to_string()).unwrap();
         agent.install(&first);
+        let peer = second.join(agent.script);
+        let unrelated = base.join("unrelated").join(agent.script);
+        fs::create_dir_all(peer.parent().unwrap()).unwrap();
+        fs::create_dir_all(unrelated.parent().unwrap()).unwrap();
+        let id = integration_target_label(agent.target);
+        fs::write(
+            &peer,
+            format!("# HERDR_INTEGRATION_ID={id}\n# HERDR_INTEGRATION_VERSION=4\n"),
+        )
+        .unwrap();
+        fs::write(&unrelated, "#!/bin/sh\n").unwrap();
+        let shared = base.join(agent.config);
+        let mine = hook_command(&unrelated, Some("idle"));
+        let current = hook_command(&first.join(agent.script), Some("session"));
+        let hooks = [
+            mine.clone(),
+            current.clone(),
+            hook_command(&peer, Some("idle")),
+        ]
+        .map(|command| json!({"type": "command", "command": command}));
+        let config = json!({"hooks": {"SessionStart": [{"hooks": hooks}]}});
+        fs::write(&shared, config.to_string()).unwrap();
         for home in [&first, &second] {
             let status = agent.status(home);
             assert_eq!(status.state, IntegrationStatusKind::Outdated);
             assert_eq!(status.installed_version, Some(4));
             assert_eq!(status.path, second.join(agent.script));
         }
-        agent.install(&second);
+        agent.install(&first);
         assert_eq!(agent.status(&first).state, IntegrationStatusKind::Current);
         assert_eq!(agent.status(&second).state, IntegrationStatusKind::Current);
+        assert_eq!(session_start_commands(&shared), [mine.clone(), current]);
+        agent.uninstall(&first);
+        assert_eq!(
+            session_start_commands(&shared),
+            [mine, hook_command(&peer, Some("session"))]
+        );
+        assert_eq!(agent.status(&second).path, peer);
         clear_integration_path_env();
         let _ = fs::remove_dir_all(base);
     }

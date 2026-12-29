@@ -1906,6 +1906,8 @@ enum ChecksTimer {
     Grace(Instant),
     AwaitingOpen,
     Opened(Instant),
+    /// The extra read has started, but we have no answer about this head yet.
+    Retrying,
     Elapsed,
 }
 
@@ -2729,8 +2731,13 @@ impl CheckSlot {
                 && self.has_recent_open(now)
                 && matches!(&self.kind, SlotKind::PullRequest(pr)
                 if pr.checks_ended.as_ref().is_some_and(|ended| {
-                    matches!(ended.timer, ChecksTimer::Opened(at)
-                        if now.duration_since(at) >= LATE_CHECK_GRACE.max(min_interval))
+                    match ended.timer {
+                        ChecksTimer::Opened(at) => now.duration_since(at) >= LATE_CHECK_GRACE.max(min_interval),
+                        ChecksTimer::Retrying => self.attempted.is_none_or(|at| {
+                            now.duration_since(at) >= self.refresh_interval().max(min_interval)
+                        }),
+                        _ => false,
+                    }
                 }));
         }
         self.needs_open_jobs(now)
@@ -4877,11 +4884,9 @@ impl CiPoller {
             // Only a finished slot was scheduled for its extra poll. A
             // settling read can run earlier, while this timer is ticking.
             if slot.finished && matches!(ended.timer, ChecksTimer::Opened(_)) {
-                // A failed metadata read or a lost budget reservation must leave
-                // the slot eligible for the ordinary retry path.
-                slot.finished = false;
-                pr.catch_up_spent = true;
-                ended.timer = ChecksTimer::Elapsed;
+                // Keep the settled result visible throughout a failed metadata
+                // read, lost budget reservation or quota pause.
+                ended.timer = ChecksTimer::Retrying;
             }
         }
         let stale_after = stale_after_for_interval(slot.poll_interval);
@@ -5060,6 +5065,15 @@ impl CiPoller {
             }
         }
 
+        if slot.finished {
+            if let Some(ended) = &mut pr.checks_ended {
+                if ended.timer == ChecksTimer::Retrying {
+                    slot.finished = false;
+                    pr.catch_up_spent = true;
+                    ended.timer = ChecksTimer::Elapsed;
+                }
+            }
+        }
         let head_sha = pr.resolve_head_sha().and_then(|resolved| match resolved {
             PrHeadSha::ConfirmedMeta(sha) | PrHeadSha::Hint(sha) => Some(Box::<str>::from(sha)),
             PrHeadSha::CachedEndpoint(_) => pr.hint_sha.clone(),
@@ -7614,7 +7628,7 @@ mod tests {
     fn late_checks_after_a_new_mention_get_grace_only_for_a_changed_pr() {
         for mention in [50, 60] {
             for changed in [true, false] {
-                let (poller, clock, calls) = old_failure_with_late_checks(changed, false);
+                let (poller, clock, calls) = old_failure_with_late_checks(changed, None);
                 let mut mentions = pr_mentions(1);
                 let read = |mentions| {
                     poller.select_and_build(mentions, Some(0), clock.unix_ms())[0].status
@@ -7642,7 +7656,8 @@ mod tests {
     #[test]
     fn catch_up_retries_after_metadata_or_budget_failure() {
         for budget in [false, true] {
-            let (poller, clock, _) = old_failure_with_late_checks(false, !budget);
+            let (poller, clock, _) =
+                old_failure_with_late_checks(false, (!budget).then_some(Outage::Once));
             let read =
                 || poller.select_and_build(pr_mentions(1), Some(0), clock.unix_ms())[0].status;
             assert_eq!(read(), TranscriptCiCheckStatus::Failed);
@@ -7667,9 +7682,39 @@ mod tests {
         }
     }
 
+    #[derive(Clone, Copy, Debug)]
+    enum Outage {
+        Once,
+        Offline,
+        RateLimit,
+        NoAuth,
+    }
+
+    #[test]
+    fn failed_catch_up_keeps_the_settled_answer_until_recovery() {
+        for outage in [Outage::Offline, Outage::RateLimit, Outage::NoAuth] {
+            let (poller, clock, calls) = old_failure_with_late_checks(false, Some(outage));
+            let read =
+                || poller.select_and_build(pr_mentions(1), Some(0), clock.unix_ms())[0].status;
+            assert_eq!(read(), TranscriptCiCheckStatus::Failed);
+            clock.advance(LATE_CHECK_GRACE);
+            assert_eq!(read(), TranscriptCiCheckStatus::Failed);
+            let attempts = calls.load(Ordering::SeqCst);
+            for _ in 0..9 {
+                clock.advance(Duration::from_secs(30));
+                assert_eq!(read(), TranscriptCiCheckStatus::Failed, "{outage:?}");
+            }
+            if matches!(outage, Outage::NoAuth | Outage::RateLimit) {
+                assert_eq!(calls.load(Ordering::SeqCst), attempts);
+            }
+            clock.advance(TOKEN_TTL);
+            assert_eq!(read(), TranscriptCiCheckStatus::Passed, "{outage:?}");
+        }
+    }
+
     fn old_failure_with_late_checks(
         changed: bool,
-        offline: bool,
+        outage: Option<Outage>,
     ) -> (Arc<CiPoller>, Arc<FakeClock>, Arc<AtomicUsize>) {
         const START: u64 = 1_765_000_000_000;
         let clock = FakeClock::new(START);
@@ -7678,8 +7723,21 @@ mod tests {
             let now = github.unix_ms();
             let elapsed = (now - START) / 1000;
             let mut response = if path.ends_with("/pulls/1") {
-                if offline && elapsed == 60 {
-                    return Err(HttpError::Transient("offline".into()));
+                match outage {
+                    Some(Outage::Once) if elapsed == 60 => {
+                        return Err(HttpError::Transient("offline".into()))
+                    }
+                    Some(Outage::Offline) if (60..400).contains(&elapsed) => {
+                        return Err(HttpError::Transient("offline".into()))
+                    }
+                    Some(Outage::NoAuth) if elapsed == 60 => return Err(HttpError::NoAuth),
+                    Some(Outage::RateLimit) if elapsed == 60 => {
+                        let mut limited = ok_json("\"p\"", 4900, json!({}))?;
+                        limited.status = 429;
+                        limited.retry_after_secs = Some(300);
+                        return Ok(limited);
+                    }
+                    _ => {}
                 }
                 let mut pr = pr_body("Open PR", "open", false, "aaaa1111");
                 pr["updated_at"] = json!(if changed && elapsed >= 48 {
