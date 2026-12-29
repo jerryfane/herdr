@@ -1630,7 +1630,7 @@ impl AppState {
                             message,
                             stop_reason,
                             provider_wait,
-                            (heartbeat && reports_omp_runtime).then(current_unix_ms),
+                            heartbeat.then(current_unix_ms),
                             session_ref,
                             seq,
                             Instant::now(),
