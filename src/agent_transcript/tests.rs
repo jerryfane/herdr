@@ -620,6 +620,73 @@ fn notes_take_their_title_from_the_first_meaningful_line() {
 }
 
 #[test]
+fn long_job_note_keeps_how_the_job_ended() {
+    let mut session = Fixture::new("note-long-job");
+    session.user("build it");
+    session.assistant(vec![text("ok")], "stop");
+    session.note(
+        "async-result",
+        &format!(
+            "<system-notice>\nBackground job bg_1 has completed.\n{}\n[exit code 3]\n</system-notice>",
+            "é".repeat(5000)
+        ),
+        true,
+        json!({"jobs": [{"jobId": "bg_1", "type": "bash"}]}),
+    );
+    let page = session.newest();
+    let body = page
+        .entries
+        .iter()
+        .find_map(|entry| match entry {
+            TranscriptEntry::Note { body, .. } => Some(body),
+            _ => None,
+        })
+        .expect("the result is a note");
+    assert_eq!(body.chars().count(), 4000);
+    assert!(body.starts_with("éé") && body.contains("é\n…\né"));
+    assert!(body.ends_with("é\n[exit code 3]"));
+}
+
+#[test]
+fn job_note_says_how_each_job_ended() {
+    let statuses = |details: serde_json::Value| {
+        let mut session = Fixture::new("note-job-status");
+        session.user("build it");
+        session.assistant(vec![text("ok")], "stop");
+        session.note(
+            "async-result",
+            "<system-notice>\n2 background jobs have completed.\n</system-notice>",
+            true,
+            details,
+        );
+        let page = session.newest();
+        let note = page
+            .entries
+            .iter()
+            .find(|entry| matches!(entry, TranscriptEntry::Note { .. }))
+            .expect("the result is a note");
+        serde_json::to_value(note)
+            .unwrap()
+            .get("job_statuses")
+            .cloned()
+    };
+    assert_eq!(
+        statuses(json!({"jobs": [
+            {"jobId": "a", "status": "completed"},
+            {"jobId": "b", "status": "failed", "exitCode": 2},
+            {"jobId": "c", "status": "cancelled"},
+        ]})),
+        Some(json!(["completed", "failed", "cancelled"]))
+    );
+    // Told for one job only, or not at all: omitted, so no client claims it for the other.
+    assert_eq!(
+        statuses(json!({"jobs": [{"jobId": "a", "status": "completed"}, {"jobId": "b"}]})),
+        None
+    );
+    assert_eq!(statuses(json!({})), None);
+}
+
+#[test]
 fn gitmoot_note_keeps_a_first_line_its_title_cuts() {
     let mut session = Fixture::new("note-long-notice");
     session.user("watch the inbox");

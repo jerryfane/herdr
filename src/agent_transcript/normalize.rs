@@ -6,8 +6,8 @@ use serde_json::Value;
 
 use crate::api::schema::{
     AskForm, AskFormAnswer, AskFormStatus, AskQuestion, TopicSuggestionState, TranscriptAuthor,
-    TranscriptNoteSource, TranscriptPlanItem, TranscriptSubagentStatus, TranscriptTaskStatus,
-    TranscriptTurnStatus,
+    TranscriptJobStatus, TranscriptNoteSource, TranscriptPlanItem, TranscriptSubagentStatus,
+    TranscriptTaskStatus, TranscriptTurnStatus,
 };
 
 pub(super) const DETAIL_MAX_CHARS: usize = 300;
@@ -599,6 +599,7 @@ pub(super) struct Note {
     pub(super) from: Option<String>,
     pub(super) body: String,
     pub(super) message_ids: Vec<String>,
+    pub(super) job_statuses: Vec<TranscriptJobStatus>,
 }
 
 /// Maximum number of gitmoot message IDs attached to a single note entry.
@@ -747,11 +748,36 @@ fn note_message_ids(
     out
 }
 
+/// How the jobs of an `async-result` message ended, by omp's own status for
+/// each; empty when one has none it names here (omp before the field).
+fn note_job_statuses(
+    source: TranscriptNoteSource,
+    details: Option<&Value>,
+) -> Vec<TranscriptJobStatus> {
+    if source != TranscriptNoteSource::AsyncResult {
+        return Vec::new();
+    }
+    details
+        .and_then(|details| details.get("jobs")?.as_array())
+        .and_then(|jobs| {
+            jobs.iter()
+                .map(|job| match job.get("status")?.as_str()? {
+                    "completed" => Some(TranscriptJobStatus::Completed),
+                    "failed" => Some(TranscriptJobStatus::Failed),
+                    "cancelled" => Some(TranscriptJobStatus::Cancelled),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// A `custom_message` as a note card: the title is the first meaningful line
 /// once the wrapper tag and the "This is information for you…" preamble are
 /// gone; the body is what follows it. A Gitmoot notice names every message, its
 /// sender and its kind in that first line, so when the title cuts it the body
-/// repeats it whole.
+/// repeats it whole. A finished job says how it ended on its last line, so its
+/// body loses the middle, not the end.
 pub(super) fn note(line: &NoteLine) -> Option<Note> {
     let custom_type = line.custom_type.as_deref().unwrap_or_default();
     let source = match custom_type {
@@ -794,8 +820,13 @@ pub(super) fn note(line: &NoteLine) -> Option<Note> {
         source,
         title: truncate_chars(title, NOTE_TITLE_MAX_CHARS),
         from,
-        body: truncate_chars(body.trim(), NOTE_BODY_MAX_CHARS),
+        body: if source == TranscriptNoteSource::AsyncResult {
+            truncate_middle(body.trim(), NOTE_BODY_MAX_CHARS)
+        } else {
+            truncate_chars(body.trim(), NOTE_BODY_MAX_CHARS)
+        },
         message_ids,
+        job_statuses: note_job_statuses(source, line.details.as_ref()),
     })
 }
 
@@ -998,6 +1029,25 @@ fn is_wrapper_tag(line: &str) -> bool {
         && line[1..]
             .trim_start_matches('/')
             .starts_with(|c: char| c.is_ascii_alphabetic())
+}
+
+/// At most `max` characters, a "…" line standing for the middle when cut.
+fn truncate_middle(text: &str, max: usize) -> String {
+    const CUT: &str = "\n…\n";
+    if text.chars().nth(max).is_none() {
+        return text.to_owned();
+    }
+    let keep = max - CUT.chars().count();
+    let tail = keep / 2;
+    let start = text
+        .char_indices()
+        .nth(keep - tail)
+        .map_or(text.len(), |(at, _)| at);
+    let end = text
+        .char_indices()
+        .nth_back(tail - 1)
+        .map_or(0, |(at, _)| at);
+    format!("{}{CUT}{}", &text[..start], &text[end..])
 }
 
 /// At most `max` characters, ending in `…` when cut.

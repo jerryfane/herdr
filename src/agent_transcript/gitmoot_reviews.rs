@@ -6960,6 +6960,7 @@ mod tests {
             from: None,
             body: "note".into(),
             message_ids: ids.iter().map(|s| (*s).to_owned()).collect(),
+            job_statuses: Vec::new(),
         };
         panes.remember_entries("w1:p1", &[note(&["100", "bad-id", "101"])]);
         assert_eq!(panes.get("100").as_deref(), Some("w1:p1"));
@@ -6984,6 +6985,7 @@ mod tests {
             from: Some("alpha".into()),
             body: "hi".into(),
             message_ids: vec!["990011".into()],
+            job_statuses: Vec::new(),
         };
         let sender_step = TranscriptEntry::Step {
             id: "a1:c1".into(),

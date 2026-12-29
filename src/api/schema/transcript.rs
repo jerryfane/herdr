@@ -160,6 +160,15 @@ pub enum TranscriptStepStatus {
     Error,
 }
 
+/// How a background job ended, as omp says it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TranscriptJobStatus {
+    Completed,
+    Failed,
+    Cancelled,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum TranscriptNoteSource {
@@ -669,6 +678,10 @@ pub enum TranscriptEntry {
         /// only, at most 16). Omitted when empty.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         message_ids: Vec<String>,
+        /// How each job of an `async_result` note ended, in the note's order.
+        /// Omitted when omp does not say it for every job.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        job_statuses: Vec<TranscriptJobStatus>,
     },
     /// The turn's todo list; one per turn, re-sent with the same id when it changes.
     Plan {
