@@ -171,10 +171,21 @@ impl Fixture {
         is_error: bool,
         details: Value,
     ) -> String {
+        self.result_text(call, tool, is_error, "output", details)
+    }
+
+    pub(crate) fn result_text(
+        &mut self,
+        call: &str,
+        tool: &str,
+        is_error: bool,
+        output: &str,
+        details: Value,
+    ) -> String {
         let ms = self.ms(self.next + 1);
         self.push(json!({"type": "message", "message": {
             "role": "toolResult", "toolCallId": call, "toolName": tool, "isError": is_error,
-            "content": [{"type": "text", "text": "output"}], "details": details, "timestamp": ms,
+            "content": [{"type": "text", "text": output}], "details": details, "timestamp": ms,
         }}))
     }
 
@@ -6356,4 +6367,505 @@ fn transcript_functions_take_already_resolved_paths_without_rescanning() {
     );
     let page = read_page(&resolved, &PageRequest::default()).expect("resolved read");
     assert_eq!(user_texts(&page.entries), vec!["hello"]);
+}
+
+fn step_messages_sent(
+    entries: &[TranscriptEntry],
+) -> Vec<Vec<crate::api::schema::TranscriptSentMessage>> {
+    entries
+        .iter()
+        .filter_map(|entry| match entry {
+            TranscriptEntry::Step { messages_sent, .. } => Some(messages_sent.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn bash_step_extracts_literal_gitmoot_reply() {
+    use crate::api::schema::TranscriptSentMessage;
+
+    let mut session = Fixture::new("sent-literal-reply");
+    session.user("Reply to peer");
+    session.assistant(
+        vec![call(
+            "c1",
+            "bash",
+            Some("Send reply"),
+            json!({"command": r#"export GITMOOT_ORG_ROLE=alpha; cd /work && gitmoot message reply 700100 "Patch is ready for review." --urgent"#}),
+        )],
+        "toolUse",
+    );
+    session.result_text(
+        "c1",
+        "bash",
+        false,
+        "saved message 700101 from alpha to beta; notification=queued; no acknowledgment required\n",
+        json!({}),
+    );
+
+    let page = session.newest();
+    assert_eq!(
+        step_messages_sent(&page.entries),
+        vec![vec![TranscriptSentMessage {
+            id: "700101".into(),
+            to: "beta".into(),
+            reply_to: Some("700100".into()),
+            text: Some("Patch is ready for review.".into()),
+            text_truncated: false,
+        }]]
+    );
+
+    // Wire JSON omits false booleans.
+    let step_json = serde_json::to_value(&page.entries[1]).unwrap();
+    let msg_json = &step_json["messages_sent"][0];
+    assert!(msg_json.get("text_truncated").is_none());
+}
+
+#[test]
+fn bash_step_pairs_multiple_messages_with_one_refused_and_fyi() {
+    use crate::api::schema::TranscriptSentMessage;
+
+    let mut session = Fixture::new("sent-multi-refused");
+    session.user("Send batch");
+    session.assistant(
+        vec![call(
+            "c1",
+            "bash",
+            Some("Send three messages"),
+            json!({"command": r#"gitmoot message reply 8001 "First reply"; gitmoot message reply 8002 "Refused reply"; gitmoot message send gamma "Heads up status" --fyi --role alpha"#}),
+        )],
+        "toolUse",
+    );
+    session.result_text(
+        "c1",
+        "bash",
+        false,
+        concat!(
+            "saved message 9001 from alpha to beta; notification=queued; no acknowledgment required\n",
+            "message reply: refusing duplicate reply to 8002\n",
+            "saved message 9002 from alpha to gamma; notification=waits, no answer needed; no acknowledgment required\n",
+        ),
+        json!({}),
+    );
+
+    let page = session.newest();
+    assert_eq!(
+        step_messages_sent(&page.entries),
+        vec![vec![
+            TranscriptSentMessage {
+                id: "9001".into(),
+                to: "beta".into(),
+                reply_to: Some("8001".into()),
+                text: Some("First reply".into()),
+                text_truncated: false,
+            },
+            TranscriptSentMessage {
+                id: "9002".into(),
+                to: "gamma".into(),
+                reply_to: None,
+                text: Some("Heads up status".into()),
+                text_truncated: false,
+            },
+        ]]
+    );
+}
+
+#[test]
+fn bash_step_command_substitution_keeps_receipt_without_text() {
+    use crate::api::schema::TranscriptSentMessage;
+
+    let mut session = Fixture::new("sent-cmd-subst");
+    session.user("Send file");
+    session.assistant(
+        vec![call(
+            "c1",
+            "bash",
+            Some("Send message from file"),
+            json!({"command": r#"gitmoot message reply 8100 "$(cat /tmp/draft.txt)""#}),
+        )],
+        "toolUse",
+    );
+    session.result_text(
+        "c1",
+        "bash",
+        false,
+        "saved message 8101 from alpha to beta; notification=queued; no acknowledgment required\n",
+        json!({}),
+    );
+
+    let page = session.newest();
+    assert_eq!(
+        step_messages_sent(&page.entries),
+        vec![vec![TranscriptSentMessage {
+            id: "8101".into(),
+            to: "beta".into(),
+            reply_to: Some("8100".into()),
+            text: None,
+            text_truncated: false,
+        }]]
+    );
+}
+
+#[test]
+fn bash_step_handles_quotes_and_escaped_quotes_in_literal_text() {
+    use crate::api::schema::TranscriptSentMessage;
+
+    let mut session = Fixture::new("sent-quotes");
+    session.user("Quoted replies");
+    session.assistant(
+        vec![call(
+            "c1",
+            "bash",
+            Some("Send quoted messages"),
+            json!({"command": r#"gitmoot message reply 8200 "He said \"done\" and 'ok' for \$5"; gitmoot message send delta 'Single "quoted" $literal `raw`'"#}),
+        )],
+        "toolUse",
+    );
+    session.result_text(
+        "c1",
+        "bash",
+        false,
+        concat!(
+            "saved message 8201 from alpha to beta; notification=queued; no acknowledgment required\n",
+            "saved message 8202 from alpha to delta; notification=queued; no acknowledgment required\n",
+        ),
+        json!({}),
+    );
+
+    let page = session.newest();
+    assert_eq!(
+        step_messages_sent(&page.entries),
+        vec![vec![
+            TranscriptSentMessage {
+                id: "8201".into(),
+                to: "beta".into(),
+                reply_to: Some("8200".into()),
+                text: Some("He said \"done\" and 'ok' for $5".into()),
+                text_truncated: false,
+            },
+            TranscriptSentMessage {
+                id: "8202".into(),
+                to: "delta".into(),
+                reply_to: None,
+                text: Some("Single \"quoted\" $literal `raw`".into()),
+                text_truncated: false,
+            },
+        ]]
+    );
+}
+
+#[test]
+fn bash_step_grep_or_echo_printing_receipt_produces_nothing() {
+    let mut session = Fixture::new("sent-grep-echo");
+    session.user("Inspect logs");
+    session.assistant(
+        vec![
+            call(
+                "c1",
+                "bash",
+                Some("Search log"),
+                json!({"command": "grep 'saved message' /tmp/activity.log"}),
+            ),
+            call(
+                "c2",
+                "bash",
+                Some("Echo example"),
+                json!({"command": r#"echo 'gitmoot message reply 1 "hi"' && echo 'saved message 8301 from alpha to beta; notification=queued; no acknowledgment required'"#}),
+            ),
+        ],
+        "toolUse",
+    );
+    session.result_text(
+        "c1",
+        "bash",
+        false,
+        "saved message 8300 from alpha to beta; notification=queued; no acknowledgment required\n",
+        json!({}),
+    );
+    session.result_text(
+        "c2",
+        "bash",
+        false,
+        "gitmoot message reply 1 \"hi\"\nsaved message 8301 from alpha to beta; notification=queued; no acknowledgment required\n",
+        json!({}),
+    );
+
+    let page = session.newest();
+    assert_eq!(step_messages_sent(&page.entries), vec![vec![], vec![]]);
+    let step_json = serde_json::to_value(&page.entries[1]).unwrap();
+    assert!(step_json.get("messages_sent").is_none());
+}
+
+#[test]
+fn bash_step_truncates_long_sent_text_on_char_boundary() {
+    let mut session = Fixture::new("sent-long-text");
+    session.user("Send long reply");
+    let long_body = format!("{}é{}", "a".repeat(3999), "b".repeat(50));
+    let cmd = format!("gitmoot message reply 8400 '{long_body}'");
+    session.assistant(
+        vec![call(
+            "c1",
+            "bash",
+            Some("Send long"),
+            json!({"command": cmd}),
+        )],
+        "toolUse",
+    );
+    session.result_text(
+        "c1",
+        "bash",
+        false,
+        "saved message 8401 from alpha to beta; notification=queued; no acknowledgment required\n",
+        json!({}),
+    );
+
+    let page = session.newest();
+    let sent = &step_messages_sent(&page.entries)[0];
+    assert_eq!(sent.len(), 1);
+    let expected = format!("{}é", "a".repeat(3999));
+    assert_eq!(sent[0].text.as_deref(), Some(expected.as_str()));
+    assert_eq!(sent[0].text.as_ref().unwrap().chars().count(), 4000);
+    assert!(sent[0].text_truncated);
+}
+
+#[test]
+fn bash_step_after_page_resends_messages_sent_once_result_arrives() {
+    use crate::api::schema::TranscriptSentMessage;
+
+    let mut session = Fixture::new("sent-after-resend");
+    session.user("Reply now");
+    session.assistant(
+        vec![call(
+            "c1",
+            "bash",
+            Some("Send reply"),
+            json!({"command": r#"gitmoot message reply 8500 "Arrived""#}),
+        )],
+        "toolUse",
+    );
+
+    let initial = session.newest();
+    assert_eq!(step_messages_sent(&initial.entries), vec![vec![]]);
+
+    session.result_text(
+        "c1",
+        "bash",
+        false,
+        "saved message 8501 from alpha to beta; notification=queued; no acknowledgment required\n",
+        json!({}),
+    );
+
+    let poll = session.page(None, Some(&initial.after), None);
+    assert_eq!(
+        step_messages_sent(&poll.entries),
+        vec![vec![TranscriptSentMessage {
+            id: "8501".into(),
+            to: "beta".into(),
+            reply_to: Some("8500".into()),
+            text: Some("Arrived".into()),
+            text_truncated: false,
+        }]]
+    );
+    assert!(poll.resent.as_ref().is_some_and(|ids| ids.len() == 1));
+}
+
+#[test]
+fn bash_step_never_guesses_on_mismatched_recipient_or_count() {
+    use crate::api::schema::TranscriptSentMessage;
+
+    let mut session = Fixture::new("sent-mismatch");
+    session.user("Ambiguous sends");
+    session.assistant(
+        vec![
+            call(
+                "c1",
+                "bash",
+                Some("Wrong recipient"),
+                json!({"command": r#"gitmoot message send beta "Text for beta""#}),
+            ),
+            call(
+                "c2",
+                "bash",
+                Some("Mismatched count"),
+                json!({"command": r#"gitmoot message reply 8600 "One"; gitmoot message reply 8601 "Two""#}),
+            ),
+        ],
+        "toolUse",
+    );
+    session.result_text(
+        "c1",
+        "bash",
+        false,
+        "saved message 8610 from alpha to gamma; notification=queued; no acknowledgment required\n",
+        json!({}),
+    );
+    session.result_text(
+        "c2",
+        "bash",
+        false,
+        "saved message 8611 from alpha to beta; notification=queued; no acknowledgment required\n",
+        json!({}),
+    );
+
+    let page = session.newest();
+    assert_eq!(
+        step_messages_sent(&page.entries),
+        vec![
+            vec![TranscriptSentMessage {
+                id: "8610".into(),
+                to: "gamma".into(),
+                reply_to: None,
+                text: None,
+                text_truncated: false,
+            }],
+            vec![TranscriptSentMessage {
+                id: "8611".into(),
+                to: "beta".into(),
+                reply_to: None,
+                text: None,
+                text_truncated: false,
+            }],
+        ]
+    );
+}
+
+#[test]
+fn guest_read_page_omits_messages_sent() {
+    let mut session = Fixture::new("sent-guest-page");
+    session.user("Reply");
+    session.assistant(
+        vec![call(
+            "c1",
+            "bash",
+            Some("Send reply"),
+            json!({"command": r#"gitmoot message reply 8700 "Secret reply""#}),
+        )],
+        "toolUse",
+    );
+    session.result_text(
+        "c1",
+        "bash",
+        false,
+        "saved message 8701 from alpha to beta; notification=queued; no acknowledgment required\n",
+        json!({}),
+    );
+
+    let owner = read_page(&session.path, &PageRequest::default()).unwrap();
+    assert_eq!(step_messages_sent(&owner.entries)[0].len(), 1);
+
+    let guest = read_page(
+        &session.path,
+        &PageRequest {
+            guest: true,
+            ..PageRequest::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(step_messages_sent(&guest.entries), vec![vec![]]);
+}
+
+#[test]
+fn bash_step_does_not_pair_multiple_background_replies_but_pairs_and_and_2_to_1() {
+    use crate::api::schema::TranscriptSentMessage;
+
+    let mut session = Fixture::new("sent-background-vs-sequential");
+    session.user("Background and sequential replies");
+    session.assistant(
+        vec![
+            call(
+                "c1",
+                "bash",
+                Some("Two background replies"),
+                json!({"command": r#"gitmoot message reply 8801 "First bg" & gitmoot message reply 8802 "Second bg" & wait"#}),
+            ),
+            call(
+                "c2",
+                "bash",
+                Some("Two sequential replies"),
+                json!({"command": r#"gitmoot message reply 8801 "First seq" && gitmoot message reply 8802 "Second seq""#}),
+            ),
+            call(
+                "c3",
+                "bash",
+                Some("Single reply with stderr dup"),
+                json!({"command": r#"gitmoot message reply 8803 "With stderr dup" 2>&1"#}),
+            ),
+        ],
+        "toolUse",
+    );
+    // Receipts for c1 arrive in swapped order.
+    session.result_text(
+        "c1",
+        "bash",
+        false,
+        concat!(
+            "saved message 8812 from alpha to gamma; notification=queued; no acknowledgment required\n",
+            "saved message 8811 from alpha to beta; notification=queued; no acknowledgment required\n",
+        ),
+        json!({}),
+    );
+    session.result_text(
+        "c2",
+        "bash",
+        false,
+        concat!(
+            "saved message 8821 from alpha to beta; notification=queued; no acknowledgment required\n",
+            "saved message 8822 from alpha to gamma; notification=queued; no acknowledgment required\n",
+        ),
+        json!({}),
+    );
+    session.result_text(
+        "c3",
+        "bash",
+        false,
+        "saved message 8823 from alpha to delta; notification=queued; no acknowledgment required\n",
+        json!({}),
+    );
+
+    let page = session.newest();
+    assert_eq!(
+        step_messages_sent(&page.entries),
+        vec![
+            vec![
+                TranscriptSentMessage {
+                    id: "8812".into(),
+                    to: "gamma".into(),
+                    reply_to: None,
+                    text: None,
+                    text_truncated: false,
+                },
+                TranscriptSentMessage {
+                    id: "8811".into(),
+                    to: "beta".into(),
+                    reply_to: None,
+                    text: None,
+                    text_truncated: false,
+                },
+            ],
+            vec![
+                TranscriptSentMessage {
+                    id: "8821".into(),
+                    to: "beta".into(),
+                    reply_to: Some("8801".into()),
+                    text: Some("First seq".into()),
+                    text_truncated: false,
+                },
+                TranscriptSentMessage {
+                    id: "8822".into(),
+                    to: "gamma".into(),
+                    reply_to: Some("8802".into()),
+                    text: Some("Second seq".into()),
+                    text_truncated: false,
+                },
+            ],
+            vec![TranscriptSentMessage {
+                id: "8823".into(),
+                to: "delta".into(),
+                reply_to: Some("8803".into()),
+                text: Some("With stderr dup".into()),
+                text_truncated: false,
+            }],
+        ]
+    );
 }

@@ -571,6 +571,26 @@ pub struct TranscriptOriginUpdate {
     pub origin: Option<crate::terminal::TurnOrigin>,
 }
 
+/// A gitmoot message sent by an omp agent's `bash` tool call (owner only).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct TranscriptSentMessage {
+    /// Numeric gitmoot message ID from the receipt (1 to 20 ASCII digits).
+    pub id: String,
+    /// Recipient role from the receipt.
+    pub to: String,
+    /// The message ID passed to `gitmoot message reply`; absent for `send` or
+    /// when the command could not be paired with certainty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<String>,
+    /// The message text when the command supplied it as a pure literal, at
+    /// most 4000 characters; absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// True when `text` was cut at 4000 characters.
+    #[serde(default, skip_serializing_if = "super::is_false")]
+    pub text_truncated: bool,
+}
+
 /// One chat entry. Every entry has a stable, unique `id` and a `ts_ms`
 /// (milliseconds since the Unix epoch); clients ignore kinds they do not know.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -631,6 +651,9 @@ pub enum TranscriptEntry {
         /// The command or path, at most 300 characters; owner only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<String>,
+        /// Gitmoot messages sent by this `bash` step (at most 16); owner only.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        messages_sent: Vec<TranscriptSentMessage>,
     },
     /// Fleet traffic delivered into the session (gitmoot inbox, async job
     /// results, advisors); owner only.

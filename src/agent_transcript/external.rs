@@ -2200,6 +2200,7 @@ impl ExternalView<'_> {
                         intent: ext_step_intent(tool, block.input.as_ref()),
                         status,
                         detail: ext_step_detail(block.input.as_ref()),
+                        messages_sent: Vec::new(),
                     });
                 }
 
@@ -2514,6 +2515,7 @@ impl ExternalView<'_> {
                     intent,
                     status,
                     detail,
+                    messages_sent: Vec::new(),
                 });
             }
             ExtKind::Compaction if changed_since.is_none() => {

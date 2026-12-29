@@ -427,7 +427,14 @@ fn topic_titles(session: &Path) -> Option<HashMap<String, String>> {
 /// `request.topic`'s, or of the subagent `request.subagent` or the gitmoot
 /// review `request.review` of either.
 pub(crate) fn read_page(path: &Path, request: &PageRequest) -> Result<Page, TranscriptError> {
-    let page = read_page_uncounted(path, request)?;
+    let mut page = read_page_uncounted(path, request)?;
+    if request.guest {
+        for entry in &mut page.entries {
+            if let TranscriptEntry::Step { messages_sent, .. } = entry {
+                messages_sent.clear();
+            }
+        }
+    }
     background_work::record_page(path, request, &page);
     Ok(page)
 }
@@ -2644,6 +2651,30 @@ impl View<'_> {
                 None if lost => TranscriptStepStatus::Error,
                 None => TranscriptStepStatus::Running,
             };
+            let messages_sent = if tool == "bash" {
+                if let Some(result_rec) = result {
+                    let command = part
+                        .arguments
+                        .as_ref()
+                        .and_then(|args| args.get("command"))
+                        .and_then(serde_json::Value::as_str);
+                    match command.and_then(gitmoot_reviews::SentMessageCommand::parse) {
+                        Some(cmd) => {
+                            if let Some(line) = self.parse::<ResultLine>(result_rec)? {
+                                let output = normalize::content_text(&line.message.content);
+                                cmd.extract_sent(&output)
+                            } else {
+                                Vec::new()
+                            }
+                        }
+                        None => Vec::new(),
+                    }
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
             entries.push(TranscriptEntry::Step {
                 id: format!("{id}:{call_id}"),
                 ts_ms,
@@ -2651,6 +2682,7 @@ impl View<'_> {
                 intent: normalize::step_intent(part),
                 status,
                 detail: normalize::step_detail(tool, part.arguments.as_ref()),
+                messages_sent,
             });
         }
         if resend_only {
