@@ -1340,15 +1340,16 @@ fn project_history(result: ResponseResult) -> Option<serde_json::Value> {
 /// The granted agent's conversation with every detail the owner sees (owner
 /// decision 2026-12-19): notes, ToInbox relays, step details, subagent tasks
 /// and conversations, review verdicts and conversations, CI checks, recap, and
-/// plan blockers. Viewer-relative `mine` origin marks still stay owner-only
-/// (`other` reaches guests as before). A pending ask keeps its `answerable`
-/// and `dismissable`: the guest answers or dismisses it as the owner would.
+/// plan blockers. Viewer-relative `mine` origin marks and `messages_sent` stay
+/// owner-only (`other` reaches guests as before). A pending ask keeps its
+/// `answerable` and `dismissable`: the guest answers or dismisses it as the
+/// owner would.
 fn project_transcript(result: ResponseResult) -> Option<serde_json::Value> {
     let ResponseResult::AgentTranscript {
         agent,
         pane_id,
         session_id,
-        entries,
+        mut entries,
         before,
         after,
         pending_ask,
@@ -1367,46 +1368,18 @@ fn project_transcript(result: ResponseResult) -> Option<serde_json::Value> {
     else {
         return None;
     };
-    let entries: Vec<TranscriptEntry> = entries
-        .into_iter()
-        .map(|entry| match entry {
+    for entry in &mut entries {
+        match entry {
             // Guests are never told `transcript_owner_origin`, so the owner's
             // `mine` marks are not theirs to see; `other` reaches them as before.
-            TranscriptEntry::User {
-                id,
-                ts_ms,
-                text,
-                author,
-                author_name,
-                origin,
-            } => TranscriptEntry::User {
-                id,
-                ts_ms,
-                text,
-                author,
-                author_name,
-                origin: origin.filter(|origin| *origin == crate::terminal::TurnOrigin::Other),
-            },
-            TranscriptEntry::Step {
-                id,
-                ts_ms,
-                tool,
-                intent,
-                status,
-                detail,
-                ..
-            } => TranscriptEntry::Step {
-                id,
-                ts_ms,
-                tool,
-                intent,
-                status,
-                detail,
-                messages_sent: Vec::new(),
-            },
-            other => other,
-        })
-        .collect();
+            TranscriptEntry::User { origin, .. } => {
+                *origin = origin.filter(|origin| *origin == crate::terminal::TurnOrigin::Other);
+            }
+            // A guest's page is read without `messages_sent`; the gate holds by itself.
+            TranscriptEntry::Step { messages_sent, .. } => messages_sent.clear(),
+            _ => {}
+        }
+    }
     let mut projected = serde_json::json!({
         "type": "agent_transcript",
         "agent": agent,

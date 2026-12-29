@@ -799,8 +799,8 @@ pub(crate) fn extract_reply_file_mentions(markdown: &str) -> Vec<ExtractedMentio
             }
             b'!' if !in_html && bytes[i + 1..].starts_with(b"[") && !is_escaped(bytes, i) => {
                 if let Some((label, dest, next)) = parse_markdown_link_or_image(text, i + 1) {
-                    if let Some(path) = normalize_link_dest(&dest, false) {
-                        let title = clean_label_title(&label, &path);
+                    if let Some(path) = normalize_link_dest(dest, false) {
+                        let title = clean_label_title(label, &path);
                         out.push(ExtractedMention { path, title });
                     }
                     i = next;
@@ -808,10 +808,16 @@ pub(crate) fn extract_reply_file_mentions(markdown: &str) -> Vec<ExtractedMentio
                 }
                 i += 1;
             }
-            b'[' if !in_html && !is_escaped(bytes, i) => {
+            b'[' if in_html || !is_escaped(bytes, i) => {
                 if let Some((label, dest, next)) = parse_markdown_link_or_image(text, i) {
-                    if let Some(path) = normalize_link_dest(&dest, true) {
-                        let title = clean_label_title(&label, &path);
+                    // In HTML this is literal text, not a link. Don't rediscover
+                    // its destination as a bare path when scanning the line.
+                    if in_html {
+                        i = next;
+                        continue;
+                    }
+                    if let Some(path) = normalize_link_dest(dest, true) {
+                        let title = clean_label_title(label, &path);
                         out.push(ExtractedMention { path, title });
                     }
                     i = next;
@@ -830,8 +836,7 @@ pub(crate) fn extract_reply_file_mentions(markdown: &str) -> Vec<ExtractedMentio
                 i += 1;
             }
             b'f' | b'F'
-                if !in_html
-                    && is_bare_path_boundary(bytes, i)
+                if is_bare_path_boundary(bytes, i, in_html)
                     && markdown[i..].len() > 7
                     && starts_with_ascii_case_insensitive(&markdown[i..], "file://") =>
             {
@@ -842,7 +847,7 @@ pub(crate) fn extract_reply_file_mentions(markdown: &str) -> Vec<ExtractedMentio
                 }
                 i = end.max(i + 1);
             }
-            b'/' if !in_html && is_bare_path_boundary(bytes, i) => {
+            b'/' if is_bare_path_boundary(bytes, i, in_html) => {
                 let end = scan_bare_token_end(text.as_bytes(), i);
                 let token = strip_trailing_punctuation(&markdown[i..end]);
                 if let Some(path) = normalize_bare_path(token) {
@@ -956,8 +961,8 @@ fn clean_label_title(label: &str, path: &Path) -> Option<String> {
     (!collapsed.is_empty()).then_some(collapsed)
 }
 
-fn is_bare_path_boundary(bytes: &[u8], pos: usize) -> bool {
-    if pos == 0 {
+fn is_bare_path_boundary(bytes: &[u8], pos: usize, in_html: bool) -> bool {
+    if pos == 0 || (in_html && bytes[pos - 1] == b'>') {
         return true;
     }
     matches!(
@@ -1016,7 +1021,7 @@ fn strip_trailing_punctuation(mut s: &str) -> &str {
 fn parse_markdown_link_or_image(
     markdown: &str,
     open_bracket: usize,
-) -> Option<(String, String, usize)> {
+) -> Option<(&str, &str, usize)> {
     let bytes = markdown.as_bytes();
     if bytes.get(open_bracket) != Some(&b'[') {
         return None;
@@ -1102,8 +1107,8 @@ fn parse_markdown_link_or_image(
     if k >= dest_limit || bytes[k] != b')' {
         return None;
     }
-    let label = markdown[open_bracket + 1..close_bracket].to_owned();
-    Some((label, dest.to_owned(), k + 1))
+    let label = &markdown[open_bracket + 1..close_bracket];
+    Some((label, dest, k + 1))
 }
 
 /// Parse a URI autolink, `<img src="...">` or `<a href="...">` starting at `<`.
@@ -2032,11 +2037,26 @@ mod tests {
             "<title>\n\n</title>\n[no](/tmp/no.txt)\n\n[p](/tmp/p.pdf)",
             "<iframe>\n\n</iframe>\n[no](/tmp/no.txt)\n\n[p](/tmp/p.pdf)",
             "<iframe>\n\n</iframe>\n[no](file:///tmp/no.txt)\n<a href='/tmp/p.pdf'>p</a>",
-            "<div>\n/no/example.pdf file:///tmp/no.txt\n</div>\n\nfile:///tmp/p.pdf",
+            "<div>\n[no](/no/example.pdf) ![no](file:///tmp/no.txt)\n</div>\n\nfile:///tmp/p.pdf",
         ] {
             let mentions = extract_reply_file_mentions(text);
             let paths: Vec<_> = mentions.iter().map(|m| m.path.as_path()).collect();
             assert_eq!(paths, [Path::new("/tmp/p.pdf")], "{text}");
+        }
+    }
+
+    #[test]
+    fn visible_html_paths_are_not_literal_markdown_destinations() {
+        for text in [
+            "<details>\n<summary>Files</summary>\n/home/u/report.pdf\n</details>",
+            "<p>/home/u/report.pdf</p>",
+            "<widget>\nfile:///home/u/report.pdf [no]( /tmp/not.pdf )\n</widget>",
+            "<div>\n[no](/tmp/not.pdf) ![img](file:///tmp/no.png) /home/u/report.pdf\n</div>",
+            "<script> tags are deferred. Example:\n\n```\n<script></script>\n```\n\n[r](/home/u/report.pdf)",
+        ] {
+            let mentions = extract_reply_file_mentions(text);
+            let paths: Vec<_> = mentions.iter().map(|m| m.path.as_path()).collect();
+            assert_eq!(paths, [Path::new("/home/u/report.pdf")], "{text}");
         }
     }
 
