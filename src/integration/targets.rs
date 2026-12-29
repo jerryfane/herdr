@@ -157,15 +157,19 @@ pub(crate) fn install_claude_in(dir: &Path) -> io::Result<ClaudeInstallPaths> {
     } else {
         "{}".to_string()
     };
-    let session_hooks = claude_session_hooks(&existing_settings);
+    let settings = super::claude_settings::parse_value(&existing_settings, &settings_path)?;
+    let session_hooks = super::config_edit::hooks_to_replace(
+        &settings,
+        &hook_path,
+        CLAUDE_HOOK_INSTALL_NAME,
+        "claude",
+    );
     write_session_hook(&hook_path, rendered_claude_hook_asset(), &session_hooks)?;
     // Homes that share these settings must not each add a hook: every session
     // would be reported once per hook.
     let mut updated_settings = existing_settings.clone();
     for other in &session_hooks {
-        if *other != hook_path {
-            updated_settings = uninstall_claude_settings(&updated_settings, &settings_path, other)?;
-        }
+        updated_settings = uninstall_claude_settings(&updated_settings, &settings_path, other)?;
     }
     let updated_settings = install_claude_settings(&updated_settings, &settings_path, &hook_path)?;
     remove_legacy_bash_hook_file(&hook_path)?;
@@ -201,7 +205,12 @@ pub(crate) fn install_codex() -> io::Result<CodexInstallPaths> {
     };
 
     // As for Claude: homes that share this file must not each add a hook.
-    let session_hooks = session_hook_scripts(&hooks_file, CODEX_HOOK_INSTALL_NAME);
+    let session_hooks = super::config_edit::hooks_to_replace(
+        &hooks_file,
+        &hook_path,
+        CODEX_HOOK_INSTALL_NAME,
+        "codex",
+    );
     write_session_hook(&hook_path, rendered_codex_hook_asset(), &session_hooks)?;
     let hooks = ensure_hooks_object(
         &mut hooks_file,
@@ -209,13 +218,12 @@ pub(crate) fn install_codex() -> io::Result<CodexInstallPaths> {
         "codex hooks file",
         "codex hooks file hooks",
     )?;
-    for script in &session_hooks {
-        remove_hook_commands(hooks, "SessionStart", script, Some("session"))?;
+    for script in session_hooks.iter().chain([&hook_path]) {
+        for action in SESSION_START_ACTIONS {
+            remove_hook_commands(hooks, "SessionStart", script, Some(action))?;
+        }
     }
     remove_hook_commands(hooks, "PermissionRequest", &hook_path, Some("blocked"))?;
-    for action in SESSION_START_ACTIONS {
-        remove_hook_commands(hooks, "SessionStart", &hook_path, Some(action))?;
-    }
     remove_hook_commands(hooks, "UserPromptSubmit", &hook_path, Some("working"))?;
     remove_hook_commands(hooks, "PreToolUse", &hook_path, Some("working"))?;
     remove_hook_commands(hooks, "Stop", &hook_path, Some("idle"))?;

@@ -547,7 +547,7 @@ fn direct_children_are_compact(children: &[CstNode]) -> bool {
     !children.iter().any(CstNode::is_newline)
 }
 
-fn parse_value(content: &str, settings_path: &Path) -> io::Result<Value> {
+pub(super) fn parse_value(content: &str, settings_path: &Path) -> io::Result<Value> {
     serde_json::from_str(content).map_err(|err| {
         io::Error::other(format!(
             "failed to parse {}: {err}",

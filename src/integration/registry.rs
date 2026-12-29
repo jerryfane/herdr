@@ -478,15 +478,7 @@ fn registered_hook(path: &Path, config: &Path, id: &str) -> Option<(PathBuf, Opt
         .flat_map(|action| super::config_edit::session_start_scripts(&config, name, action))
         .filter_map(|script| {
             let content = fs::read_to_string(&script).ok();
-            // Earliest scripts have no ID. Count them only in this home, including
-            // aliases of it, not an unrelated script with the same name elsewhere.
-            if script != path
-                && !content.as_deref().is_some_and(|text| {
-                    text.lines()
-                        .any(|line| line.trim().strip_prefix("# HERDR_INTEGRATION_ID=") == Some(id))
-                })
-                && !super::shared_hook::is_same_file(&script, path)
-            {
+            if !super::config_edit::is_registered_script(&script, path, id, content.as_deref()) {
                 return None;
             }
             Some((
