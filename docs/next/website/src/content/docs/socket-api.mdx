@@ -933,9 +933,13 @@ fields. No answer ends the wait: the run goes on by itself after the reset, and
 without the fields clears them. Of the official integrations, only omp reports
 it.
 
-Any integration that reports the full agent lifecycle can opt in to heartbeats
-by including `heartbeat: true` and a `seq` in `pane.report_agent`. The bundled
-omp integration does this. Send `pane.report_agent_heartbeat` every minute
+Herdr tracks heartbeats only for these built-in `agent` values: `pi`, `omp`,
+`mastracode`, `opencode`, `kilo` and `kimi`. The `source` must be `herdr:`
+followed by the matching agent name (for example, `herdr:omp` with `omp`).
+Other sources can receive `ok` without ever getting a `state_stale` field.
+
+To opt in, include `heartbeat: true` and a `seq` in `pane.report_agent`, as
+the bundled omp integration does. Send `pane.report_agent_heartbeat` every minute
 with the same `pane_id`, `source` and `agent`, the state report's `seq` as
 `state_seq`, and an increasing `seq`. After three minutes without
 a matching heartbeat or new report, `agent.get`, `agent.list`, `pane.get` and

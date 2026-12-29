@@ -632,7 +632,9 @@ JSON のデコードまで到達したリクエスト行では、メソッドや
 
 `state` は意味的です。wait、通知、ロールアップに影響します。表示専用の値はメタデータで別に報告します。
 
-エージェントのライフサイクル全体を報告するインテグレーションは、`pane.report_agent` に `heartbeat: true` と `seq` を含めると、ハートビートを有効にできます。付属の omp インテグレーションもこの方式を使います。
+Herdr がハートビートを追跡するのは、組み込みの `agent` 値 `pi`、`omp`、`mastracode`、`opencode`、`kilo`、`kimi` のみです。`source` は `herdr:` に同じエージェント名を続けた値です（例：`agent` が `omp` なら `herdr:omp`）。それ以外の報告元には、`ok` が返っても `state_stale` フィールドは表示されません。
+
+付属の omp インテグレーションと同様に、`pane.report_agent` に `heartbeat: true` と `seq` を含めてハートビートを有効にします。
 毎分 `pane.report_agent_heartbeat` を送信し、同じ `pane_id`、`source`、`agent`、状態報告の `seq` を `state_seq` として指定し、ハートビートの `seq` は毎回増やします。
 対応するハートビートも新しい状態報告もないまま 3 分経つと、`agent.get`、`agent.list`、`pane.get`、`pane.list` は `state_stale: true` を返します。最後の状態、ターン、プロバイダーの待機情報は変わりません。新しいハートビートを受け取ると、状態イベントを送らずに `false` に戻ります。従来の報告元や休止中のペインではこのフィールドは省略されます。
 
