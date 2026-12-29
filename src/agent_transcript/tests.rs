@@ -620,6 +620,31 @@ fn notes_take_their_title_from_the_first_meaningful_line() {
 }
 
 #[test]
+fn gitmoot_note_keeps_a_first_line_its_title_cuts() {
+    let mut session = Fixture::new("note-long-notice");
+    session.user("watch the inbox");
+    session.assistant(vec![text("ok")], "stop");
+    let first = "gitmoot reply event for org-reply:herdr-app: New inbox activity; gitmoot message inbox. 2 messages: 41, 42. message 41 [message, no answer needed] thread 41 from isim; gitmoot message show 41: Done. message 42 [message] thread 42 from fleetup; gitmoot message show 42: Ready?";
+    session.note(
+        "gitmoot-inbox",
+        &format!("This is information for you, not a task.\n{first}\n\nMessage IDs: 41, 42."),
+        true,
+        json!({"source": "gitmoot", "messageIds": ["41", "42"]}),
+    );
+    let page = session.newest();
+    let (title, body) = page
+        .entries
+        .iter()
+        .find_map(|entry| match entry {
+            TranscriptEntry::Note { title, body, .. } => Some((title, body)),
+            _ => None,
+        })
+        .expect("the notice is a note");
+    assert_eq!(title.chars().count(), 120);
+    assert_eq!(*body, format!("{first}\n\nMessage IDs: 41, 42."));
+}
+
+#[test]
 fn gitmoot_note_message_ids_from_details_and_text() {
     let mut session = Fixture::new("note-message-ids");
     session.user("watch the inbox");
