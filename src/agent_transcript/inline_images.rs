@@ -881,22 +881,17 @@ impl Blocks {
             return None;
         }
         if !rest[..len].ends_with(b"/>") {
-            if let Some(index) = RAW_TEXT_TAGS
-                .iter()
-                .position(|tag| name.eq_ignore_ascii_case(tag))
-            {
+            if let Some(index) = raw_text_tags().position(|tag| name.eq_ignore_ascii_case(tag)) {
                 let opener = if self.raw_block_start == Some(i) {
-                    if starts_sentence(&rest[len..])
-                        && !starts_with_bare_fence(&search[block_end..])
-                    {
+                    if starts_sentence(&rest[len..]) {
                         RawOpener::Sentence
                     } else {
                         RawOpener::Block
                     }
                 } else if in_html
-                    && HtmlBlock::RAW_TAGS[1..]
+                    && RAW_BLOCK_TAGS
                         .iter()
-                        .any(|tag| name.eq_ignore_ascii_case(&tag[1..]))
+                        .any(|tag| name.eq_ignore_ascii_case(tag))
                 {
                     // A raw element inside another HTML block still owns its text.
                     RawOpener::Block
@@ -916,17 +911,14 @@ impl Blocks {
     }
 }
 
-// Unlike <pre>, these elements hold text, not child tags.
-const RAW_TEXT_TAGS: &[&[u8]] = &[
-    b"script",
-    b"style",
-    b"textarea",
-    b"title",
-    b"iframe",
-    b"xmp",
-    b"noembed",
-    b"noframes",
-];
+// Unlike <pre>, these elements hold text, not child tags. Only the first
+// group also starts a CommonMark type 1 block.
+const RAW_BLOCK_TAGS: &[&[u8]] = &[b"script", b"style", b"textarea"];
+const OTHER_RAW_TEXT_TAGS: &[&[u8]] = &[b"title", b"iframe", b"xmp", b"noembed", b"noframes"];
+
+fn raw_text_tags() -> impl Iterator<Item = &'static [u8]> {
+    RAW_BLOCK_TAGS.iter().chain(OTHER_RAW_TEXT_TAGS).copied()
+}
 
 /// CommonMark URI autolinks can contain quotes, but not spaces or angle brackets.
 pub(super) fn uri_autolink(rest: &[u8]) -> Option<usize> {
@@ -950,12 +942,30 @@ fn starts_sentence(after_tag: &[u8]) -> bool {
     text.len() < after_tag.len() && !matches!(text.first(), None | Some(b'\r' | b'\n'))
 }
 
-/// A bare fence immediately after the opening paragraph can itself be raw
-/// content. A named example such as ```html after prose is still Markdown.
-fn starts_with_bare_fence(after_block: &[u8]) -> bool {
-    let line = after_block.trim_ascii_start();
-    let line = &line[..next_line_end(line, 0)];
-    opening_fence(line).is_some_and(|(_, len)| skip_blanks(&line[len..]).is_empty())
+/// A fence directly after a sentence introduces an example only if it
+/// closes in the same container. Otherwise it belongs to the raw text.
+fn starts_with_unclosed_fence(bytes: &[u8], containers: &Containers) -> bool {
+    let mut fence = None;
+    let mut pos = 0;
+    while pos < bytes.len() {
+        let end = next_line_end(bytes, pos);
+        let (line, _) = Line::enter(&bytes[pos..end], containers);
+        pos = advance_past_newline(bytes, end);
+        if line.text.is_empty() {
+            continue;
+        }
+        if let Some((ch, len)) = fence {
+            if !line.is_code() && is_closing_fence(line.text, ch, len) {
+                return false;
+            }
+        } else {
+            fence = opening_fence(line.text);
+            if line.is_code() || fence.is_none() {
+                return false;
+            }
+        }
+    }
+    fence.is_some()
 }
 
 /// What the opening tag of a raw text element is to the Markdown around it. That
@@ -992,7 +1002,7 @@ struct HtmlCloser {
 }
 
 impl HtmlText {
-    const COUNT: usize = 3 + RAW_TEXT_TAGS.len() * RawOpener::COUNT;
+    const COUNT: usize = 3 + (RAW_BLOCK_TAGS.len() + OTHER_RAW_TEXT_TAGS.len()) * RawOpener::COUNT;
 
     fn slot(&self) -> usize {
         match self {
@@ -1014,7 +1024,7 @@ impl HtmlText {
             Self::Instruction => delimited(b"?>"),
             Self::Cdata => delimited(b"]]>"),
             Self::Element(index, opener) => {
-                let name = RAW_TEXT_TAGS[*index];
+                let name = raw_text_tags().nth(*index)?;
                 let mut examples = None;
                 let later = &bytes[block_end..];
                 let mut offset = 0;
@@ -1030,8 +1040,16 @@ impl HtmlText {
                             let start = offset - 2;
                             let mut closer = closer(offset + end);
                             if start >= block_end {
-                                let examples = examples
-                                    .get_or_insert_with(|| CodeExamples::new(*opener, containers));
+                                let examples = examples.get_or_insert_with(|| {
+                                    let kind = if matches!(opener, RawOpener::Sentence)
+                                        && starts_with_unclosed_fence(later, containers)
+                                    {
+                                        RawOpener::Block
+                                    } else {
+                                        *opener
+                                    };
+                                    CodeExamples::new(kind, containers)
+                                });
                                 if examples.contains(later, start - block_end) {
                                     continue;
                                 }
@@ -1356,7 +1374,9 @@ enum HtmlBlock {
 }
 
 impl HtmlBlock {
-    const RAW_TAGS: [&'static [u8]; 4] = [b"<pre", b"<script", b"<style", b"<textarea"];
+    fn type_one_tags() -> impl Iterator<Item = &'static [u8]> {
+        std::iter::once(b"pre".as_slice()).chain(RAW_BLOCK_TAGS.iter().copied())
+    }
 
     /// The HTML block that `text` starts when no paragraph is open.
     fn start(text: &[u8]) -> Option<Self> {
@@ -1366,8 +1386,8 @@ impl HtmlBlock {
         if let Some(ends) = Self::ends(text) {
             // Raw text continues past a blank line only up to a real closing
             // tag. Let skip_raw_text distinguish that from an example in code.
-            let stop_at_blank = Self::RAW_TAGS[1..].iter().any(|tag| {
-                text.get(..tag.len())
+            let stop_at_blank = RAW_BLOCK_TAGS.iter().any(|tag| {
+                text.get(1..=tag.len())
                     .is_some_and(|s| s.eq_ignore_ascii_case(tag))
             }) && html_tag_len(text).is_some();
             let ended = contains_any(text, ends);
@@ -1379,8 +1399,8 @@ impl HtmlBlock {
         }
         // Type 7 excludes these opening names even with an immediate
         // `/>` (the spelling that does not already match type 1).
-        if Self::RAW_TAGS.iter().any(|tag| {
-            text.get(tag.len()) == Some(&b'/') && text[..tag.len()].eq_ignore_ascii_case(tag)
+        if Self::type_one_tags().any(|tag| {
+            text.get(1 + tag.len()) == Some(&b'/') && text[1..=tag.len()].eq_ignore_ascii_case(tag)
         }) {
             return None;
         }
@@ -1418,10 +1438,10 @@ impl HtmlBlock {
             Some(&[b"]]>"])
         } else if text.starts_with(b"<!") && text.get(2).is_some_and(u8::is_ascii_alphabetic) {
             Some(&[b">"])
-        } else if Self::RAW_TAGS.iter().any(|tag| {
-            text.len() >= tag.len()
-                && text[..tag.len()].eq_ignore_ascii_case(tag)
-                && matches!(text.get(tag.len()), None | Some(b' ' | b'\t' | b'>'))
+        } else if Self::type_one_tags().any(|tag| {
+            text.len() > tag.len()
+                && text[1..=tag.len()].eq_ignore_ascii_case(tag)
+                && matches!(text.get(1 + tag.len()), None | Some(b' ' | b'\t' | b'>'))
         }) {
             Some(&[b"</pre>", b"</script>", b"</style>", b"</textarea>"])
         } else {
@@ -2260,6 +2280,24 @@ Must ignore everything below:
                 [PathBuf::from("/tmp/p.png")],
                 "{reply}"
             );
+        }
+    }
+
+    #[test]
+    fn paired_fences_after_raw_tag_prose_are_examples_with_or_without_a_language() {
+        for tag in ["script", "StYle", "textarea"] {
+            for fence in ["```", "~~~", "````"] {
+                for language in ["", "html"] {
+                    let reply = format!(
+                        "<{tag}> tags are deferred. Example:\n\n{fence}{language}\n<{tag}>x</{tag}>\n{fence}\n\n![p](/tmp/p.png)"
+                    );
+                    assert_eq!(
+                        extract_local_image_paths(&reply),
+                        [PathBuf::from("/tmp/p.png")],
+                        "{reply}"
+                    );
+                }
+            }
         }
     }
 
