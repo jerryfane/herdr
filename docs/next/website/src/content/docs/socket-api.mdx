@@ -930,9 +930,11 @@ fields. No answer ends the wait: the run goes on by itself after the reset. The
 next accepted report without the fields clears them. Of the official
 integrations, only omp reports it.
 
-When omp reports `heartbeat: true` and a `seq`, it sends
-`pane.report_agent_heartbeat` every minute with `pane_id`, `source`, `agent`,
-the report's `state_seq` and an increasing `seq`. After three minutes without
+Any integration that reports the full agent lifecycle can opt in to heartbeats
+by including `heartbeat: true` and a `seq` in `pane.report_agent`. The bundled
+omp integration does this. Send `pane.report_agent_heartbeat` every minute
+with the same `pane_id`, `source` and `agent`, the state report's `seq` as
+`state_seq`, and an increasing `seq`. After three minutes without
 a matching heartbeat or new report, `agent.get`, `agent.list`, `pane.get` and
 `pane.list` show `state_stale: true`. The last status, turn and provider wait
 stay intact. A fresh heartbeat sets the flag back to `false` without sending
