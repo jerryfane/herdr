@@ -83,6 +83,7 @@ fn pi_report(app: &mut AppState, pane_id: PaneId, state: AgentState, seq: u64) {
         compacting: None,
         stop_reason: None,
         provider_wait: None,
+        heartbeat: false,
     });
 }
 
@@ -344,6 +345,7 @@ fn omp_starts_on(
         compacting: None,
         stop_reason: None,
         provider_wait: None,
+        heartbeat: false,
     });
 }
 

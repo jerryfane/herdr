@@ -162,6 +162,15 @@ pub struct ProviderWait {
     pub reset_unix_ms: Option<u64>,
 }
 
+/// Bound to one accepted state, including while it waits for process detection.
+/// Keep wall time across a live handoff; restoring a snapshot is not a heartbeat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ReporterHeartbeat {
+    state_seq: u64,
+    last_seq: u64,
+    seen_unix_ms: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct HookAuthority {
     pub source: String,
@@ -174,6 +183,8 @@ pub struct HookAuthority {
     pub provider_wait: Option<ProviderWait>,
     #[serde(skip, default = "Instant::now")]
     pub reported_at: Instant,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) heartbeat: Option<ReporterHeartbeat>,
     pub session_ref: Option<crate::agent_resume::AgentSessionRef>,
 }
 
@@ -1559,6 +1570,7 @@ impl TerminalState {
             message,
             None,
             None,
+            None,
             session_ref,
             seq,
             now,
@@ -1579,6 +1591,38 @@ impl TerminalState {
             .and_then(|authority| authority.provider_wait)
     }
 
+    pub(crate) fn state_stale(&self, now: impl FnOnce() -> u64) -> Option<bool> {
+        let heartbeat = self.hook_authority.as_ref()?.heartbeat?;
+        if self.hibernation.is_some() || !self.live_full_lifecycle_hook_authority() {
+            return None;
+        }
+        Some(now().saturating_sub(heartbeat.seen_unix_ms) >= 180_000)
+    }
+
+    pub(crate) fn report_heartbeat(
+        &mut self,
+        params: &crate::api::schema::PaneReportAgentHeartbeatParams,
+        now: u64,
+    ) {
+        if self.hibernation.is_some() || !self.live_full_lifecycle_hook_authority() {
+            return;
+        }
+        let Some(authority) = self.hook_authority.as_mut() else {
+            return;
+        };
+        let Some(heartbeat) = authority.heartbeat.as_mut() else {
+            return;
+        };
+        if authority.source == params.source
+            && authority.agent_label == params.agent
+            && heartbeat.state_seq == params.state_seq
+            && params.seq > heartbeat.last_seq
+        {
+            heartbeat.last_seq = params.seq;
+            heartbeat.seen_unix_ms = now;
+        }
+    }
+
     pub fn report_hook_state(
         &mut self,
         source: String,
@@ -1587,6 +1631,7 @@ impl TerminalState {
         message: Option<String>,
         stop_reason: Option<crate::api::schema::AgentStopReason>,
         provider_wait: Option<ProviderWait>,
+        heartbeat_at: Option<u64>,
         session_ref: Option<crate::agent_resume::AgentSessionRef>,
         seq: Option<u64>,
         now: Instant,
@@ -1603,6 +1648,13 @@ impl TerminalState {
         {
             return None;
         }
+        let heartbeat = seq
+            .zip(heartbeat_at)
+            .map(|(state_seq, seen_unix_ms)| ReporterHeartbeat {
+                state_seq,
+                last_seq: state_seq,
+                seen_unix_ms,
+            });
         let reanchor_sequence = match self.route_full_lifecycle_hook_report(
             &source,
             &agent_label,
@@ -1610,6 +1662,7 @@ impl TerminalState {
             message.as_deref(),
             stop_reason,
             provider_wait,
+            heartbeat,
             &session_ref,
             seq,
             now,
@@ -1696,6 +1749,7 @@ impl TerminalState {
             message,
             stop_reason,
             provider_wait,
+            heartbeat,
             reported_at: now,
             session_ref,
         });
@@ -1839,6 +1893,7 @@ impl TerminalState {
         message: Option<&str>,
         stop_reason: Option<crate::api::schema::AgentStopReason>,
         provider_wait: Option<ProviderWait>,
+        heartbeat: Option<ReporterHeartbeat>,
         session_ref: &Option<crate::agent_resume::AgentSessionRef>,
         seq: Option<u64>,
         reported_at: Instant,
@@ -1958,6 +2013,7 @@ impl TerminalState {
                     message: message.map(str::to_string),
                     stop_reason,
                     provider_wait,
+                    heartbeat,
                     reported_at,
                     session_ref: Some(session_ref),
                 },
@@ -8520,6 +8576,7 @@ mod tests {
             message: Some(format!("{}é", "x".repeat(TURN_MESSAGE_MAX_BYTES - 1))),
             stop_reason: None,
             provider_wait: None,
+            heartbeat: None,
             reported_at: Instant::now(),
             session_ref: Some(
                 crate::agent_resume::AgentSessionRef::path(absolute_session_path(

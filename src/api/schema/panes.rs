@@ -675,6 +675,9 @@ crate::cli::projection::cli_params! {
         /// When the provider ends `provider_wait`, in Unix milliseconds, if known.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub provider_reset_unix_ms: Option<u64> => Field::new(None::<u64>),
+        /// The reporter will send a separate heartbeat every minute while this state holds.
+        #[serde(default, skip_serializing_if = "super::is_false")]
+        pub heartbeat: bool => Field::new(false),
     }
 }
 
@@ -753,6 +756,17 @@ pub struct PaneReportAgentControlParams {
     // Read by the Unix-only control handler; elsewhere topics do not exist.
     #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) reporter_pid: Option<u32>,
+}
+
+/// Liveness only. A pulse refers to the exact state this reporter last sent.
+/// Session reports and heartbeats do not replace that state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PaneReportAgentHeartbeatParams {
+    pub pane_id: String,
+    pub source: String,
+    pub agent: String,
+    pub state_seq: u64,
+    pub seq: u64,
 }
 
 /// `pane.report_agent_prompt`: the integration reporting the pane's agent
@@ -927,6 +941,10 @@ pub struct PaneInfo {
     pub tokens: HashMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_session: Option<AgentSessionInfo>,
+    /// The reporter missed three one-minute heartbeats. Status and turn
+    /// information are last known, not current. Absent for unmonitored agents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_stale: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_completed_turn: Option<LastCompletedTurn>,
     /// Advisory hint only; use `pane.turns` replay as the completeness authority.

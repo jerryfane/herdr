@@ -2417,6 +2417,7 @@ impl App {
                     reason,
                     reset_unix_ms: params.provider_reset_unix_ms,
                 }),
+            heartbeat: params.heartbeat,
         });
         #[cfg(unix)]
         self.reconcile_agent_control(ws_idx, pane_id);
@@ -2760,6 +2761,24 @@ impl App {
             seq: params.seq,
         });
 
+        encode_success(id, ResponseResult::Ok {})
+    }
+
+    pub(super) fn handle_pane_report_agent_heartbeat(
+        &mut self,
+        id: String,
+        params: crate::api::schema::PaneReportAgentHeartbeatParams,
+    ) -> String {
+        let Some((ws_idx, pane_id)) = self.parse_pane_id(&params.pane_id) else {
+            return pane_not_found(id, &params.pane_id);
+        };
+        let Some(terminal) = self.state.workspaces[ws_idx]
+            .terminal_id(pane_id)
+            .and_then(|id| self.state.terminals.get_mut(id))
+        else {
+            return pane_not_found(id, &params.pane_id);
+        };
+        terminal.report_heartbeat(&params, crate::app::actions::current_unix_ms());
         encode_success(id, ResponseResult::Ok {})
     }
 
@@ -3475,6 +3494,7 @@ mod tests {
                 stop_reason: None,
                 provider_wait: None,
                 provider_reset_unix_ms: None,
+                heartbeat: false,
             };
 
         let response = app
@@ -3523,6 +3543,93 @@ mod tests {
     }
 
     #[test]
+    fn omp_heartbeat_tracks_the_reporter_not_the_age_of_the_turn() {
+        let (mut app, public_pane_id) = app_with_test_workspace();
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.terminal_id_for_pane(0, pane_id).unwrap();
+        let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+        terminal.set_detected_state(Some(Agent::Omp), AgentState::Idle);
+        let path = std::env::current_dir().unwrap().join("omp-pulse.jsonl");
+        terminal.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+            source: "herdr:omp".into(),
+            agent: "omp".into(),
+            session_ref: crate::agent_resume::AgentSessionRef::path(path.display().to_string())
+                .unwrap(),
+        });
+        let report = |seq: u64, heartbeat: bool| {
+            let mut params = serde_json::json!({
+                "pane_id": public_pane_id, "source": "herdr:omp", "agent": "omp",
+                "state": "idle", "seq": seq, "agent_session_path": path,
+                "stop_reason": "usage_limit", "background_jobs": 2,
+            });
+            if heartbeat {
+                params["heartbeat"] = true.into();
+            }
+            serde_json::from_value(params).unwrap()
+        };
+        let snapshots = |app: &App| {
+            [
+                serde_json::to_value(app.pane_info(0, pane_id).unwrap()).unwrap(),
+                serde_json::to_value(app.listed_agent_info(0, pane_id).unwrap()).unwrap(),
+            ]
+        };
+        app.handle_pane_report_agent("old".into(), report(1, false));
+        for snapshot in snapshots(&app) {
+            assert!(snapshot.get("state_stale").is_none());
+        }
+        app.handle_pane_report_agent("new".into(), report(2, true));
+        let fresh = snapshots(&app);
+        for snapshot in &fresh {
+            assert_eq!(snapshot["state_stale"], false);
+            assert_eq!(snapshot["stop_reason"], "usage_limit");
+        }
+
+        let pulse = |app: &mut App, state_seq: u64, seq: u64, source: &str| {
+            let request = serde_json::from_value(serde_json::json!({
+                "id": format!("pulse-{seq}"), "method": "pane.report_agent_heartbeat",
+                "params": {"pane_id": public_pane_id, "source": source, "agent": "omp",
+                           "state_seq": state_seq, "seq": seq},
+            }))
+            .unwrap();
+            let _: SuccessResponse =
+                serde_json::from_str(&app.handle_api_request(request)).unwrap();
+        };
+        pulse(&mut app, 2, 3, "herdr:omp");
+        let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+        terminal.report_heartbeat(
+            &crate::api::schema::PaneReportAgentHeartbeatParams {
+                pane_id: public_pane_id.clone(),
+                source: "herdr:omp".into(),
+                agent: "omp".into(),
+                state_seq: 2,
+                seq: 4,
+            },
+            1,
+        );
+        assert_eq!(terminal.state_stale(|| 180_000), Some(false));
+        assert_eq!(terminal.state_stale(|| 180_001), Some(true));
+        pulse(&mut app, 2, 4, "herdr:omp"); // duplicate
+        pulse(&mut app, 1, 5, "herdr:omp"); // superseded state
+        pulse(&mut app, 2, 5, "herdr:pi");
+        app.handle_pane_report_agent("late".into(), report(1, true));
+        for snapshot in snapshots(&app) {
+            assert_eq!(snapshot["state_stale"], true);
+        }
+        pulse(&mut app, 2, 6, "herdr:omp");
+        assert_eq!(snapshots(&app), fresh);
+        assert_eq!(
+            app.state.terminals[&terminal_id].reported_background_jobs,
+            Some(2)
+        );
+
+        app.handle_pane_report_agent("legacy".into(), report(7, false));
+        pulse(&mut app, 2, 8, "herdr:omp");
+        for snapshot in snapshots(&app) {
+            assert!(snapshot.get("state_stale").is_none());
+        }
+    }
+
+    #[test]
     fn pane_report_agent_keeps_only_the_newest_reports_background_job_count() {
         let (mut app, public_pane_id) = app_with_test_workspace();
         let pane_id = app.state.workspaces[0].tabs[0].root_pane;
@@ -3559,6 +3666,7 @@ mod tests {
             stop_reason: None,
             provider_wait: None,
             provider_reset_unix_ms: None,
+            heartbeat: false,
         };
         let jobs = |app: &App| app.state.terminals[&terminal_id].reported_background_jobs;
 
@@ -4017,10 +4125,24 @@ mod tests {
                 "agent_session_path": session_path,
                 "provider_wait": wait,
                 "provider_reset_unix_ms": reset,
+                "heartbeat": true,
             }))
             .unwrap();
             let response = app.handle_pane_report_agent("report".into(), params);
             let _: SuccessResponse = serde_json::from_str(&response).unwrap();
+
+            // A pulse must not clear the provider's wait, change the status
+            // or notify an idle subscriber of another state transition.
+            let before = app.event_hub.events_after(0).len();
+            let request = serde_json::from_value(serde_json::json!({
+                "id": "pulse", "method": "pane.report_agent_heartbeat",
+                "params": {"pane_id": public_pane_id, "source": "herdr:omp", "agent": "omp",
+                           "state_seq": seq, "seq": seq + 1},
+            }))
+            .unwrap();
+            let _: SuccessResponse =
+                serde_json::from_str(&app.handle_api_request(request)).unwrap();
+            assert_eq!(app.event_hub.events_after(0).len(), before);
 
             let response = app.handle_agent_get(
                 "get".into(),
@@ -4030,6 +4152,7 @@ mod tests {
             );
             let response: serde_json::Value = serde_json::from_str(&response).unwrap();
             let agent = &response["result"]["agent"];
+            assert_eq!(agent["state_stale"], false);
             let (_, event) = app
                 .event_hub
                 .events_after(0)
@@ -4157,6 +4280,7 @@ mod tests {
                 stop_reason: None,
                 provider_wait: None,
                 provider_reset_unix_ms: None,
+                heartbeat: false,
             };
         let status_events = |app: &App| {
             app.event_hub

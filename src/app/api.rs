@@ -2341,6 +2341,9 @@ impl App {
             Method::PaneReleaseAgent(params) => {
                 return self.handle_pane_release_agent(request.id, params);
             }
+            Method::PaneReportAgentHeartbeat(params) => {
+                return self.handle_pane_report_agent_heartbeat(request.id, params);
+            }
             Method::PaneReportAgentPrompt(params) => {
                 return self.handle_pane_report_agent_prompt(request.id, params);
             }

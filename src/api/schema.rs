@@ -371,6 +371,7 @@ operations::define_operations! {
     #[serde(skip)]
     #[schemars(skip)]
     SitePaneQuery(SitePaneQueryParams) => "site.pane_query", false, false;
+    PaneReportAgentHeartbeat(PaneReportAgentHeartbeatParams) => "pane.report_agent_heartbeat", false, false;
 }
 
 impl Method {
