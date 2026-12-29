@@ -99,7 +99,7 @@ herdr pane read w1:p2 --source recent --lines 50
 | ワークスペース | `workspace.create`、`workspace.list`、`workspace.get`、`workspace.focus`、`workspace.rename`、`workspace.move`、`workspace.move_block`、`workspace.report_metadata`、`workspace.close` |
 | Worktree | `worktree.list`、`worktree.create`、`worktree.open`、`worktree.remove` |
 | タブ | `tab.create`、`tab.list`、`tab.get`、`tab.focus`、`tab.rename`、`tab.move`、`tab.close` |
-| ペイン | `pane.split`、`pane.swap`、`pane.move`、`pane.zoom`、`pane.layout`、`pane.process_info`、`pane.neighbor`、`pane.edges`、`pane.focus_direction`、`pane.resize`、`pane.list`、`pane.current`、`pane.get`、`pane.rename`、`pane.send_text`、`pane.send_keys`、`pane.send_input`、`pane.read`、`pane.report_agent`、`pane.report_agent_session`、`pane.report_metadata`、`pane.clear_agent_authority`、`pane.release_agent`、`pane.close`、`pane.wait_for_output` |
+| ペイン | `pane.split`、`pane.swap`、`pane.move`、`pane.zoom`、`pane.layout`、`pane.process_info`、`pane.neighbor`、`pane.edges`、`pane.focus_direction`、`pane.resize`、`pane.list`、`pane.current`、`pane.get`、`pane.rename`、`pane.send_text`、`pane.send_keys`、`pane.send_input`、`pane.read`、`pane.report_agent`、`pane.report_agent_heartbeat`、`pane.report_agent_session`、`pane.report_metadata`、`pane.clear_agent_authority`、`pane.release_agent`、`pane.close`、`pane.wait_for_output` |
 | ポップアップ | `popup.close` |
 | レイアウト | `layout.export`、`layout.apply`、`layout.set_split_ratio` |
 | エージェント | `agent.list`、`agent.get`、`agent.read`、`agent.transcript`、`agent.transcript.image`、`agent.explain`、`agent.send_keys`、`agent.prompt`、`agent.wait`、`agent.rename`、`agent.focus`、`agent.start`、`agent.transfer_session` |
@@ -631,6 +631,10 @@ JSON のデコードまで到達したリクエスト行では、メソッドや
 ```
 
 `state` は意味的です。wait、通知、ロールアップに影響します。表示専用の値はメタデータで別に報告します。
+
+エージェントのライフサイクル全体を報告するインテグレーションは、`pane.report_agent` に `heartbeat: true` と `seq` を含めると、ハートビートを有効にできます。付属の omp インテグレーションもこの方式を使います。
+毎分 `pane.report_agent_heartbeat` を送信し、同じ `pane_id`、`source`、`agent`、状態報告の `seq` を `state_seq` として指定し、ハートビートの `seq` は毎回増やします。
+対応するハートビートも新しい状態報告もないまま 3 分経つと、`agent.get`、`agent.list`、`pane.get`、`pane.list` は `state_stale: true` を返します。最後の状態、ターン、プロバイダーの待機情報は変わりません。新しいハートビートを受け取ると、状態イベントを送らずに `false` に戻ります。従来の報告元や休止中のペインではこのフィールドは省略されます。
 
 セッションのみの公式インテグレーションは、`pane.report_agent_session` でネイティブセッション参照を報告します。状態を報告するインテグレーションは、`pane.report_agent` にネイティブセッション参照を含めることもできます。状態に依存しないセッション報告は、wait、通知、ロールアップに影響しません。
 
