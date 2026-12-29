@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Map, Value};
 
 use super::claude_settings::{
-    install as install_claude_settings, session_hooks as claude_session_hooks,
-    uninstall as uninstall_claude_settings,
+    hand_back as hand_back_claude_settings, install as install_claude_settings,
+    session_hooks as claude_session_hooks, uninstall as uninstall_claude_settings,
 };
 use super::command::hook_command;
 #[cfg(windows)]
@@ -228,7 +228,7 @@ pub(crate) fn install_codex() -> io::Result<CodexInstallPaths> {
     remove_hook_commands(hooks, "PreToolUse", &hook_path, Some("working"))?;
     remove_hook_commands(hooks, "Stop", &hook_path, Some("idle"))?;
     remove_hook_commands(hooks, "Interrupt", &hook_path, Some("idle"))?;
-    ensure_codex_session_hook(hooks, &hook_path)?;
+    ensure_codex_session_hook(hooks, &hook_path, "session")?;
     remove_legacy_bash_hook_file(&hook_path)?;
 
     write_config(&hooks_path, serde_json::to_string_pretty(&hooks_file)?)?;
@@ -251,11 +251,15 @@ pub(crate) fn install_codex() -> io::Result<CodexInstallPaths> {
     })
 }
 
-fn ensure_codex_session_hook(hooks: &mut Map<String, Value>, hook_path: &Path) -> io::Result<()> {
+fn ensure_codex_session_hook(
+    hooks: &mut Map<String, Value>,
+    hook_path: &Path,
+    action: &str,
+) -> io::Result<()> {
     ensure_command_hook(
         hooks,
         "SessionStart",
-        hook_command(hook_path, Some("session")),
+        hook_command(hook_path, Some(action)),
         10,
         None,
     )
@@ -626,8 +630,10 @@ pub(crate) fn uninstall_claude() -> io::Result<ClaudeUninstallResult> {
         updated_settings = new_settings != existing_settings;
         if updated_settings {
             if claude_session_hooks(&new_settings).is_empty() {
-                if let Some(other) = hook_to_hand_back(&dir, &hook_path, "settings.json") {
-                    new_settings = install_claude_settings(&new_settings, &settings_path, &other)?;
+                if let Some((other, action)) = hook_to_hand_back(&dir, &hook_path, "settings.json")
+                {
+                    new_settings =
+                        hand_back_claude_settings(&new_settings, &settings_path, &other, action)?;
                 }
             }
             write_config(&settings_path, &new_settings)?;
@@ -682,14 +688,16 @@ pub(crate) fn uninstall_codex() -> io::Result<CodexUninstallResult> {
 
         if updated_hooks {
             if session_hook_scripts(&hooks_file, CODEX_HOOK_INSTALL_NAME).is_empty() {
-                if let Some(other) = hook_to_hand_back(&codex_dir, &hook_path, "hooks.json") {
+                if let Some((other, action)) =
+                    hook_to_hand_back(&codex_dir, &hook_path, "hooks.json")
+                {
                     let hooks = ensure_hooks_object(
                         &mut hooks_file,
                         &hooks_path,
                         "codex hooks file",
                         "codex hooks file hooks",
                     )?;
-                    ensure_codex_session_hook(hooks, &other)?;
+                    ensure_codex_session_hook(hooks, &other, action)?;
                 }
             }
             write_config(&hooks_path, serde_json::to_string_pretty(&hooks_file)?)?;

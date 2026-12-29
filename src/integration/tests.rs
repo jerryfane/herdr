@@ -1639,11 +1639,61 @@ fn claude_uninstall_tells_how_to_finish_with_an_older_script() {
     let _ = fs::remove_dir_all(base);
 }
 
+/// The state that the hook `command` reports to Herdr when a session starts.
+#[cfg(unix)]
+fn state_reported_at_session_start(base: &Path, command: &str) -> Option<String> {
+    use std::io::BufRead;
+
+    let payload = base.join("payload.json");
+    fs::write(
+        &payload,
+        r#"{"hook_event_name":"SessionStart","session_id":"s1"}"#,
+    )
+    .unwrap();
+    // macOS temp dirs are too long for a Unix socket path.
+    let unique = base.file_name().unwrap().to_string_lossy().into_owned();
+    let socket = PathBuf::from(format!(
+        "/tmp/herdr-v4-{}.sock",
+        unique.trim_start_matches("herdr-integration-install-test-")
+    ));
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let status = std::process::Command::new("sh")
+        .args(["-c", command])
+        .stdin(fs::File::open(&payload).unwrap())
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "w1:p2")
+        .env("HERDR_SOCKET_PATH", &socket)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    // A report waits in the listener's backlog after the hook exits.
+    let accepted = listener.accept();
+    let _ = fs::remove_file(&socket);
+    let (stream, _) = accepted.ok()?;
+    stream.set_nonblocking(false).unwrap();
+    let mut line = String::new();
+    std::io::BufReader::new(stream)
+        .read_line(&mut line)
+        .unwrap();
+    let request: Value = serde_json::from_str(&line).unwrap();
+    request["params"]["state"].as_str().map(str::to_string)
+}
+
 #[cfg(unix)]
 #[test]
-fn shared_settings_report_the_oldest_registered_hook_until_updated() {
+fn shared_settings_hand_a_version_4_hook_back_with_the_action_it_accepts() {
     let _lock = integration_env_lock();
-    for agent in [&CLAUDE_SHARING, &CODEX_SHARING] {
+    for (agent, version_4) in [
+        (
+            &CLAUDE_SHARING,
+            include_str!("../../tests/fixtures/integration/claude-hook-v4.sh"),
+        ),
+        (
+            &CODEX_SHARING,
+            include_str!("../../tests/fixtures/integration/codex-hook-v4.sh"),
+        ),
+    ] {
         let base = unique_base();
         let [first, second] = ["first", "second"].map(|name| base.join(name));
         share_config_file(&base, &[&first, &second], agent.config);
@@ -1652,22 +1702,14 @@ fn shared_settings_report_the_oldest_registered_hook_until_updated() {
         let unrelated = base.join("unrelated").join(agent.script);
         fs::create_dir_all(peer.parent().unwrap()).unwrap();
         fs::create_dir_all(unrelated.parent().unwrap()).unwrap();
-        let id = integration_target_label(agent.target);
-        fs::write(
-            &peer,
-            format!("# HERDR_INTEGRATION_ID={id}\n# HERDR_INTEGRATION_VERSION=4\n"),
-        )
-        .unwrap();
+        fs::write(&peer, version_4).unwrap();
         fs::write(&unrelated, "#!/bin/sh\n").unwrap();
         let shared = base.join(agent.config);
         let mine = hook_command(&unrelated, Some("idle"));
         let current = hook_command(&first.join(agent.script), Some("session"));
-        let hooks = [
-            mine.clone(),
-            current.clone(),
-            hook_command(&peer, Some("idle")),
-        ]
-        .map(|command| json!({"type": "command", "command": command}));
+        let old = hook_command(&peer, Some("idle"));
+        let hooks = [mine.clone(), current.clone(), old.clone()]
+            .map(|command| json!({"type": "command", "command": command}));
         let config = json!({"hooks": {"SessionStart": [{"hooks": hooks}]}});
         fs::write(&shared, config.to_string()).unwrap();
         for home in [&first, &second] {
@@ -1681,11 +1723,33 @@ fn shared_settings_report_the_oldest_registered_hook_until_updated() {
         assert_eq!(agent.status(&second).state, IntegrationStatusKind::Current);
         assert_eq!(session_start_commands(&shared), [mine.clone(), current]);
         agent.uninstall(&first);
+        assert_eq!(session_start_commands(&shared), [mine.clone(), old.clone()]);
         assert_eq!(
-            session_start_commands(&shared),
-            [mine, hook_command(&peer, Some("session"))]
+            state_reported_at_session_start(&base, &old).as_deref(),
+            Some("idle")
         );
-        assert_eq!(agent.status(&second).path, peer);
+        // It reports no session, so setup must still offer a hook that does.
+        if matches!(agent.target, crate::api::schema::IntegrationTarget::Claude) {
+            assert!(!claude_session_hook_installed(&second));
+        }
+        let status = agent.status(&second);
+        assert_eq!(status.state, IntegrationStatusKind::Outdated);
+        assert_eq!(status.path, peer);
+
+        // An older herdr installs the peer again before the first home leaves.
+        // The peer already runs its hooks, so they stay as they are.
+        agent.install(&first);
+        let mut config: Value =
+            serde_json::from_str(&fs::read_to_string(&shared).unwrap()).unwrap();
+        let peer_entry = json!({"hooks": [{"type": "command", "command": old, "timeout": 10}]});
+        config["hooks"]["Stop"] = json!([peer_entry]);
+        let start = config["hooks"]["SessionStart"].as_array_mut().unwrap();
+        start.push(peer_entry.clone());
+        fs::write(&shared, config.to_string()).unwrap();
+        agent.uninstall(&first);
+        assert_eq!(session_start_commands(&shared), [mine, old]);
+        let config: Value = serde_json::from_str(&fs::read_to_string(&shared).unwrap()).unwrap();
+        assert_eq!(config["hooks"]["Stop"], json!([peer_entry]));
         clear_integration_path_env();
         let _ = fs::remove_dir_all(base);
     }
