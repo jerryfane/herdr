@@ -1300,6 +1300,14 @@ impl ScriptSharing {
         uninstall_target(self.target).unwrap().join("\n")
     }
 
+    fn status(&self, home: &Path) -> IntegrationStatus {
+        std::env::set_var(self.home_env, home);
+        installed_integration_statuses()
+            .into_iter()
+            .find(|status| status.target == self.target)
+            .unwrap()
+    }
+
     /// The commands that run in `home` when its hook is `hook_home`'s.
     fn check_commands(&self, home: &Path, hook_home: Option<&Path>) {
         let mut expected = vec!["echo mine".to_string()];
@@ -1596,6 +1604,10 @@ fn claude_uninstall_distinguishes_a_separate_same_named_script() {
     assert!(is_gone(&home.join(CLAUDE_SHARING.script)));
     assert_eq!(fs::read_to_string(custom).unwrap(), "echo custom");
     assert!(session_start_commands(&file).contains(&command));
+    assert_eq!(
+        CLAUDE_SHARING.status(&home).state,
+        IntegrationStatusKind::NotInstalled
+    );
     clear_integration_path_env();
     let _ = fs::remove_dir_all(base);
 }
@@ -1650,6 +1662,21 @@ fn legacy_owner_uninstall_preserves_the_unlisted_peer_hook() {
             let messages = agent.uninstall(&owner);
             agent.check_commands(&owner, None);
             agent.check_commands(&peer, Some(&peer));
+            let removed = agent.status(&owner);
+            assert_eq!(removed.state, IntegrationStatusKind::NotInstalled);
+            assert_eq!(removed.installed_version, None);
+            assert_eq!(agent.status(&peer).state, IntegrationStatusKind::Current);
+
+            // Only the peer should be told to update an older retained script.
+            fs::write(&script, "# HERDR_INTEGRATION_VERSION=1\n").unwrap();
+            assert_eq!(agent.status(&peer).state, IntegrationStatusKind::Outdated);
+            assert_eq!(
+                agent.status(&owner).state,
+                IntegrationStatusKind::NotInstalled
+            );
+            assert!(!outdated_installed_integrations()
+                .iter()
+                .any(|status| status.target == agent.target));
             let hint = format!(
                 "if none does, delete {}",
                 fs::canonicalize(&script).unwrap().display()
@@ -1810,11 +1837,22 @@ fn a_home_counts_the_hook_of_another_home_on_windows_and_unix() {
     fs::create_dir_all(&first).unwrap();
     fs::create_dir_all(&second).unwrap();
     let script = install_claude_in(&first).unwrap().hook_path;
+    let second_script = second.join("hooks").join(CLAUDE_HOOK_INSTALL_NAME);
+    let status = || {
+        integration_status_at(
+            crate::api::schema::IntegrationTarget::Claude,
+            second_script.clone(),
+            CLAUDE_INTEGRATION_VERSION,
+        )
+    };
     fs::copy(first.join("settings.json"), second.join("settings.json")).unwrap();
 
     assert!(claude_session_hook_installed(&second));
+    assert_eq!(status().state, IntegrationStatusKind::Current);
+    assert_eq!(status().path, script);
     fs::remove_file(script).unwrap();
     assert!(!claude_session_hook_installed(&second));
+    assert_eq!(status().state, IntegrationStatusKind::NotInstalled);
 
     let _ = fs::remove_dir_all(base);
 }
@@ -1928,6 +1966,14 @@ fn install_claude_removes_deprecated_completion_hooks_and_preserves_user_hooks()
     let _ = fs::remove_dir_all(base);
 }
 
+fn register_start_hook(config: &Path, script: &Path, action: &str) {
+    let command = hook_command(script, Some(action));
+    let settings = json!({"hooks": {"SessionStart": [
+        {"hooks": [{"type": "command", "command": command}]}
+    ]}});
+    fs::write(config, settings.to_string()).unwrap();
+}
+
 #[test]
 fn claude_v9_integration_status_is_outdated_until_reinstalled() {
     let _lock = integration_env_lock();
@@ -1936,6 +1982,7 @@ fn claude_v9_integration_status_is_outdated_until_reinstalled() {
     let claude_hooks_dir = home.join(".claude").join("hooks");
     fs::create_dir_all(&claude_hooks_dir).unwrap();
     let hook_path = claude_hooks_dir.join(CLAUDE_HOOK_INSTALL_NAME);
+    register_start_hook(&home.join(".claude/settings.json"), &hook_path, "session");
     fs::write(
         &hook_path,
         "#!/bin/sh\n# HERDR_INTEGRATION_ID=claude\n# HERDR_INTEGRATION_VERSION=9\n",
@@ -1975,6 +2022,7 @@ fn claude_v2_integration_status_is_outdated() {
     let claude_hooks_dir = home.join(".claude").join("hooks");
     fs::create_dir_all(&claude_hooks_dir).unwrap();
     let hook_path = claude_hooks_dir.join(CLAUDE_HOOK_INSTALL_NAME);
+    register_start_hook(&home.join(".claude/settings.json"), &hook_path, "idle");
     fs::write(
         &hook_path,
         "#!/bin/sh\n# HERDR_INTEGRATION_ID=claude\n# HERDR_INTEGRATION_VERSION=2\n",
@@ -2236,6 +2284,7 @@ fn codex_v2_integration_status_is_outdated() {
     let codex_dir = home.join(".codex");
     fs::create_dir_all(&codex_dir).unwrap();
     let hook_path = codex_dir.join(CODEX_HOOK_INSTALL_NAME);
+    register_start_hook(&codex_dir.join("hooks.json"), &hook_path, "idle");
     fs::write(
         &hook_path,
         "#!/bin/sh\n# HERDR_INTEGRATION_ID=codex\n# HERDR_INTEGRATION_VERSION=2\n",

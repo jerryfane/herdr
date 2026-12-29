@@ -115,7 +115,7 @@ herdr integration install claude
 
 Claude 集成 v10 仅匹配文档列出的 `SessionStart` 来源: `startup`、`resume`、`clear`、`compact` 和 `fork`。这会阻止 Grok 的 `new` 和 `load` 事件启动导入的 Herdr Claude 钩子,而不会禁用其他 Claude 兼容钩子。升级后请重新安装 Claude 集成,以迁移原有的通配匹配规则。Claude 新增来源值时需要更新集成。
 
-Herdr 默认使用 `~/.claude`,设置了 `CLAUDE_CONFIG_DIR` 时使用后者。Claude 配置目录必须已经存在。安装会写入 `hooks/herdr-agent-state.sh`,并向 `settings.json` 添加 Herdr 钩子条目。卸载会移除匹配的钩子条目并删除钩子脚本。
+Herdr 默认使用 `~/.claude`,设置了 `CLAUDE_CONFIG_DIR` 时使用后者。Claude 配置目录必须已经存在。安装会写入 `hooks/herdr-agent-state.sh`,并向 `settings.json` 添加 Herdr 钩子条目。卸载会移除匹配的钩子条目，并在确认安全时删除脚本。如果旧版脚本可能仍在共享，Herdr 会保留脚本并显示其路径。请仅在其他配置目录都不再使用该脚本时手动删除它。
 
 每个 Claude 账户都有自己的配置目录，需要在其中安装集成。添加账户时，Herdr 会自动安装。对于已有账户，请运行 `CLAUDE_CONFIG_DIR=<config_dir> herdr integration install claude`，然后重新启动其智能体；没有集成时，无法从 Herdr 重启这些智能体。共用同一个 `settings.json` 的账户只需安装一次：从另一个账户再次安装时，钩子会移到该账户，而不会再添加第二个。从该账户卸载时，钩子会交还给仍安装了集成的另一个账户。
 
@@ -129,7 +129,7 @@ herdr integration install codex
 
 Codex 钩子通过与其他集成相同的本地 socket API 上报会话身份。Codex 的状态来自 Herdr 的屏幕清单检测。
 
-Herdr 默认使用 `~/.codex`,设置了 `CODEX_HOME` 时使用后者。Codex 配置目录必须已经存在。安装会写入 `herdr-agent-state.sh`、更新 `hooks.json`,并确保 `config.toml` 中有 `[features] hooks = true`。如果存在已弃用的顶层 `codex_hooks` 标志,它也会一并移除。卸载会从 `hooks.json` 中移除 Herdr 条目并删除钩子脚本,但不改动 `config.toml`。
+Herdr 默认使用 `~/.codex`,设置了 `CODEX_HOME` 时使用后者。Codex 配置目录必须已经存在。安装会写入 `herdr-agent-state.sh`、更新 `hooks.json`,并确保 `config.toml` 中有 `[features] hooks = true`。如果存在已弃用的顶层 `codex_hooks` 标志,它也会一并移除。卸载会从 `hooks.json` 中移除 Herdr 条目，并在确认安全时删除脚本，但不改动 `config.toml`。如果旧版脚本可能仍在共享，Herdr 会保留脚本并显示其路径。请仅在其他配置目录都不再使用该脚本时手动删除它。
 
 ## GitHub Copilot CLI
 

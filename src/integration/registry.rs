@@ -241,15 +241,14 @@ pub(crate) fn integration_recommendations() -> Vec<super::IntegrationRecommendat
             if !integration_target_supported(target) {
                 return None;
             }
-            let path = path.ok()?;
-            let status = integration_status_at(target, path.clone(), expected_version);
+            let status = integration_status_at(target, path.ok()?, expected_version);
             Some(super::IntegrationRecommendation {
                 target,
                 label: integration_target_label(target),
                 command: integration_target_command(target),
                 available: integration_target_available(target)
                     || status.state != super::IntegrationStatusKind::NotInstalled,
-                path,
+                path: status.path,
                 state: status.state,
             })
         })
@@ -452,6 +451,13 @@ fn integration_state_for_path(
     let installed_version = fs::read_to_string(path)
         .ok()
         .and_then(|content| parse_integration_version(&content));
+    integration_state_for_version(installed_version, expected_version)
+}
+
+fn integration_state_for_version(
+    installed_version: Option<u32>,
+    expected_version: u32,
+) -> (super::IntegrationStatusKind, Option<u32>) {
     let state = if installed_version.is_some_and(|version| version >= expected_version) {
         super::IntegrationStatusKind::Current
     } else {
@@ -461,12 +467,59 @@ fn integration_state_for_path(
     (state, installed_version)
 }
 
+/// An uninstall can leave a script for another home. Conversely, shared
+/// settings can run a different home's script instead of the local copy.
+fn registered_hook(path: &Path, config: &Path, id: &str) -> Option<(PathBuf, Option<u32>)> {
+    let name = path.file_name()?.to_str()?;
+    let config = serde_json::from_slice(&fs::read(config).ok()?).ok()?;
+    // Before session reporting, both agents ran `idle` at SessionStart.
+    for action in ["session", "idle"] {
+        for script in super::config_edit::session_start_scripts(&config, name, action) {
+            let content = fs::read_to_string(&script).ok();
+            // The user can also register an unrelated script with the same name.
+            if script != path
+                && !content.as_deref().is_some_and(|text| {
+                    text.lines()
+                        .any(|line| line.trim().strip_prefix("# HERDR_INTEGRATION_ID=") == Some(id))
+                })
+            {
+                continue;
+            }
+            return Some((
+                script,
+                content.as_deref().and_then(parse_integration_version),
+            ));
+        }
+    }
+    None
+}
+
 pub(crate) fn integration_status_at(
     target: crate::api::schema::IntegrationTarget,
     path: PathBuf,
     expected_version: u32,
 ) -> super::IntegrationStatus {
-    let (mut state, installed_version) = integration_state_for_path(&path, expected_version);
+    use crate::api::schema::IntegrationTarget::{Claude, Codex};
+
+    let mut path = path;
+    let (mut state, installed_version) = if matches!(target, Claude | Codex) {
+        let config = if target == Claude {
+            path.parent().map(|dir| dir.with_file_name("settings.json"))
+        } else {
+            Some(path.with_file_name("hooks.json"))
+        };
+        match config
+            .and_then(|config| registered_hook(&path, &config, integration_target_label(target)))
+        {
+            Some((script, version)) => {
+                path = script;
+                integration_state_for_version(version, expected_version)
+            }
+            None => (super::IntegrationStatusKind::NotInstalled, None),
+        }
+    } else {
+        integration_state_for_path(&path, expected_version)
+    };
 
     // Grok only invokes the hook when the herdr-owned `hooks/herdr.json`
     // registers it, so a current hook script with a missing or broken config
