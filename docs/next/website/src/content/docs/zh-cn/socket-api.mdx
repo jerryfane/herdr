@@ -622,7 +622,9 @@ Socket 每个连接只响应一个请求。通过 SSH exec 通道访问它的远
 
 `state` 是语义性的。它影响等待、通知和汇总。只影响展示的值应通过元数据单独上报。
 
-任何上报智能体完整生命周期的集成都可以在 `pane.report_agent` 中加入 `heartbeat: true` 和 `seq` 来启用心跳。内置的 omp 集成采用这种方式。
+Herdr 只跟踪以下内置 `agent` 的心跳：`pi`、`omp`、`mastracode`、`opencode`、`kilo` 和 `kimi`。`source` 必须是 `herdr:` 加上对应的智能体名称（例如 `agent` 为 `omp` 时，`source` 为 `herdr:omp`）。其他来源即使收到 `ok`，也不会得到 `state_stale` 字段。
+
+要启用心跳，请像内置的 omp 集成一样，在 `pane.report_agent` 中加入 `heartbeat: true` 和 `seq`。
 每分钟发送一次 `pane.report_agent_heartbeat`，沿用相同的 `pane_id`、`source` 和 `agent`，将状态报告的 `seq` 填入 `state_seq`，并逐次递增心跳的 `seq`。
 如果连续三分钟没有收到匹配的心跳或新的状态报告，`agent.get`、`agent.list`、`pane.get` 和 `pane.list` 会返回 `state_stale: true`。上次的状态、轮次和服务商等待信息保持不变。收到新的心跳后，该字段恢复为 `false`，不会触发状态事件。旧版上报端和休眠窗格没有这个字段。
 
