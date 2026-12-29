@@ -6985,6 +6985,7 @@ mod tests {
             from: Some("alpha".into()),
             body: "hi".into(),
             message_ids: vec!["990011".into()],
+            job_statuses: Vec::new(),
         };
         let sender_step = TranscriptEntry::Step {
             id: "a1:c1".into(),
