@@ -43,7 +43,7 @@ const HOOK_REMOVALS: &[HookRemoval] = &[
     },
     HookRemoval {
         event: "SessionStart",
-        actions: &["idle", "session"],
+        actions: super::config_edit::SESSION_START_ACTIONS,
     },
     HookRemoval {
         event: "UserPromptSubmit",

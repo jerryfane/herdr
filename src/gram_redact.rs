@@ -346,24 +346,7 @@ fn hide_labelled(text: Cow<'_, str>) -> Cow<'_, str> {
         if !explicit && (in_judged || (!scheme && LINK_RE.is_match(found))) {
             return None;
         }
-        // PWD can also name a working directory in diagnostics. Don't
-        // exempt query parameters, quoted credentials or compound names.
-        if same_line
-            && !value.has_scheme
-            && value.quote.is_none()
-            && label
-                .name("name")
-                .is_some_and(|name| name.as_str().eq_ignore_ascii_case("pwd"))
-            && text[..label.get_match().start()]
-                .chars()
-                .next_back()
-                .is_none_or(|c| c.is_whitespace() || c == '(')
-            && !found.contains(['=', '&', '?'])
-            && (found
-                .strip_prefix('/')
-                .is_some_and(|path| path.contains('/') || !mixes_letters_and_digits(path))
-                || matches!(found.as_bytes(), [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic()))
-        {
+        if same_line && is_directory_diagnostic(label, text, &value, found) {
             return None;
         }
         let reason = is("failed") && same_line && (more_words || !mixes_letters_and_digits(found));
@@ -593,6 +576,25 @@ fn word_len(value: &str) -> usize {
         }
     }
     len
+}
+
+/// Only a standalone PWD can be the working directory in a diagnostic.
+/// Keep masking URL parameters, compound names and quoted credentials.
+fn is_directory_diagnostic(label: &Captures, text: &str, value: &Value, found: &str) -> bool {
+    !value.has_scheme
+        && value.quote.is_none()
+        && label
+            .name("name")
+            .is_some_and(|name| name.as_str().eq_ignore_ascii_case("pwd"))
+        && text[..label.get_match().start()]
+            .chars()
+            .next_back()
+            .is_none_or(|c| c.is_whitespace() || c == '(')
+        && !found.contains(['=', '&', '?'])
+        && (found
+            .strip_prefix('/')
+            .is_some_and(|path| path.contains('/') || !mixes_letters_and_digits(path))
+            || matches!(found.as_bytes(), [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic()))
 }
 
 /// Whether `found`, the text of `value`, is a secret behind `label`. `rest` follows it.

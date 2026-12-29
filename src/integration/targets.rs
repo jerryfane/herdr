@@ -19,7 +19,7 @@ use super::config_edit::{
     ensure_hooks_object, ensure_simple_command_hook, hooks_object_if_present,
     remove_direct_hook_commands, remove_flat_command_hook, remove_hermes_plugin_enabled,
     remove_hook_commands, remove_kimi_config_block, remove_simple_command_hook,
-    session_hook_scripts,
+    session_hook_scripts, SESSION_START_ACTIONS,
 };
 use super::config_file::{check_config_targets, write_config};
 use super::env::{
@@ -213,12 +213,13 @@ pub(crate) fn install_codex() -> io::Result<CodexInstallPaths> {
         remove_hook_commands(hooks, "SessionStart", script, Some("session"))?;
     }
     remove_hook_commands(hooks, "PermissionRequest", &hook_path, Some("blocked"))?;
-    remove_hook_commands(hooks, "SessionStart", &hook_path, Some("idle"))?;
+    for action in SESSION_START_ACTIONS {
+        remove_hook_commands(hooks, "SessionStart", &hook_path, Some(action))?;
+    }
     remove_hook_commands(hooks, "UserPromptSubmit", &hook_path, Some("working"))?;
     remove_hook_commands(hooks, "PreToolUse", &hook_path, Some("working"))?;
     remove_hook_commands(hooks, "Stop", &hook_path, Some("idle"))?;
     remove_hook_commands(hooks, "Interrupt", &hook_path, Some("idle"))?;
-    remove_hook_commands(hooks, "SessionStart", &hook_path, Some("session"))?;
     ensure_codex_session_hook(hooks, &hook_path)?;
     remove_legacy_bash_hook_file(&hook_path)?;
 
@@ -657,9 +658,10 @@ pub(crate) fn uninstall_codex() -> io::Result<CodexUninstallResult> {
             "codex hooks file",
             "codex hooks file hooks",
         )? {
-            updated_hooks |= remove_hook_commands(hooks, "SessionStart", &hook_path, Some("idle"))?;
-            updated_hooks |=
-                remove_hook_commands(hooks, "SessionStart", &hook_path, Some("session"))?;
+            for action in SESSION_START_ACTIONS {
+                updated_hooks |=
+                    remove_hook_commands(hooks, "SessionStart", &hook_path, Some(action))?;
+            }
             updated_hooks |=
                 remove_hook_commands(hooks, "UserPromptSubmit", &hook_path, Some("working"))?;
             updated_hooks |=

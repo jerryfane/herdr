@@ -4877,6 +4877,9 @@ impl CiPoller {
             // Only a finished slot was scheduled for its extra poll. A
             // settling read can run earlier, while this timer is ticking.
             if slot.finished && matches!(ended.timer, ChecksTimer::Opened(_)) {
+                // A failed metadata read or a lost budget reservation must leave
+                // the slot eligible for the ordinary retry path.
+                slot.finished = false;
                 pr.catch_up_spent = true;
                 ended.timer = ChecksTimer::Elapsed;
             }
@@ -4934,6 +4937,17 @@ impl CiPoller {
                                     prev_sha.is_some_and(|old| old != new_sha)
                                 });
                                 let reopened = prev_closed && !meta.is_closed_or_merged();
+                                // A new mention alone must not move the extra poll.
+                                // A change on GitHub starts real grace instead.
+                                if slot.force_meta_refresh
+                                    && pr
+                                        .pr_meta
+                                        .data
+                                        .as_ref()
+                                        .is_some_and(|old| old.updated_ms != meta.updated_ms)
+                                {
+                                    pr.checks_ended = None;
+                                }
                                 if head_moved {
                                     // Commit SHA moved: immediately invalidate old endpoint
                                     // caches, combined rollup, confirmation timestamps, and
@@ -7594,6 +7608,108 @@ mod tests {
             }
             assert_eq!(calls.load(Ordering::SeqCst), settled_calls);
         }
+    }
+
+    #[test]
+    fn late_checks_after_a_new_mention_get_grace_only_for_a_changed_pr() {
+        for mention in [50, 60] {
+            for changed in [true, false] {
+                let (poller, clock, calls) = old_failure_with_late_checks(changed, false);
+                let mut mentions = pr_mentions(1);
+                let read = |mentions| {
+                    poller.select_and_build(mentions, Some(0), clock.unix_ms())[0].status
+                };
+                assert_eq!(read(mentions.clone()), TranscriptCiCheckStatus::Failed);
+                clock.advance(Duration::from_secs(mention));
+                mentions[0].updated_ms = clock.unix_ms();
+                assert_eq!(read(mentions.clone()), TranscriptCiCheckStatus::Failed);
+                clock.advance(Duration::from_secs(10));
+                assert_eq!(read(mentions.clone()), TranscriptCiCheckStatus::Failed);
+                let settled = calls.load(Ordering::SeqCst);
+                clock.advance(Duration::from_secs(30));
+                if changed {
+                    assert_eq!(read(mentions.clone()), TranscriptCiCheckStatus::Running);
+                    clock.advance(Duration::from_secs(30));
+                    assert_eq!(read(mentions), TranscriptCiCheckStatus::Passed);
+                } else {
+                    assert_eq!(read(mentions), TranscriptCiCheckStatus::Failed);
+                    assert_eq!(calls.load(Ordering::SeqCst), settled);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn catch_up_retries_after_metadata_or_budget_failure() {
+        for budget in [false, true] {
+            let (poller, clock, _) = old_failure_with_late_checks(false, !budget);
+            let read =
+                || poller.select_and_build(pr_mentions(1), Some(0), clock.unix_ms())[0].status;
+            assert_eq!(read(), TranscriptCiCheckStatus::Failed);
+            clock.advance(LATE_CHECK_GRACE);
+            if budget {
+                // Another worker used the last reservation after dispatch.
+                let key = pr_mentions(1).remove(0).key;
+                let snapshot = {
+                    let mut state = lock(&poller.state);
+                    state.budget.paid_tokens = 0.0;
+                    state.budget.last_refill = Some(clock.now());
+                    state.slots[&key].clone()
+                };
+                poller.fetch(&key, snapshot);
+            } else {
+                assert_eq!(read(), TranscriptCiCheckStatus::Failed);
+            }
+            clock.advance(Duration::from_secs(30));
+            assert_eq!(read(), TranscriptCiCheckStatus::Running);
+            clock.advance(Duration::from_secs(30));
+            assert_eq!(read(), TranscriptCiCheckStatus::Passed);
+        }
+    }
+
+    fn old_failure_with_late_checks(
+        changed: bool,
+        offline: bool,
+    ) -> (Arc<CiPoller>, Arc<FakeClock>, Arc<AtomicUsize>) {
+        const START: u64 = 1_765_000_000_000;
+        let clock = FakeClock::new(START);
+        let github = clock.clone();
+        let (client, calls, _, _) = MockGitHub::build(move |path, _, _| {
+            let now = github.unix_ms();
+            let elapsed = (now - START) / 1000;
+            let mut response = if path.ends_with("/pulls/1") {
+                if offline && elapsed == 60 {
+                    return Err(HttpError::Transient("offline".into()));
+                }
+                let mut pr = pr_body("Open PR", "open", false, "aaaa1111");
+                pr["updated_at"] = json!(if changed && elapsed >= 48 {
+                    "2025-12-06T05:47:28Z"
+                } else {
+                    "2025-12-06T05:30:00Z"
+                });
+                ok_json("\"p\"", 4900, pr)
+            } else if path.ends_with("/status") {
+                ok_json("\"s\"", 4900, json!({"state": "success", "statuses": []}))
+            } else {
+                let run = match elapsed {
+                    0..75 => {
+                        json!({"id": 1, "name": "ci", "status": "completed", "conclusion": "failure", "completed_at": "2025-12-06T05:36:40Z"})
+                    }
+                    75..110 => json!({"id": 2, "name": "ci", "status": "in_progress"}),
+                    _ => {
+                        json!({"id": 2, "name": "ci", "status": "completed", "conclusion": "success", "completed_at": "2025-12-06T05:48:30Z"})
+                    }
+                };
+                ok_json("\"c\"", 4900, json!({"check_runs": [run]}))
+            }?;
+            response.date_ms = Some(now);
+            Ok(response)
+        });
+        (
+            Arc::new(CiPoller::new(client, clock.clone(), false)),
+            clock,
+            calls,
+        )
     }
 
     #[test]

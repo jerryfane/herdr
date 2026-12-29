@@ -339,6 +339,6 @@ fn note(marker: &str, scripts: &[PathBuf]) -> io::Result<String> {
     Ok(format!("{marker}{}\n", serde_json::to_string(scripts)?))
 }
 
-fn is_same_file(a: &Path, b: &Path) -> bool {
+pub(super) fn is_same_file(a: &Path, b: &Path) -> bool {
     matches!((fs::canonicalize(a), fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
 }
