@@ -6555,6 +6555,7 @@ fn headless_scheduled_tasks_expire_agent_metadata() {
             compacting: None,
             stop_reason: None,
             provider_wait: None,
+            heartbeat: false,
         })
     );
     assert!(
@@ -8286,6 +8287,7 @@ fn api_report_agent_stores_valid_resume_argv_and_rejects_invalid() {
             stop_reason: None,
             provider_wait: None,
             provider_reset_unix_ms: None,
+            heartbeat: false,
         })
     };
 
@@ -8475,6 +8477,7 @@ fn completion_guard_api_startup_blocker_respects_suppression() {
                 stop_reason: None,
                 provider_wait: None,
                 provider_reset_unix_ms: None,
+                heartbeat: false,
             }),
         );
     }
@@ -8561,6 +8564,7 @@ fn completion_guard_api_session_replacement_does_not_notify_finished() {
                 stop_reason: None,
                 provider_wait: None,
                 provider_reset_unix_ms: None,
+                heartbeat: false,
             };
             completion_guard_api_report(&mut server, Method::PaneReportAgent(report.clone()));
             let terminal = &server.app.state.terminals[&terminal_id];
@@ -8761,6 +8765,7 @@ fn stale_api_agent_report_does_not_forward_done_sound() {
                 stop_reason: None,
                 provider_wait: None,
                 provider_reset_unix_ms: None,
+                heartbeat: false,
             }),
         },
         respond_to,

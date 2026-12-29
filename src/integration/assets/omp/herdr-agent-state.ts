@@ -144,6 +144,10 @@ const statusResendMs = parseDurationEnv("HERDR_OMP_STATUS_RESEND_MS", 10_000);
 const retryableErrorPattern =
   /overloaded|provider.?returned.?error|rate.?limit|too many requests|429|500|502|503|504|service.?unavailable|server.?error|internal.?error|network.?error|connection.?error|connection.?refused|connection.?lost|websocket.?closed|websocket.?error|other side closed|fetch failed|upstream.?connect|reset before headers|socket hang up|ended without|http2 request did not get a response|timed? out|timeout|terminated|retry delay/i;
 let reportSeq = Date.now() * 1000;
+// The server marks the report stale after three missed one-minute pulses.
+// A pulse never sends a state or advances a turn.
+const heartbeatMs = Math.min(parseDurationEnv("HERDR_OMP_HEARTBEAT_MS", 60_000), 60_000);
+let stateSeq: number | undefined;
 let currentAgentSessionId: string | undefined;
 let currentAgentSessionPath: string | undefined;
 let currentAgentSessionCursor: string | undefined;
@@ -353,6 +357,7 @@ function stateRequest(
   usageWait?: UsageWait,
 ): unknown {
   reportedBackgroundJobs = runningBackgroundJobs(jobContext);
+  stateSeq = nextReportSeq();
   return {
     id: `${source}:${Date.now()}:${Math.random().toString(36).slice(2)}`,
     method: "pane.report_agent",
@@ -362,7 +367,8 @@ function stateRequest(
       agent: "omp",
       state,
       message,
-      seq: nextReportSeq(),
+      seq: stateSeq,
+      ...(heartbeatMs > 0 ? { heartbeat: true } : {}),
       ...(reportedBackgroundJobs === undefined ? {} : { background_jobs: reportedBackgroundJobs }),
       ...(compacting === undefined ? {} : { compacting }),
       ...(stopReason === undefined ? {} : { stop_reason: stopReason }),
@@ -507,6 +513,21 @@ export default function (pi) {
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
   let resendTimer: ReturnType<typeof setTimeout> | undefined;
   let rootSession = false;
+  let heartbeat: NodeJS.Timeout | undefined;
+
+  function reportHeartbeat() {
+    // Don't build a backlog or delay recovery when the server is down.
+    if (stateSeq === undefined || outboxDraining || resendTimer) {
+      return;
+    }
+    const seq = nextReportSeq();
+    void sendRequest({
+      id: `${source}:heartbeat:${seq}`,
+      method: "pane.report_agent_heartbeat",
+      params: { pane_id: paneId, source, agent: "omp", state_seq: stateSeq, seq },
+    });
+  }
+
   // The assistant's last words since the last reported prompt.
   let lastAssistantText: string | undefined;
   let jobRefresh: ReturnType<typeof setInterval> | undefined;
@@ -674,6 +695,10 @@ export default function (pi) {
     // Herdr accepts the control socket only after the session report named
     // this process; the request queue keeps that order.
     void reportControl(pi);
+    if (!heartbeat && heartbeatMs > 0) {
+      heartbeat = setInterval(reportHeartbeat, heartbeatMs);
+      heartbeat.unref?.();
+    }
     if (firstActivation) {
       // Ask omp to signal its socket again in case it did before we listened.
       pi.events?.emit?.("topics:control:request");
@@ -956,6 +981,10 @@ export default function (pi) {
       }
       clearPendingTimers();
       onStatusLost = undefined;
+      if (heartbeat) {
+        clearInterval(heartbeat);
+        heartbeat = undefined;
+      }
       clearTimer(resendTimer);
       resendTimer = undefined;
       compacting = undefined;

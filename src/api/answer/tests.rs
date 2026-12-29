@@ -224,6 +224,7 @@ fn harness(questions: Value) -> Harness {
         }),
         agent_incarnation: None,
         last_completed_turn: None,
+        state_stale: None,
         turn: None,
         turn_epoch: None,
         workspace_id: "w1".into(),

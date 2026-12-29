@@ -1225,6 +1225,7 @@ mod tests {
             tokens: HashMap::new(),
             agent_session: None,
             last_completed_turn: None,
+            state_stale: None,
             turn: None,
             turn_epoch: None,
             scroll,

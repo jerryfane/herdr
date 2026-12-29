@@ -117,7 +117,7 @@ Raw socket method names use dot notation:
 | Workspace | `workspace.create`, `workspace.list`, `workspace.get`, `workspace.focus`, `workspace.rename`, `workspace.move`, `workspace.move_block`, `workspace.report_metadata`, `workspace.close` |
 | Worktree | `worktree.list`, `worktree.create`, `worktree.open`, `worktree.remove` |
 | Tab | `tab.create`, `tab.list`, `tab.get`, `tab.focus`, `tab.rename`, `tab.move`, `tab.close` |
-| Pane | `pane.split`, `pane.swap`, `pane.move`, `pane.zoom`, `pane.layout`, `pane.process_info`, `pane.neighbor`, `pane.edges`, `pane.focus_direction`, `pane.resize`, `pane.list`, `pane.current`, `pane.get`, `pane.rename`, `pane.send_text`, `pane.send_keys`, `pane.send_input`, `pane.read`, `pane.report_agent`, `pane.report_agent_session`, `pane.report_metadata`, `pane.clear_agent_authority`, `pane.release_agent`, `pane.close`, `pane.wait_for_output`, `pane.hibernate`, `pane.wake`, `pane.set_hibernate_pin` |
+| Pane | `pane.split`, `pane.swap`, `pane.move`, `pane.zoom`, `pane.layout`, `pane.process_info`, `pane.neighbor`, `pane.edges`, `pane.focus_direction`, `pane.resize`, `pane.list`, `pane.current`, `pane.get`, `pane.rename`, `pane.send_text`, `pane.send_keys`, `pane.send_input`, `pane.read`, `pane.report_agent`, `pane.report_agent_heartbeat`, `pane.report_agent_session`, `pane.report_metadata`, `pane.clear_agent_authority`, `pane.release_agent`, `pane.close`, `pane.wait_for_output`, `pane.hibernate`, `pane.wake`, `pane.set_hibernate_pin` |
 | Popup | `popup.close` |
 | Layout | `layout.export`, `layout.apply`, `layout.set_split_ratio` |
 | Agent | `agent.list`, `agent.get`, `agent.read`, `agent.transcript`, `agent.transcript.image`, `agent.explain`, `agent.send_keys`, `agent.prompt`, `agent.wait`, `agent.rename`, `agent.avatar.set`, `agent.avatar.get`, `agent.groups.get`, `agent.groups.set`, `agent.focus`, `agent.start`, `agent.transfer_session`, `agent.view.set`, `agent.view.clear` |
@@ -929,6 +929,14 @@ the time, `provider_reset_unix_ms`. The same responses and event carry both
 fields. No answer ends the wait: the run goes on by itself after the reset. The
 next accepted report without the fields clears them. Of the official
 integrations, only omp reports it.
+
+When omp reports `heartbeat: true` and a `seq`, it sends
+`pane.report_agent_heartbeat` every minute with `pane_id`, `source`, `agent`,
+the report's `state_seq` and an increasing `seq`. After three minutes without
+a matching heartbeat or new report, `agent.get`, `agent.list`, `pane.get` and
+`pane.list` show `state_stale: true`. The last status, turn and provider wait
+stay intact. A fresh heartbeat sets the flag back to `false` without sending
+a status event. The field is absent for older reporters and hibernated panes.
 
 Session-only official integrations report native session references with `pane.report_agent_session`. State-reporting integrations can still include native session references in `pane.report_agent`. State-independent session reports do not affect waits, notifications, or rollups.
 

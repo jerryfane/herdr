@@ -260,6 +260,7 @@ fn an_agent_running_background_jobs_refuses_to_hibernate() {
                 stop_reason: None,
                 provider_wait: None,
                 provider_reset_unix_ms: None,
+                heartbeat: false,
             }),
         }))
         .expect("pane.report_agent response");

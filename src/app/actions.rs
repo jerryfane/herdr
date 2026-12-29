@@ -1611,6 +1611,7 @@ impl AppState {
                 compacting,
                 stop_reason,
                 provider_wait,
+                heartbeat,
             } => {
                 let native_state_only =
                     crate::agent_resume::is_reserved_native_state_source(&source, &agent_label);
@@ -1629,6 +1630,7 @@ impl AppState {
                             message,
                             stop_reason,
                             provider_wait,
+                            (heartbeat && reports_omp_runtime).then(current_unix_ms),
                             session_ref,
                             seq,
                             Instant::now(),
@@ -3798,6 +3800,7 @@ mod tests {
                 compacting: None,
                 stop_reason: None,
                 provider_wait: None,
+                heartbeat: false,
             });
             if seq == 2 {
                 assert!(!app.workspaces[1].panes[&pane_id].seen);
@@ -4190,6 +4193,7 @@ mod tests {
             compacting: None,
             stop_reason: None,
             provider_wait: None,
+            heartbeat: false,
         });
         state.handle_app_event(AppEvent::AgentResumeReported {
             pane_id,
@@ -4314,6 +4318,7 @@ mod tests {
                 compacting: None,
                 stop_reason: None,
                 provider_wait: None,
+                heartbeat: false,
             });
             assert_eq!(state.terminals[&terminal_id].reported_background_jobs, jobs);
 
@@ -4364,6 +4369,7 @@ mod tests {
             compacting: None,
             stop_reason: None,
             provider_wait: None,
+            heartbeat: false,
         });
 
         assert!(state.terminals[&terminal_id].reported_resume().is_none());
@@ -4476,6 +4482,7 @@ mod tests {
             compacting: None,
             stop_reason: None,
             provider_wait: None,
+            heartbeat: false,
         });
         assert!(!state.terminals[&terminal_id].self_reported_agent_active());
 
@@ -4511,6 +4518,7 @@ mod tests {
             compacting: None,
             stop_reason: None,
             provider_wait: None,
+            heartbeat: false,
         });
 
         let toast = state.toast.as_ref().unwrap();
@@ -4556,6 +4564,7 @@ mod tests {
             compacting: None,
             stop_reason: None,
             provider_wait: None,
+            heartbeat: false,
         });
         state.handle_app_event(AppEvent::StateChanged {
             runtime_epoch: None,
@@ -4612,6 +4621,7 @@ mod tests {
             compacting: None,
             stop_reason: None,
             provider_wait: None,
+            heartbeat: false,
         });
         let terminal = state.terminals.get(&terminal_id).unwrap();
         assert_eq!(terminal.state, AgentState::Working);
@@ -4730,6 +4740,7 @@ mod tests {
             compacting: None,
             stop_reason: None,
             provider_wait: None,
+            heartbeat: false,
         });
 
         let terminal = state.terminals.get(&terminal_id).unwrap();
@@ -4760,6 +4771,7 @@ mod tests {
             compacting: None,
             stop_reason: None,
             provider_wait: None,
+            heartbeat: false,
         });
         assert_eq!(first_updates.len(), 1);
         state.session_dirty = false;
@@ -4778,6 +4790,7 @@ mod tests {
             compacting: None,
             stop_reason: None,
             provider_wait: None,
+            heartbeat: false,
         });
 
         assert!(second_updates.is_empty());

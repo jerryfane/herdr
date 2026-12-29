@@ -1593,6 +1593,7 @@ mod tests {
             agent_session: None,
             agent_incarnation: None,
             last_completed_turn: None,
+            state_stale: None,
             turn: Some(1),
             turn_epoch: Some(9),
             workspace_id: "ws_1".into(),

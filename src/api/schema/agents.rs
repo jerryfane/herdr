@@ -653,6 +653,10 @@ pub struct AgentInfo {
     pub agent_incarnation: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_completed_turn: Option<super::panes::LastCompletedTurn>,
+    /// The reporter missed three one-minute heartbeats. Status and turn
+    /// information are last known, not current. Absent for unmonitored agents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_stale: Option<bool>,
     /// Advisory hint only; use `pane.turns` replay as the completeness authority.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn: Option<u64>,

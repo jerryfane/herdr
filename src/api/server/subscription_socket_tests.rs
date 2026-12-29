@@ -242,6 +242,7 @@ fn reply_to_probe(request: ApiRequestMessage) {
                 tokens: Default::default(),
                 agent_session: None,
                 last_completed_turn: None,
+                state_stale: None,
                 turn: None,
                 turn_epoch: None,
                 scroll: None,

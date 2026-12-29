@@ -1234,6 +1234,7 @@ impl App {
             state_labels: presentation.state_labels,
             tokens: terminal.metadata_tokens.values(),
             agent_session: terminal_agent_session_info(terminal),
+            state_stale: terminal.state_stale(crate::app::actions::current_unix_ms),
             last_completed_turn: terminal.last_completed_turn().map(|record| {
                 crate::api::schema::LastCompletedTurn {
                     turn_origin: record.turn_origin,
