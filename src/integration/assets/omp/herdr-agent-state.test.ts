@@ -1,6 +1,6 @@
 // Beside the shared `../herdr-agent-state.test.ts` on purpose: Bun 1.3 caches a
 // test file over 50 KB and then breaks the named pipe tests in it.
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
@@ -137,6 +137,33 @@ async function waitFor(predicate: () => boolean): Promise<void> {
 }
 
 const states = (reports: Report[]) => reports.map(({ params }) => params.state);
+
+test("ticks during a slow report deliver one pulse before the next turn", async () => {
+  process.env.HERDR_OMP_HEARTBEAT_MS = "60000";
+  const emit = await installExtension();
+  const context = agentContext(true);
+  // Fire the actual timer callback before the socket can acknowledge the
+  // first report. No real-time race between the heartbeat and the reply.
+  const intervals = spyOn(globalThis, "setInterval");
+  try {
+    emit("session_start", {}, context);
+    const tick = intervals.mock.calls.find(([, ms]) => ms === 60_000)?.[0];
+    if (typeof tick !== "function") throw new Error("Missing reporter timer");
+    for (let i = 0; i < 3; i++) void tick();
+    emit("agent_start", {}, agentContext(false));
+    await waitFor(() => taken.at(-1)?.params.state === "working");
+    expect(taken.map((r) => r.method)).toEqual([
+      "pane.report_agent",
+      "pane.report_agent_heartbeat",
+      "pane.report_agent",
+    ]);
+    expect(taken[1].params.state_seq).toBe(taken[0].params.seq);
+    expect(states(taken)).toEqual(["idle", undefined, "working"]);
+  } finally {
+    intervals.mockRestore();
+    emit("session_shutdown", {}, context);
+  }
+});
 
 test("an idle reporter pulses for its current state without replaying it", async () => {
   process.env.HERDR_OMP_HEARTBEAT_MS = "20";
