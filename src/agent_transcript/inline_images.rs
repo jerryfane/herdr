@@ -779,7 +779,7 @@ impl Blocks {
     ) -> usize {
         let missing = &mut self.missing_through[open.slot()];
         if *missing < search.len() {
-            if let Some(len) = open.end(&search[start..]) {
+            if let Some(len) = open.end(&search[start..], block_end - start) {
                 self.html_text_end = start + len;
                 return self.html_text_end.min(block_end);
             }
@@ -837,6 +837,11 @@ impl Blocks {
             return (!include_links).then_some(i + len);
         }
         let Some(len) = html_tag_len(rest) else {
+            // In an HTML block a browser also accepts adjacent quoted attributes.
+            // Outside one, comparison text like `i <img width` is not a tag.
+            if in_html && !include_links && is_img_tag_start(rest) {
+                return None;
+            }
             return Some(i + 1);
         };
         let name_end = 1 + rest[1..len]
@@ -910,7 +915,7 @@ impl HtmlText {
         }
     }
 
-    fn end(&self, bytes: &[u8]) -> Option<usize> {
+    fn end(&self, bytes: &[u8], block_end: usize) -> Option<usize> {
         let delimited = |end: &[u8]| find_subslice(bytes, end).map(|pos| pos + end.len());
         match self {
             Self::Comment => delimited(b"-->"),
@@ -918,6 +923,7 @@ impl HtmlText {
             Self::Cdata => delimited(b"]]>"),
             Self::Element(index) => {
                 let name = RAW_TEXT_TAGS[*index];
+                let mut examples = CodeExamples::default();
                 let mut offset = 0;
                 while let Some(pos) = find_subslice(&bytes[offset..], b"</") {
                     offset += pos + 2;
@@ -928,6 +934,12 @@ impl HtmlText {
                             || matches!(rest[name.len()], b'>' | b'/'))
                     {
                         if let Some(end) = tag_end(rest, name.len()) {
+                            let start = offset - 2;
+                            if start >= block_end
+                                && examples.contains(&bytes[block_end..], start - block_end)
+                            {
+                                continue;
+                            }
                             return Some(offset + end);
                         }
                     }
@@ -935,6 +947,53 @@ impl HtmlText {
                 None
             }
         }
+    }
+}
+
+/// Look ahead only when a possible raw-text terminator is in a later block.
+/// A closing tag shown in code cannot turn intervening prose into raw HTML.
+/// Candidates arrive in order, so scan each block once.
+#[derive(Default)]
+struct CodeExamples {
+    blocks: Blocks,
+    end: usize,
+    pos: usize,
+    code_end: usize,
+    missing_ticks: Vec<usize>,
+}
+
+impl CodeExamples {
+    fn contains(&mut self, bytes: &[u8], at: usize) -> bool {
+        while self.end <= at {
+            self.pos = self.end;
+            self.missing_ticks.clear();
+            match self.blocks.enter(bytes, self.pos, &mut self.end) {
+                BlockKind::NoText => self.code_end = self.end,
+                BlockKind::Html => self.pos = self.end,
+                BlockKind::Markdown => {}
+            }
+        }
+        if at < self.code_end {
+            return true;
+        }
+        while self.pos < at {
+            if bytes[self.pos] != b'`' || is_escaped(bytes, self.pos) {
+                self.pos += 1;
+                continue;
+            }
+            let run = count_byte_run(bytes, self.pos, b'`');
+            self.pos += run;
+            if self.missing_ticks.contains(&run) {
+                continue;
+            }
+            if let Some(end) = find_closing_backtick_run(&bytes[..self.end], self.pos, run) {
+                self.pos = end;
+                self.code_end = end;
+            } else {
+                self.missing_ticks.push(run);
+            }
+        }
+        at < self.code_end
     }
 }
 
@@ -1173,6 +1232,7 @@ enum HtmlBlock {
     ToEnd {
         ends: &'static [&'static [u8]],
         ended: bool,
+        stop_at_blank: bool,
     },
 }
 
@@ -1185,8 +1245,18 @@ impl HtmlBlock {
             return None;
         }
         if let Some(ends) = Self::ends(text) {
+            // Raw text continues past a blank line only up to a real closing
+            // tag. Let skip_raw_text distinguish that from an example in code.
+            let stop_at_blank = Self::RAW_TAGS[1..].iter().any(|tag| {
+                text.get(..tag.len())
+                    .is_some_and(|s| s.eq_ignore_ascii_case(tag))
+            }) && html_tag_len(text).is_some();
             let ended = contains_any(text, ends);
-            return Some(Self::ToEnd { ends, ended });
+            return Some(Self::ToEnd {
+                ends,
+                ended,
+                stop_at_blank,
+            });
         }
         // Type 7 excludes these opening names even with an immediate
         // `/>` (the spelling that does not already match type 1).
@@ -1235,7 +1305,11 @@ impl HtmlBlock {
         match self {
             Self::ToBlankLine => !text.is_empty(),
             Self::ToEnd { ended: true, .. } => false,
-            Self::ToEnd { ends, ended } => {
+            Self::ToEnd {
+                stop_at_blank: true,
+                ..
+            } if text.is_empty() => false,
+            Self::ToEnd { ends, ended, .. } => {
                 *ended = contains_any(text, ends);
                 true
             }
@@ -1965,6 +2039,43 @@ Must ignore everything below:
     }
 
     #[test]
+    fn raw_tag_examples_do_not_hide_earlier_pictures() {
+        for tag in ["title", "script", "textarea", "style"] {
+            for example in [
+                format!("Use `<{tag}>foo</{tag}>`."),
+                format!("```html\n<{tag}>foo</{tag}>\n```"),
+                format!("    <{tag}>foo</{tag}>"),
+            ] {
+                let text = format!("<{tag}> is set here.\n\n![plot](/tmp/plot.png)\n\n{example}");
+                assert_eq!(
+                    extract_local_image_paths(&text),
+                    [PathBuf::from("/tmp/plot.png")],
+                    "{text}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn adjacent_image_attributes_are_allowed_only_in_html_blocks() {
+        for tag in [
+            r#"<img src="/tmp/a.png"alt="x">"#,
+            "<IMG alt='x'src='/tmp/a.png'>",
+        ] {
+            let block = format!("<div>{tag}</div>");
+            assert_eq!(
+                extract_local_image_paths(&block),
+                [PathBuf::from("/tmp/a.png")]
+            );
+            let prose = format!("Example {tag} then ![next](/tmp/b.png)");
+            assert_eq!(
+                extract_local_image_paths(&prose),
+                [PathBuf::from("/tmp/b.png")]
+            );
+        }
+    }
+
+    #[test]
     fn only_image_elements_in_html_reference_pictures() {
         for hidden in [
             "<script>const s = `<img src='/tmp/no.png'>`;</SCRIPT >",
@@ -1976,6 +2087,7 @@ Must ignore everything below:
             "<a href='#' title=\"<img src='/tmp/no.png'>\">link</a>",
             "<div>\n<!--\n\n<img src='/tmp/no.png'>\n-->",
             "<div>\n<script>\n\n<img src='/tmp/no.png'>\n</script>",
+            "<script>\n\n`</script>`\n\n<img src='/tmp/no.png'>\n</script>",
         ] {
             let reply = format!("{hidden}<pre><img src='/tmp/yes.png'></pre>");
             assert_eq!(
@@ -2010,6 +2122,8 @@ Must ignore everything below:
             "<!--> <img src=\"/tmp/a.png\"> <!-- end -->",
             // An HTML block has no Markdown in it and ends a paragraph.
             "<div>\n```\n</div>\n\n![shot](/tmp/a.png)",
+            "<script>let n = 0;</script>\n![shot](/tmp/a.png)",
+            "<style>\nbody {}\n</style>\n![shot](/tmp/a.png)",
             "Press the ` key\n<div><img src=\"/tmp/a.png\"></div>\nPress ` again",
             "<pre>\n\n    <img src=\"/tmp/a.png\">\n</pre>",
             "<div>\rtext\r \t\r![shot](/tmp/a.png)",
