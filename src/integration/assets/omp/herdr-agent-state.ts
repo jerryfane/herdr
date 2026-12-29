@@ -2,7 +2,7 @@
 // managed by herdr; reinstalling or updating the integration overwrites this file.
 // add custom hooks/plugins beside this file instead of editing it.
 // HERDR_INTEGRATION_ID=omp
-// HERDR_INTEGRATION_VERSION=22
+// HERDR_INTEGRATION_VERSION=23
 // @ts-nocheck
 
 import net from "node:net";
@@ -515,17 +515,21 @@ export default function (pi) {
   let rootSession = false;
   let heartbeat: NodeJS.Timeout | undefined;
 
-  function reportHeartbeat() {
-    // Don't build a backlog or delay recovery when the server is down.
-    if (stateSeq === undefined || outboxDraining || resendTimer) {
+  // The control refresh can be in flight on every tick. Queue behind it,
+  // but keep at most one pulse waiting or in flight if the server is slow.
+  let heartbeatPending = false;
+  async function reportHeartbeat() {
+    if (stateSeq === undefined || heartbeatPending || resendTimer) {
       return;
     }
+    heartbeatPending = true;
     const seq = nextReportSeq();
-    void sendRequest({
+    await sendRequest({
       id: `${source}:heartbeat:${seq}`,
       method: "pane.report_agent_heartbeat",
       params: { pane_id: paneId, source, agent: "omp", state_seq: stateSeq, seq },
     });
+    heartbeatPending = false;
   }
 
   // The assistant's last words since the last reported prompt.

@@ -162,6 +162,10 @@ pub struct ProviderWait {
     pub reset_unix_ms: Option<u64>,
 }
 
+// The one-minute reporter contract is also the cap in omp/herdr-agent-state.ts.
+const REPORTER_HEARTBEAT_MS: u64 = 60_000;
+const MISSED_HEARTBEATS_BEFORE_STALE: u64 = 3;
+
 /// Bound to one accepted state, including while it waits for process detection.
 /// Keep wall time across a live handoff; restoring a snapshot is not a heartbeat.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1596,7 +1600,10 @@ impl TerminalState {
         if self.hibernation.is_some() || !self.live_full_lifecycle_hook_authority() {
             return None;
         }
-        Some(now().saturating_sub(heartbeat.seen_unix_ms) >= 180_000)
+        Some(
+            now().saturating_sub(heartbeat.seen_unix_ms)
+                >= REPORTER_HEARTBEAT_MS * MISSED_HEARTBEATS_BEFORE_STALE,
+        )
     }
 
     pub(crate) fn report_heartbeat(

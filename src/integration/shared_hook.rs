@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use super::config_edit::session_hook_scripts;
+use super::config_edit::{session_hook_scripts, SESSION_START_ACTIONS};
 use super::file_ops::{make_executable, remove_file_if_exists, remove_legacy_bash_hook_file};
 use super::types::ScriptRemoval;
 
@@ -73,19 +73,38 @@ pub(crate) fn write_session_hook(
 
 /// The hook that runs again once the one at `hook_path`, installed for the
 /// config home `dir`, is uninstalled: the last installed one that still exists
-/// and whose home still uses the same `config_file`.
+/// and whose home still uses the same `config_file`. Comes with the action to
+/// run it with.
 pub(crate) fn hook_to_hand_back(
     dir: &Path,
     hook_path: &Path,
     config_file: &str,
-) -> Option<PathBuf> {
-    other_hooks(hook_path).into_iter().find(|script| {
+) -> Option<(PathBuf, &'static str)> {
+    let script = other_hooks(hook_path).into_iter().find(|script| {
         script.is_file()
             && home_of(script, dir, hook_path).is_some_and(|home| {
                 !is_same_file(home, dir)
                     && is_same_file(&home.join(config_file), &dir.join(config_file))
             })
-    })
+    })?;
+    let action = session_start_action(&script);
+    Some((script, action))
+}
+
+/// The action that `script` accepts when a session starts. Scripts from before
+/// session reporting exit at once for `session`. Their version does not tell:
+/// version 5 exists with and without it. So read the check in the script, a
+/// line like `working|idle|blocked|release) ;;`.
+fn session_start_action(script: &Path) -> &'static str {
+    let content = fs::read_to_string(script).unwrap_or_default();
+    let accepted = content
+        .lines()
+        .find_map(|line| line.trim().strip_suffix(") ;;"));
+    SESSION_START_ACTIONS
+        .iter()
+        .copied()
+        .find(|action| accepted.is_some_and(|list| list.split('|').any(|item| item == *action)))
+        .unwrap_or("session")
 }
 
 /// Uninstalls the script at `hook_path` once the hook of the config home `dir`

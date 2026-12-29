@@ -3630,6 +3630,34 @@ mod tests {
     }
 
     #[test]
+    fn pi_heartbeat_requires_an_opted_in_state() {
+        let (mut app, public_pane_id) = app_with_test_workspace();
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.terminal_id_for_pane(0, pane_id).unwrap();
+        let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+        terminal.set_detected_state(Some(Agent::Pi), AgentState::Idle);
+        let path = std::env::current_dir().unwrap().join("pi-pulse.jsonl");
+        terminal.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+            source: "herdr:pi".into(),
+            agent: "pi".into(),
+            session_ref: crate::agent_resume::AgentSessionRef::path(path.display().to_string())
+                .unwrap(),
+        });
+        for (seq, heartbeat) in [(1, true), (2, false)] {
+            let params = serde_json::from_value(serde_json::json!({
+                "pane_id": public_pane_id, "source": "herdr:pi", "agent": "pi",
+                "state": "idle", "seq": seq, "agent_session_path": path, "heartbeat": heartbeat,
+            }))
+            .unwrap();
+            app.handle_pane_report_agent(format!("pi-{seq}"), params);
+            assert_eq!(
+                app.pane_info(0, pane_id).unwrap().state_stale,
+                heartbeat.then_some(false)
+            );
+        }
+    }
+
+    #[test]
     fn pane_report_agent_keeps_only_the_newest_reports_background_job_count() {
         let (mut app, public_pane_id) = app_with_test_workspace();
         let pane_id = app.state.workspaces[0].tabs[0].root_pane;

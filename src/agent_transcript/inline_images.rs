@@ -673,6 +673,13 @@ pub(super) struct Blocks {
     empty_item: bool,
     /// Raw HTML can outlive a blank line that ends a Markdown HTML block.
     html_text_end: usize,
+    /// Where the HTML block that the closer of that raw HTML is in ends.
+    html_block_end: usize,
+    /// Where the last `<script>`, `<style>` or `<textarea>` block started.
+    raw_block_start: Option<usize>,
+    /// Whether all of the lines are inside such a block, where a tag starts no
+    /// HTML block of its own.
+    in_raw_block: bool,
     /// The first line outside the current quotes and list items, found lazily.
     container_end: Option<usize>,
     /// Don't rescan a paragraph or reply for a delimiter known to be absent.
@@ -685,9 +692,11 @@ impl Blocks {
     /// block starts.
     pub(super) fn enter(&mut self, bytes: &[u8], start: usize, end: &mut usize) -> BlockKind {
         // The text up to a confirmed closer is not Markdown. Only resume tag
-        // parsing on the rest of the closing line, then start a fresh block.
+        // parsing on the rest of the closing line and of the HTML block that it
+        // is in, then start a fresh block.
         if start < self.html_text_end {
-            *end = advance_past_newline(bytes, next_line_end(bytes, self.html_text_end));
+            *end = advance_past_newline(bytes, next_line_end(bytes, self.html_text_end))
+                .max(self.html_block_end);
             return BlockKind::Html;
         }
         let line_end = next_line_end(bytes, start);
@@ -734,7 +743,14 @@ impl Blocks {
         if self.fence.is_some() {
             return BlockKind::NoText;
         }
-        let mut html = HtmlBlock::start(line.text);
+        let mut html = if self.in_raw_block {
+            None
+        } else {
+            HtmlBlock::start(line.text)
+        };
+        if html.as_ref().is_some_and(HtmlBlock::is_raw_text) {
+            self.raw_block_start = Some(line_end - line.text.len());
+        }
         let kind = if html.is_some() {
             BlockKind::Html
         } else {
@@ -791,8 +807,9 @@ impl Blocks {
         };
         let missing = &mut self.missing_through[open.slot()];
         if *missing < search.len() {
-            if let Some(len) = open.end(&search[start..], block_end - start, &self.open) {
-                self.html_text_end = start + len;
+            if let Some(closer) = open.end(&search[start..], block_end - start, &self.open) {
+                self.html_text_end = start + closer.end;
+                self.html_block_end = start + closer.html_block_end;
                 return self.html_text_end.min(block_end);
             }
             *missing = search.len();
@@ -868,11 +885,29 @@ impl Blocks {
                 .iter()
                 .position(|tag| name.eq_ignore_ascii_case(tag))
             {
+                let opener = if self.raw_block_start == Some(i) {
+                    if starts_sentence(&rest[len..])
+                        && !starts_with_bare_fence(&search[block_end..])
+                    {
+                        RawOpener::Sentence
+                    } else {
+                        RawOpener::Block
+                    }
+                } else if in_html
+                    && HtmlBlock::RAW_TAGS[1..]
+                        .iter()
+                        .any(|tag| name.eq_ignore_ascii_case(&tag[1..]))
+                {
+                    // A raw element inside another HTML block still owns its text.
+                    RawOpener::Block
+                } else {
+                    RawOpener::Other
+                };
                 return Some(self.skip_raw_text(
                     search,
                     block_end,
                     i + len,
-                    HtmlText::Element(index),
+                    HtmlText::Element(index, opener),
                     in_html,
                 ));
             }
@@ -908,32 +943,77 @@ pub(super) fn html_tag_len(rest: &[u8]) -> Option<usize> {
         .map(|tag| tag.end())
 }
 
+/// Whether the text after a tag looks like prose about that tag, as in
+/// `<script> is set here.`.
+fn starts_sentence(after_tag: &[u8]) -> bool {
+    let text = skip_blanks(after_tag);
+    text.len() < after_tag.len() && !matches!(text.first(), None | Some(b'\r' | b'\n'))
+}
+
+/// A bare fence immediately after the opening paragraph can itself be raw
+/// content. A named example such as ```html after prose is still Markdown.
+fn starts_with_bare_fence(after_block: &[u8]) -> bool {
+    let line = after_block.trim_ascii_start();
+    let line = &line[..next_line_end(line, 0)];
+    opening_fence(line).is_some_and(|(_, len)| skip_blanks(&line[len..]).is_empty())
+}
+
+/// What the opening tag of a raw text element is to the Markdown around it. That
+/// decides which closing tags after its paragraph or HTML block are examples.
+#[derive(Clone, Copy)]
+enum RawOpener {
+    /// It starts a `<script>`, `<style>` or `<textarea>` block. Only a closing
+    /// tag ends that (CommonMark §4.6), so fences in there are raw text.
+    Block,
+    /// The same, but it reads like a sentence. The code after it is code.
+    Sentence,
+    /// Any other. A blank line ends the HTML block around it, if there is one,
+    /// and what follows is Markdown.
+    Other,
+}
+
+impl RawOpener {
+    const COUNT: usize = 3;
+}
+
 enum HtmlText {
     Comment,
     Instruction,
     Cdata,
-    Element(usize),
+    Element(usize, RawOpener),
+}
+
+/// The delimiter that ends an [`HtmlText`].
+struct HtmlCloser {
+    end: usize,
+    /// Where the HTML block that a closing tag in a later block is in ends, or
+    /// just `end`.
+    html_block_end: usize,
 }
 
 impl HtmlText {
-    const COUNT: usize = 3 + RAW_TEXT_TAGS.len();
+    const COUNT: usize = 3 + RAW_TEXT_TAGS.len() * RawOpener::COUNT;
 
     fn slot(&self) -> usize {
         match self {
             Self::Comment => 0,
             Self::Instruction => 1,
             Self::Cdata => 2,
-            Self::Element(index) => 3 + index,
+            Self::Element(index, opener) => 3 + index * RawOpener::COUNT + *opener as usize,
         }
     }
 
-    fn end(&self, bytes: &[u8], block_end: usize, containers: &Containers) -> Option<usize> {
-        let delimited = |end: &[u8]| find_subslice(bytes, end).map(|pos| pos + end.len());
+    fn end(&self, bytes: &[u8], block_end: usize, containers: &Containers) -> Option<HtmlCloser> {
+        let closer = |end| HtmlCloser {
+            end,
+            html_block_end: end,
+        };
+        let delimited = |end: &[u8]| find_subslice(bytes, end).map(|pos| closer(pos + end.len()));
         match self {
             Self::Comment => delimited(b"-->"),
             Self::Instruction => delimited(b"?>"),
             Self::Cdata => delimited(b"]]>"),
-            Self::Element(index) => {
+            Self::Element(index, opener) => {
                 let name = RAW_TEXT_TAGS[*index];
                 let mut examples = None;
                 let later = &bytes[block_end..];
@@ -948,31 +1028,22 @@ impl HtmlText {
                     {
                         if let Some(end) = tag_end(rest, name.len()) {
                             let start = offset - 2;
+                            let mut closer = closer(offset + end);
                             if start >= block_end {
-                                let examples = examples.get_or_insert_with(|| CodeExamples {
-                                    blocks: Blocks {
-                                        open: containers.clone(),
-                                        ..Blocks::default()
-                                    },
-                                    ..CodeExamples::default()
-                                });
+                                let examples = examples
+                                    .get_or_insert_with(|| CodeExamples::new(*opener, containers));
                                 if examples.contains(later, start - block_end) {
-                                    // A lone fence in raw text is not an example.
-                                    // Defer this closer until we know if it pairs.
-                                    if examples.blocks.fence.is_some() {
-                                        examples.fenced_close.get_or_insert(offset + end);
-                                    }
                                     continue;
                                 }
+                                if examples.kind == BlockKind::Html {
+                                    closer.html_block_end = block_end + examples.end;
+                                }
                             }
-                            return Some(offset + end);
+                            return Some(closer);
                         }
                     }
                 }
-                let mut examples = examples?;
-                examples.fenced_close?;
-                examples.contains(later, later.len() - 1);
-                examples.fenced_close
+                None
             }
         }
     }
@@ -981,32 +1052,54 @@ impl HtmlText {
 /// Look ahead only when a possible raw-text terminator is in a later block.
 /// A closing tag shown in code cannot turn intervening prose into raw HTML.
 /// Candidates arrive in order, so scan each block once.
-#[derive(Default)]
 struct CodeExamples {
+    opener: RawOpener,
     blocks: Blocks,
+    /// The kind of the last block and where it ends.
+    kind: BlockKind,
     end: usize,
+    /// How far that block was searched for code spans, and where the last one
+    /// ends.
     pos: usize,
-    code_end: usize,
-    fenced_close: Option<usize>,
+    span_end: usize,
     spans: CodeSpans,
 }
 
 impl CodeExamples {
+    fn new(opener: RawOpener, containers: &Containers) -> Self {
+        Self {
+            opener,
+            blocks: Blocks {
+                open: containers.clone(),
+                in_raw_block: !matches!(opener, RawOpener::Other),
+                ..Blocks::default()
+            },
+            kind: BlockKind::NoText,
+            end: 0,
+            pos: 0,
+            span_end: 0,
+            spans: CodeSpans::default(),
+        }
+    }
+
+    /// Whether the closing tag at `at` is in code.
     fn contains(&mut self, bytes: &[u8], at: usize) -> bool {
         while self.end <= at {
             self.pos = self.end;
             self.spans.reset();
-            match self.blocks.enter(bytes, self.pos, &mut self.end) {
-                BlockKind::NoText => self.code_end = self.end,
-                BlockKind::Html => self.pos = self.end,
-                BlockKind::Markdown => {}
-            }
-            if self.blocks.fence.is_none() {
-                self.fenced_close = None;
-            }
+            self.kind = if matches!(self.opener, RawOpener::Block) {
+                // Raw text has no Markdown blocks. Only a closing tag that is
+                // quoted within its own line is an example.
+                self.end = advance_past_newline(bytes, next_line_end(bytes, self.pos));
+                BlockKind::Markdown
+            } else {
+                self.blocks.enter(bytes, self.pos, &mut self.end)
+            };
         }
-        if at < self.code_end {
-            return true;
+        match self.kind {
+            BlockKind::NoText => return true,
+            BlockKind::Html => return false,
+            BlockKind::Markdown => {}
         }
         while self.pos < at {
             if bytes[self.pos] != b'`' {
@@ -1016,10 +1109,10 @@ impl CodeExamples {
                 .advance(&bytes[..self.end], &mut self.pos)
                 .is_some()
             {
-                self.code_end = self.pos;
+                self.span_end = self.pos;
             }
         }
-        at < self.code_end
+        at < self.span_end
     }
 }
 
@@ -1296,6 +1389,17 @@ impl HtmlBlock {
                 .find(text)
                 .is_some_and(|tag| skip_blanks(&text[tag.end()..]).is_empty()))
         .then_some(Self::ToBlankLine)
+    }
+
+    /// Whether this is a `<script>`, `<style>` or `<textarea>` block.
+    fn is_raw_text(&self) -> bool {
+        matches!(
+            self,
+            Self::ToEnd {
+                stop_at_blank: true,
+                ..
+            }
+        )
     }
 
     fn interrupts_paragraph(text: &[u8]) -> bool {
@@ -2141,6 +2245,67 @@ Must ignore everything below:
     }
 
     #[test]
+    fn lone_fences_in_raw_blocks_do_not_hide_later_pictures() {
+        for reply in [
+            "<textarea>\n\n```\n</textarea>\n\n![p](/tmp/p.png)\n\n```sh\nls\n```\n",
+            "<textarea> note\n\n```\n</textarea>\n\n![p](/tmp/p.png)",
+            "<div>\n<textarea>\n\n```\n</textarea>\n\n![p](/tmp/p.png)",
+            "<script type=\"x\">let a;\n\n~~~\n</script>\n![p](/tmp/p.png)\n\n~~~\nls\n~~~\n",
+            "> - <style>\n>\n>   ```\n>   </style>\n>\n>   ![p](/tmp/p.png)\n>\n>   ```\n>   ls\n>   ```\n",
+            // An opener in prose does not use up the search for a real one.
+            "<textarea> is raw.\n\n<textarea>\n\n```\n</textarea>\n\n![p](/tmp/p.png)\n\n```sh\nls\n```\n",
+        ] {
+            assert_eq!(
+                extract_local_image_paths(reply),
+                [PathBuf::from("/tmp/p.png")],
+                "{reply}"
+            );
+        }
+    }
+
+    #[test]
+    fn unclosed_code_blocks_do_not_hide_earlier_pictures() {
+        for tag in ["title", "iframe", "script"] {
+            let reply = format!(
+                "<{tag}> in prose\n\n![p](/tmp/p.png)\n\n```html\n<{tag}>x</{tag}>\n\n![x](/tmp/no.png)"
+            );
+            assert_eq!(
+                extract_local_image_paths(&reply),
+                [PathBuf::from("/tmp/p.png")],
+                "{reply}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_closers_that_start_an_html_block_hide_the_text_below() {
+        for hidden in [
+            "<title>\n\n</title>\n![x](/tmp/no.png)",
+            "<iframe>\n\n</iframe>\n![x](/tmp/no.png)\n![x](/tmp/no.png)",
+            "> <title>\n>\n> </title>\n> ![x](/tmp/no.png)",
+        ] {
+            let reply = format!("{hidden}\n\n![p](/tmp/p.png)");
+            assert_eq!(
+                extract_local_image_paths(&reply),
+                [PathBuf::from("/tmp/p.png")],
+                "{reply}"
+            );
+        }
+        for shown in [
+            "<title>\n\ntext </title>\n![p](/tmp/p.png)",
+            "<xmp>\n\ntext\n</xmp>\n![p](/tmp/p.png)",
+            "<style>\n\n</style>\n![p](/tmp/p.png)",
+            "<script> is raw.\n\n</script>\n![p](/tmp/p.png)",
+        ] {
+            assert_eq!(
+                extract_local_image_paths(shown),
+                [PathBuf::from("/tmp/p.png")],
+                "{shown}"
+            );
+        }
+    }
+
+    #[test]
     fn escaped_ticks_do_not_hide_picture_links() {
         let reply = r"\` ![p](/tmp/p.png) `![x](/tmp/x.png)`";
         assert_eq!(
@@ -2302,6 +2467,22 @@ Must ignore everything below:
                 format!(
                     "{}</title>\n\n![p](/tmp/p.png)",
                     "> <title>\n\n".repeat(20_000)
+                ),
+                vec![PathBuf::from("/tmp/p.png")],
+            ),
+            (
+                "raw_blocks_with_lone_fences",
+                format!(
+                    "{}![p](/tmp/p.png)",
+                    "<textarea>\n\n```a\n</textarea>\n\n".repeat(6_700)
+                ),
+                vec![PathBuf::from("/tmp/p.png")],
+            ),
+            (
+                "raw_sentences_with_open_comments",
+                format!(
+                    "{}\n![p](/tmp/p.png)",
+                    "<script> x\n\n<!-- </script>\n".repeat(7_500)
                 ),
                 vec![PathBuf::from("/tmp/p.png")],
             ),

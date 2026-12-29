@@ -830,7 +830,8 @@ pub(crate) fn extract_reply_file_mentions(markdown: &str) -> Vec<ExtractedMentio
                 i += 1;
             }
             b'f' | b'F'
-                if is_bare_path_boundary(bytes, i)
+                if !in_html
+                    && is_bare_path_boundary(bytes, i)
                     && markdown[i..].len() > 7
                     && starts_with_ascii_case_insensitive(&markdown[i..], "file://") =>
             {
@@ -841,7 +842,7 @@ pub(crate) fn extract_reply_file_mentions(markdown: &str) -> Vec<ExtractedMentio
                 }
                 i = end.max(i + 1);
             }
-            b'/' if is_bare_path_boundary(bytes, i) => {
+            b'/' if !in_html && is_bare_path_boundary(bytes, i) => {
                 let end = scan_bare_token_end(text.as_bytes(), i);
                 let token = strip_trailing_punctuation(&markdown[i..end]);
                 if let Some(path) = normalize_bare_path(token) {
@@ -2016,6 +2017,22 @@ mod tests {
             "<textarea>\n\n```\n</textarea>\n\n[p](/tmp/p.pdf)",
             "- step\n  - nested\n\n    <script>\n\n    x = \"<img src='/tmp/no.png'>\"\n    </script>\n\n[p](/tmp/p.pdf)",
             r"\` [p](/tmp/p.pdf) `",
+        ] {
+            let mentions = extract_reply_file_mentions(text);
+            let paths: Vec<_> = mentions.iter().map(|m| m.path.as_path()).collect();
+            assert_eq!(paths, [Path::new("/tmp/p.pdf")], "{text}");
+        }
+    }
+
+    #[test]
+    fn raw_closers_decide_which_files_are_visible() {
+        for text in [
+            "<textarea>\n\n```\n</textarea>\n\n[p](/tmp/p.pdf)\n\n```sh\nls /tmp/no.txt\n```\n",
+            "<title> in prose\n\n[p](/tmp/p.pdf)\n\n```html\n<title>x</title>\n/tmp/no.txt",
+            "<title>\n\n</title>\n[no](/tmp/no.txt)\n\n[p](/tmp/p.pdf)",
+            "<iframe>\n\n</iframe>\n[no](/tmp/no.txt)\n\n[p](/tmp/p.pdf)",
+            "<iframe>\n\n</iframe>\n[no](file:///tmp/no.txt)\n<a href='/tmp/p.pdf'>p</a>",
+            "<div>\n/no/example.pdf file:///tmp/no.txt\n</div>\n\nfile:///tmp/p.pdf",
         ] {
             let mentions = extract_reply_file_mentions(text);
             let paths: Vec<_> = mentions.iter().map(|m| m.path.as_path()).collect();

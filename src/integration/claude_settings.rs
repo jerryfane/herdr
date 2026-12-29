@@ -11,7 +11,7 @@ use serde_json::{json as serde_json_value, Map, Value};
 use super::command::hook_command;
 use super::config_edit::{
     ensure_command_hook, ensure_hooks_object, hook_command_variants, hooks_object_if_present,
-    is_matching_command_hook, session_hook_scripts,
+    is_matching_command_hook, session_hook_scripts, session_start_scripts,
 };
 use super::CLAUDE_HOOK_INSTALL_NAME;
 
@@ -64,6 +64,32 @@ const HOOK_REMOVALS: &[HookRemoval] = &[
 ];
 
 pub(crate) fn install(content: &str, settings_path: &Path, hook_path: &Path) -> io::Result<String> {
+    register(content, settings_path, hook_path, "session")
+}
+
+/// Runs the hook of a home that stays again, with the `action` its script
+/// accepts. Settings that already do so keep that home's hooks as they are.
+pub(crate) fn hand_back(
+    content: &str,
+    settings_path: &Path,
+    hook_path: &Path,
+    action: &'static str,
+) -> io::Result<String> {
+    let settings = parse_value(content, settings_path)?;
+    if session_start_scripts(&settings, CLAUDE_HOOK_INSTALL_NAME, action)
+        .any(|script| script == hook_path)
+    {
+        return Ok(content.to_string());
+    }
+    register(content, settings_path, hook_path, action)
+}
+
+fn register(
+    content: &str,
+    settings_path: &Path,
+    hook_path: &Path,
+    action: &str,
+) -> io::Result<String> {
     let original = parse_value(content, settings_path)?;
     let mut desired = original.clone();
     let hooks = ensure_hooks_object(
@@ -72,12 +98,12 @@ pub(crate) fn install(content: &str, settings_path: &Path, hook_path: &Path) -> 
         "claude settings",
         "claude settings hooks",
     )?;
-    let canonical = canonical_hook_value(hook_path);
+    let canonical = canonical_hook_value(hook_path, action);
     apply_value_removals(hooks, hook_path, Some(&canonical))?;
     ensure_command_hook(
         hooks,
         "SessionStart",
-        hook_command(hook_path, Some("session")),
+        hook_command(hook_path, Some(action)),
         10,
         Some(SESSION_START_MATCHER),
     )?;
@@ -86,13 +112,7 @@ pub(crate) fn install(content: &str, settings_path: &Path, hook_path: &Path) -> 
         return Ok(content.to_string());
     }
 
-    rewrite(
-        content,
-        settings_path,
-        hook_path,
-        EditKind::Install,
-        &desired,
-    )
+    rewrite(content, settings_path, hook_path, Some(action), &desired)
 }
 
 /// The working herdr hooks these settings run when a session starts. Settings
@@ -125,13 +145,7 @@ pub(crate) fn uninstall(
         return Ok(content.to_string());
     }
 
-    rewrite(
-        content,
-        settings_path,
-        hook_path,
-        EditKind::Uninstall,
-        &desired,
-    )
+    rewrite(content, settings_path, hook_path, None, &desired)
 }
 
 fn apply_value_removals(
@@ -193,17 +207,12 @@ fn remove_value_event_commands(
     Ok(removed)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum EditKind {
-    Install,
-    Uninstall,
-}
-
+/// Installs the hook with `install_action`, or uninstalls it when that is None.
 fn rewrite(
     content: &str,
     settings_path: &Path,
     hook_path: &Path,
-    kind: EditKind,
+    install_action: Option<&str>,
     desired: &Value,
 ) -> io::Result<String> {
     let root = CstRootNode::parse(content, &strict_parse_options()).map_err(|err| {
@@ -226,55 +235,56 @@ fn rewrite(
         ))
     })?;
 
-    let hooks = match root_object.get("hooks") {
-        Some(property) => property.object_value().ok_or_else(|| {
+    let hooks = match (root_object.get("hooks"), install_action) {
+        (Some(property), _) => property.object_value().ok_or_else(|| {
             io::Error::other(format!(
                 "claude settings hooks at {} must be a JSON object",
                 settings_path.display()
             ))
         })?,
-        None if kind == EditKind::Install
-            && direct_children_are_compact(&root_object.children()) =>
-        {
-            let updated = append_hooks_property_compact(content, hook_path, settings_path)?;
+        (None, Some(action)) if direct_children_are_compact(&root_object.children()) => {
+            let updated = append_hooks_property_compact(content, hook_path, action, settings_path)?;
             return verify_updated(updated, settings_path, desired);
         }
-        None if kind == EditKind::Install => root_object
+        (None, Some(_)) => root_object
             .append("hooks", CstInputValue::Object(Vec::new()))
             .object_value()
             .ok_or_else(|| io::Error::other("failed to create claude settings hooks object"))?,
-        None => return Ok(content.to_string()),
+        (None, None) => return Ok(content.to_string()),
     };
 
-    let canonical = canonical_hook_value(hook_path);
+    let canonical = install_action.map(|action| canonical_hook_value(hook_path, action));
     let mut canonical_preserved = false;
     for policy in HOOK_REMOVALS {
         let commands = removal_commands(policy, hook_path);
-        canonical_preserved |= remove_event_commands(
-            &hooks,
-            policy.event,
-            &commands,
-            kind == EditKind::Install,
-            &canonical,
-        )?;
+        canonical_preserved |=
+            remove_event_commands(&hooks, policy.event, &commands, canonical.as_ref())?;
     }
 
-    if kind == EditKind::Install && !canonical_preserved {
+    if let Some(action) = install_action.filter(|_| !canonical_preserved) {
         match hooks.get("SessionStart") {
             Some(property) => {
                 let session_start = property.array_value().ok_or_else(|| {
                     io::Error::other("hook entries for SessionStart must be an array")
                 })?;
                 if direct_children_are_compact(&session_start.children()) {
-                    let updated =
-                        append_session_entry_compact(&root.to_string(), hook_path, settings_path)?;
+                    let updated = append_session_entry_compact(
+                        &root.to_string(),
+                        hook_path,
+                        action,
+                        settings_path,
+                    )?;
                     return verify_updated(updated, settings_path, desired);
                 }
-                session_start.append(canonical_hook_input(hook_path));
+                session_start.append(canonical_hook_input(hook_path, action));
             }
             None if direct_children_are_compact(&hooks.children()) => {
-                let updated =
-                    append_session_property_compact(&root.to_string(), hook_path, settings_path)?;
+                let updated = append_session_property_compact(
+                    &root.to_string(),
+                    hook_path,
+                    action,
+                    settings_path,
+                )?;
                 return verify_updated(updated, settings_path, desired);
             }
             None => {
@@ -282,7 +292,7 @@ fn rewrite(
                     .append("SessionStart", CstInputValue::Array(Vec::new()))
                     .array_value()
                     .ok_or_else(|| io::Error::other("failed to create SessionStart hook array"))?;
-                session_start.append(canonical_hook_input(hook_path));
+                session_start.append(canonical_hook_input(hook_path, action));
             }
         }
     }
@@ -290,12 +300,12 @@ fn rewrite(
     verify_updated(root.to_string(), settings_path, desired)
 }
 
+/// `canonical` is the entry to keep when installing, None when uninstalling.
 fn remove_event_commands(
     hooks: &CstObject,
     event: &str,
     commands: &[String],
-    installing: bool,
-    canonical: &Value,
+    canonical: Option<&Value>,
 ) -> io::Result<bool> {
     let Some(event_property) = hooks.get(event) else {
         return Ok(false);
@@ -306,10 +316,10 @@ fn remove_event_commands(
     let mut canonical_preserved = false;
 
     for entry in entries.elements() {
-        if installing
+        if canonical.is_some()
             && event == "SessionStart"
             && !canonical_preserved
-            && entry.to_serde_value().as_ref() == Some(canonical)
+            && entry.to_serde_value().as_ref() == canonical
         {
             canonical_preserved = true;
             continue;
@@ -341,7 +351,7 @@ fn remove_event_commands(
         }
     }
 
-    if entries.elements().is_empty() && !(installing && event == "SessionStart") {
+    if entries.elements().is_empty() && !(canonical.is_some() && event == "SessionStart") {
         event_property.remove();
     }
 
@@ -356,19 +366,19 @@ fn removal_commands(policy: &HookRemoval, hook_path: &Path) -> Vec<String> {
         .collect()
 }
 
-fn canonical_hook_value(hook_path: &Path) -> Value {
+fn canonical_hook_value(hook_path: &Path, action: &str) -> Value {
     serde_json_value!({
         "matcher": SESSION_START_MATCHER,
         "hooks": [{
             "type": "command",
-            "command": hook_command(hook_path, Some("session")),
+            "command": hook_command(hook_path, Some(action)),
             "timeout": 10,
         }],
     })
 }
 
-fn canonical_hook_input(hook_path: &Path) -> CstInputValue {
-    let command = hook_command(hook_path, Some("session"));
+fn canonical_hook_input(hook_path: &Path, action: &str) -> CstInputValue {
+    let command = hook_command(hook_path, Some(action));
     json!({
         matcher: SESSION_START_MATCHER,
         hooks: [{
@@ -382,16 +392,21 @@ fn canonical_hook_input(hook_path: &Path) -> CstInputValue {
 fn append_hooks_property_compact(
     content: &str,
     hook_path: &Path,
+    action: &str,
     settings_path: &Path,
 ) -> io::Result<String> {
     let root = parse_ast_root_object(content, settings_path)?;
-    let value = format!("{{\"SessionStart\":[{}]}}", canonical_hook_json(hook_path)?);
+    let value = format!(
+        "{{\"SessionStart\":[{}]}}",
+        canonical_hook_json(hook_path, action)?
+    );
     Ok(append_object_property(content, &root, "hooks", &value))
 }
 
 fn append_session_property_compact(
     content: &str,
     hook_path: &Path,
+    action: &str,
     settings_path: &Path,
 ) -> io::Result<String> {
     let root = parse_ast_root_object(content, settings_path)?;
@@ -401,7 +416,7 @@ fn append_session_property_compact(
             settings_path.display()
         ))
     })?;
-    let value = format!("[{}]", canonical_hook_json(hook_path)?);
+    let value = format!("[{}]", canonical_hook_json(hook_path, action)?);
     Ok(append_object_property(
         content,
         hooks,
@@ -413,6 +428,7 @@ fn append_session_property_compact(
 fn append_session_entry_compact(
     content: &str,
     hook_path: &Path,
+    action: &str,
     settings_path: &Path,
 ) -> io::Result<String> {
     let root = parse_ast_root_object(content, settings_path)?;
@@ -423,7 +439,7 @@ fn append_session_entry_compact(
     Ok(append_array_element(
         content,
         session_start,
-        &canonical_hook_json(hook_path)?,
+        &canonical_hook_json(hook_path, action)?,
     ))
 }
 
@@ -525,8 +541,8 @@ fn append_to_container(
     updated
 }
 
-fn canonical_hook_json(hook_path: &Path) -> io::Result<String> {
-    let command = serde_json::to_string(&hook_command(hook_path, Some("session")))?;
+fn canonical_hook_json(hook_path: &Path, action: &str) -> io::Result<String> {
+    let command = serde_json::to_string(&hook_command(hook_path, Some(action)))?;
     Ok(format!(
         "{{\"matcher\":\"{SESSION_START_MATCHER}\",\"hooks\":[{{\"type\":\"command\",\"command\":{command},\"timeout\":10}}]}}"
     ))
@@ -643,7 +659,7 @@ mod tests {
     #[test]
     fn install_keeps_compact_containers_compact() {
         let (settings_path, hook_path) = paths();
-        let canonical = canonical_hook_json(hook_path).unwrap();
+        let canonical = canonical_hook_json(hook_path, "session").unwrap();
         let cases = [
             (
                 "{\"zeta\":{\"escaped\":\"\\u0061\",\"n\":1e+02},\"alpha\":1}\r\n",
@@ -736,7 +752,7 @@ mod tests {
         assert_eq!(groups[0]["matcher"], "*");
         assert_eq!(groups[0]["hooks"].as_array().unwrap().len(), 1);
         assert_eq!(groups[0]["hooks"][0]["command"], "echo keep");
-        assert_eq!(groups[1], canonical_hook_value(hook_path));
+        assert_eq!(groups[1], canonical_hook_value(hook_path, "session"));
         assert_eq!(
             install(&installed, settings_path, hook_path).unwrap(),
             installed
@@ -755,7 +771,7 @@ mod tests {
     #[test]
     fn install_preserves_canonical_session_start_position_during_migration() {
         let (settings_path, hook_path) = paths();
-        let canonical = canonical_hook_json(hook_path).unwrap();
+        let canonical = canonical_hook_json(hook_path, "session").unwrap();
         let old_command = serde_json::to_string(&hook_command(hook_path, Some("working"))).unwrap();
         let session_start = format!(
             "\"SessionStart\":[{canonical},{{\"matcher\":\"foreign\",\"hooks\":[{{\"type\":\"command\",\"command\":\"echo keep\"}}]}}]"

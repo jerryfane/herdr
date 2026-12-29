@@ -4962,7 +4962,11 @@ impl CiPoller {
                                     pr.commit_statuses.clear();
                                     pr.combined = None;
                                     pr.confirmed_merged_failure = None;
+                                    // A catch-up belongs to the old head. The new
+                                    // one is unread even if quota stops us here.
+                                    pr.checks_ended = None;
                                     pr.catch_up_spent = false;
+                                    slot.finished = false;
                                     slot.confirmed = None;
                                     slot.fetched_ms = None;
                                     slot.last_confirmed_inactive = false;
@@ -7651,6 +7655,77 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn old_failure_then_push(pause: bool) -> (Arc<CiPoller>, Arc<FakeClock>) {
+        const START: u64 = 1_765_000_000_000;
+        let clock = FakeClock::new(START);
+        let github = clock.clone();
+        let (client, _, _, _) = MockGitHub::build(move |path, _, _| {
+            let now = github.unix_ms();
+            let elapsed = (now - START) / 1000;
+            let mut response = if path.ends_with("/pulls/1") {
+                let sha = if elapsed == 0 { "aaaa1111" } else { "bbbb2222" };
+                let mut pr = pr_body("Open PR", "open", false, sha);
+                pr["updated_at"] = json!("2025-12-06T05:30:00Z");
+                if pause && elapsed == 60 {
+                    let mut limited = ok_json("\"b\"", 1, pr)?;
+                    limited.rate_limit_reset_secs = Some(START / 1000 + 360);
+                    return Ok(limited);
+                }
+                ok_json(sha, 4900, pr)
+            } else if path.ends_with("/status") {
+                ok_json("\"s\"", 4900, json!({"state": "success", "statuses": []}))
+            } else {
+                let run = if path.contains("aaaa1111") || (!pause && elapsed < 660) {
+                    json!({"id": 1, "name": "ci", "status": "completed", "conclusion": "failure", "completed_at": "2025-12-06T05:36:40Z"})
+                } else if elapsed < 720 {
+                    json!({"id": 2, "name": "ci", "status": "in_progress"})
+                } else {
+                    json!({"id": 2, "name": "ci", "status": "completed", "conclusion": "success", "completed_at": "2025-12-06T05:58:30Z"})
+                };
+                ok_json("\"c\"", 4900, json!({"check_runs": [run]}))
+            }?;
+            response.date_ms = Some(now);
+            Ok(response)
+        });
+        (Arc::new(CiPoller::new(client, clock.clone(), false)), clock)
+    }
+
+    #[test]
+    fn catch_up_finding_an_old_failure_on_a_new_head_shows_its_rerun() {
+        let (poller, clock) = old_failure_then_push(false);
+        let read = || {
+            poller
+                .select_and_build(pr_mentions(1), Some(0), clock.unix_ms())
+                .remove(0)
+        };
+        assert_eq!(read().status, TranscriptCiCheckStatus::Failed);
+        clock.advance(Duration::from_secs(600));
+        let next = read();
+        assert_eq!(next.head_sha.as_deref(), Some("bbbb2222"));
+        assert_eq!(next.status, TranscriptCiCheckStatus::Failed);
+        clock.advance(LATE_CHECK_GRACE);
+        assert_eq!(read().status, TranscriptCiCheckStatus::Running);
+        clock.advance(Duration::from_secs(60));
+        assert_eq!(read().status, TranscriptCiCheckStatus::Passed);
+    }
+
+    #[test]
+    fn catch_up_finding_a_new_head_at_the_quota_floor_keeps_it_for_the_next_turn() {
+        let (poller, clock) = old_failure_then_push(true);
+        let read = |prompt| poller.select_tallied(pr_mentions(1), Some(prompt), clock.unix_ms());
+        assert_eq!(read(0).0[0].status, TranscriptCiCheckStatus::Failed);
+        clock.advance(LATE_CHECK_GRACE);
+        let (cards, tally) = read(0);
+        assert_eq!(cards[0].head_sha.as_deref(), Some("bbbb2222"));
+        assert!(cards[0].rate_limited);
+        assert_eq!(tally.unresolved, 1);
+        clock.advance(Duration::from_secs(30));
+        // The next prompt follows the PR mention at position 1.
+        assert!(read(2).0[0].rate_limited);
+        clock.advance(Duration::from_secs(270));
+        assert_eq!(read(2).0[0].status, TranscriptCiCheckStatus::Running);
     }
 
     #[test]
