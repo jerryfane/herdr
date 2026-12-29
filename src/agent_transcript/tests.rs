@@ -665,7 +665,10 @@ fn job_note_says_how_each_job_ended() {
             .iter()
             .find(|entry| matches!(entry, TranscriptEntry::Note { .. }))
             .expect("the result is a note");
-        serde_json::to_value(note).unwrap().get("job_statuses").cloned()
+        serde_json::to_value(note)
+            .unwrap()
+            .get("job_statuses")
+            .cloned()
     };
     assert_eq!(
         statuses(json!({"jobs": [

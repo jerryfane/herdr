@@ -26249,6 +26249,13 @@
                 "id": {
                   "type": "string"
                 },
+                "job_statuses": {
+                  "description": "How each job of an `async_result` note ended, in the note's order.\nOmitted when omp does not say it for every job.",
+                  "items": {
+                    "$ref": "#/schemas/success_response/$defs/TranscriptJobStatus"
+                  },
+                  "type": "array"
+                },
                 "kind": {
                   "const": "note",
                   "type": "string"
@@ -26519,6 +26526,15 @@
               "type": "object"
             }
           ]
+        },
+        "TranscriptJobStatus": {
+          "description": "How a background job ended, as omp says it.",
+          "enum": [
+            "completed",
+            "failed",
+            "cancelled"
+          ],
+          "type": "string"
         },
         "TranscriptModel": {
           "properties": {

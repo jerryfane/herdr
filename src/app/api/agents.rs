@@ -5179,6 +5179,14 @@ mod tests {
             let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
             terminal.set_agent_name("reviewer".into());
             terminal.set_detected_state(Some(Agent::Omp), AgentState::Working);
+            terminal.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+                source: "herdr:omp".into(),
+                agent: "omp".into(),
+                session_ref: crate::agent_resume::AgentSessionRef::path(absolute_session_path(
+                    "omp-sess.jsonl",
+                ))
+                .unwrap(),
+            });
             terminal.report_hook_state(
                 "herdr:omp".into(),
                 "omp".into(),
@@ -5186,6 +5194,7 @@ mod tests {
                 None,
                 None,
                 provider_wait,
+                None,
                 None,
                 Some(1),
                 std::time::Instant::now(),
