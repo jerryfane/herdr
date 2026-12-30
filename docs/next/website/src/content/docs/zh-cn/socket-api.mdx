@@ -736,6 +736,8 @@ workspace 的 get/list 响应会公开生成的 `tokens` 映射,空间侧边栏�
 
 客户端在使用这些调用之前，可以检查 ping 的 capabilities 中的 `agent_files`、`fs_read_range` 和 `site_proxy`。
 
+`pane.show_tool` 请求已连接的客户端为某个窗格打开其中一个工具；在 shell 中对应 `herdr show`。当 `tool` 为 `browser` 时，可在 `url` 中传入 http 或 https 地址，客户端会在 `pane.tool_requested` 中收到它。旧服务器会忽略 `url`，因此请先检查 ping 的 capability `pane_show_tool_url`。
+
 ## 事件订阅
 
 需要长期数据流时订阅事件:

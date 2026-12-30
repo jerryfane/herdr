@@ -1036,6 +1036,7 @@ fn project_pong(result: ResponseResult) -> Option<serde_json::Value> {
             "fs_read_range": true,
             "guest_tools": true,
             "pane_show_tool": true,
+            "pane_show_tool_url": true,
             "agent_files": true
         },
     }))
@@ -7615,6 +7616,7 @@ pub(super) mod tests {
                 tool: crate::api::schema::PaneToolKind::Prompts,
                 path: None,
                 terminal_id: None,
+                url: None,
                 requested_at_ms: 1001,
             },
         });
@@ -7627,6 +7629,7 @@ pub(super) mod tests {
                 tool: crate::api::schema::PaneToolKind::Terminal,
                 path: None,
                 terminal_id: Some(other_pane),
+                url: None,
                 requested_at_ms: 1002,
             },
         });
@@ -7639,6 +7642,7 @@ pub(super) mod tests {
                 tool: crate::api::schema::PaneToolKind::Terminal,
                 path: None,
                 terminal_id: Some(granted_pane.clone()),
+                url: None,
                 requested_at_ms: 1003,
             },
         });
@@ -7651,6 +7655,7 @@ pub(super) mod tests {
                 tool: crate::api::schema::PaneToolKind::Files,
                 path: None,
                 terminal_id: None,
+                url: None,
                 requested_at_ms: 1004,
             },
         });
@@ -7714,6 +7719,7 @@ pub(super) mod tests {
                 tool: crate::api::schema::PaneToolKind::Browser,
                 path: None,
                 terminal_id: None,
+                url: None,
                 requested_at_ms: 2001,
             },
         });
@@ -7724,6 +7730,7 @@ pub(super) mod tests {
                 tool: crate::api::schema::PaneToolKind::Files,
                 path: None,
                 terminal_id: None,
+                url: None,
                 requested_at_ms: 2002,
             },
         });
@@ -7770,6 +7777,7 @@ pub(super) mod tests {
                 tool: crate::api::schema::PaneToolKind::Browser,
                 path: None,
                 terminal_id: None,
+                url: None,
                 requested_at_ms: 2003,
             },
         });
@@ -9900,6 +9908,7 @@ pub(super) mod tests {
                 "fs_read_range": true,
                 "guest_tools": true,
                 "pane_show_tool": true,
+                "pane_show_tool_url": true,
                 "agent_files": true
             }),
             "only what the gate serves"

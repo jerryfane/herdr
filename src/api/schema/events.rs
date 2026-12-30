@@ -836,6 +836,10 @@ pub enum EventData {
         path: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         terminal_id: Option<String>,
+        /// Address the agent wants to show, only for `browser`. Clients ask the
+        /// person before they open an address outside the pane's own sites.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url: Option<String>,
         /// Unix timestamp in milliseconds when the request was emitted.
         requested_at_ms: u64,
     },

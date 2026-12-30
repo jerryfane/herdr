@@ -1341,6 +1341,7 @@ fn success_response_round_trips() {
                 pane_hibernation: false,
                 transcript_compacting: false,
                 pane_show_tool: false,
+                pane_show_tool_url: false,
                 fs_read_file: false,
                 fs_read_range: false,
                 guest_tools: false,
@@ -2335,9 +2336,25 @@ fn pane_show_tool_and_capability_round_trip() {
     let mut caps =
         serde_json::to_value(crate::api::server::default_capabilities().unwrap()).unwrap();
     assert_eq!(caps["pane_show_tool"], true);
+    assert_eq!(caps["pane_show_tool_url"], true);
     caps.as_object_mut().unwrap().remove("pane_show_tool");
+    caps.as_object_mut().unwrap().remove("pane_show_tool_url");
     let parsed: ServerCapabilities = serde_json::from_value(caps).unwrap();
     assert!(!parsed.pane_show_tool);
+    assert!(!parsed.pane_show_tool_url);
+
+    // A request or event from before `url` still reads, and `url` is only written when set.
+    let browser = EventData::PaneToolRequested {
+        pane_id: "w1:p1".into(),
+        tool: PaneToolKind::Browser,
+        path: None,
+        terminal_id: None,
+        url: Some("http://localhost:5173/".into()),
+        requested_at_ms: 1,
+    };
+    let json = serde_json::to_value(&browser).unwrap();
+    assert_eq!(json["url"], "http://localhost:5173/");
+    assert_eq!(serde_json::from_value::<EventData>(json).unwrap(), browser);
 
     let req: Request = serde_json::from_value(serde_json::json!({
         "id": "show_1",
@@ -2356,6 +2373,7 @@ fn pane_show_tool_and_capability_round_trip() {
             tool: PaneToolKind::Preview,
             path: Some("/tmp/demo.png".into()),
             terminal_id: None,
+            url: None,
         })
     );
 
@@ -2370,6 +2388,7 @@ fn pane_show_tool_and_capability_round_trip() {
             tool: PaneToolKind::Terminal,
             path: None,
             terminal_id: Some("w1:p2".into()),
+            url: None,
             requested_at_ms: 1_700_000_000_000,
         },
     };

@@ -876,6 +876,10 @@ pub struct PaneShowToolParams {
     /// Pane or terminal id to show in Terminal. Required when `tool` is `terminal`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal_id: Option<String>,
+    /// http or https address to open when `tool` is `browser`
+    /// (`capabilities.pane_show_tool_url`; servers without it ignore the field).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
