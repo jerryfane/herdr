@@ -36,6 +36,15 @@ pub(crate) fn command() -> Command {
                 .help("Open the Prompts tool"),
         )
         .arg(
+            Arg::new("url")
+                .long("url")
+                .value_name("URL")
+                .value_hint(ValueHint::Url)
+                .help(
+                    "Web page to open, for example a site you are running: http://localhost:5173",
+                ),
+        )
+        .arg(
             Arg::new("pane")
                 .long("pane")
                 .value_name("ID")
@@ -49,7 +58,7 @@ pub(crate) fn command() -> Command {
         )
         .group(
             ArgGroup::new("tool_target")
-                .args(["path", "terminal", "files", "prompts"])
+                .args(["path", "terminal", "files", "prompts", "url"])
                 .required(true)
                 .multiple(false),
         )
@@ -74,6 +83,7 @@ fn build_request_with_env(
         })?
         .to_owned();
 
+    let url = matches.get_one::<String>("url").cloned();
     let (tool, path, terminal_id) = if let Some(raw_path) = matches.get_one::<String>("path") {
         let candidate = Path::new(raw_path);
         let resolved = if candidate.is_absolute() {
@@ -92,9 +102,11 @@ fn build_request_with_env(
         (PaneToolKind::Files, None, None)
     } else if matches.get_flag("prompts") {
         (PaneToolKind::Prompts, None, None)
+    } else if url.is_some() {
+        (PaneToolKind::Browser, None, None)
     } else {
         return Err(ParseError::Usage(
-            "expected a <path>, --terminal <id>, --files, or --prompts".into(),
+            "expected a <path>, --terminal <id>, --files, --prompts, or --url <url>".into(),
         ));
     };
 
@@ -105,6 +117,7 @@ fn build_request_with_env(
             tool,
             path,
             terminal_id,
+            url,
         }),
     })
 }
@@ -124,7 +137,24 @@ pub(super) fn run_show_command(args: &[String]) -> std::io::Result<i32> {
         }
         Err(ParseError::Io(error)) => return Err(error),
     };
-    let response = super::send_request(&request)?;
+    let response = if matches!(&request.method, Method::PaneShowTool(params) if params.url.is_some())
+    {
+        // A server without the capability drops the address and would still report success.
+        match super::send_request_if_supported(&request, |capabilities| {
+            capabilities.pane_show_tool_url
+        })? {
+            Some(response) => response,
+            None => {
+                eprintln!(
+                    "the server at {} does not support --url; update it",
+                    super::target::socket_label()
+                );
+                return Ok(1);
+            }
+        }
+    } else {
+        super::send_request(&request)?
+    };
     if json || response.get("error").is_some() {
         return super::print_response(&response);
     }
@@ -152,6 +182,7 @@ mod tests {
                 tool: PaneToolKind::Preview,
                 path: Some("/tmp/work/notes/demo.png".into()),
                 terminal_id: None,
+                url: None,
             })
         );
     }
@@ -171,6 +202,7 @@ mod tests {
                 tool: PaneToolKind::Preview,
                 path: Some("/var/log/out.txt".into()),
                 terminal_id: None,
+                url: None,
             })
         );
     }
@@ -185,6 +217,7 @@ mod tests {
                 tool: PaneToolKind::Terminal,
                 path: None,
                 terminal_id: Some("w1:p2".into()),
+                url: None,
             })
         );
 
@@ -196,6 +229,7 @@ mod tests {
                 tool: PaneToolKind::Files,
                 path: None,
                 terminal_id: None,
+                url: None,
             })
         );
 
@@ -207,8 +241,26 @@ mod tests {
                 tool: PaneToolKind::Prompts,
                 path: None,
                 terminal_id: None,
+                url: None,
             })
         );
+    }
+
+    #[test]
+    fn url_opens_the_browser_tool_and_excludes_other_tools() {
+        let url = "http://localhost:5173/shop?id=1";
+        let req = parse(&["--url", url], Some("w1:p1"), "/tmp").unwrap();
+        assert_eq!(
+            req.method,
+            Method::PaneShowTool(PaneShowToolParams {
+                pane_id: "w1:p1".into(),
+                tool: PaneToolKind::Browser,
+                path: None,
+                terminal_id: None,
+                url: Some(url.into()),
+            })
+        );
+        assert!(parse(&["--url", url, "--files"], Some("w1:p1"), "/tmp").is_err());
     }
 
     #[test]

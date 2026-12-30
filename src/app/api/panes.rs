@@ -582,6 +582,7 @@ impl App {
             return pane_not_found(id, &params.pane_id);
         };
 
+        let mut url = None;
         let (path, terminal_id) = match params.tool {
             PaneToolKind::Preview => {
                 let Some(raw_path) = params.path.filter(|p| !p.is_empty()) else {
@@ -639,7 +640,18 @@ impl App {
                 };
                 (None, Some(target_public_id))
             }
-            PaneToolKind::Files | PaneToolKind::Prompts | PaneToolKind::Browser => (None, None),
+            PaneToolKind::Browser => {
+                url = params.url.filter(|u| !u.is_empty());
+                if url.as_deref().is_some_and(|u| !is_web_address(u)) {
+                    return encode_error(
+                        id,
+                        "invalid_params",
+                        "url must be an http or https address without spaces",
+                    );
+                }
+                (None, None)
+            }
+            PaneToolKind::Files | PaneToolKind::Prompts => (None, None),
         };
 
         let requested_at_ms = crate::app::actions::current_unix_ms();
@@ -655,6 +667,7 @@ impl App {
                 tool: params.tool,
                 path,
                 terminal_id,
+                url,
                 requested_at_ms,
             },
         });
@@ -3186,6 +3199,18 @@ fn normalize_state_labels(
         })
         .filter_map(Result::transpose)
         .collect()
+}
+
+/// Whether clients can be asked to open this: http or https with a host, on one line.
+fn is_web_address(url: &str) -> bool {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return false;
+    };
+    (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+        && !rest.is_empty()
+        && !rest.starts_with(['/', '?', '#'])
+        && url.len() <= 4096
+        && !url.contains(|c: char| c.is_whitespace() || c.is_control())
 }
 
 fn pane_not_found(id: String, pane_id: &str) -> String {
@@ -8146,6 +8171,7 @@ mod tests {
                 tool: PaneToolKind::Files,
                 path: None,
                 terminal_id: None,
+                url: None,
             },
         );
         assert_eq!(metadata_error_code(&unknown_pane), "pane_not_found");
@@ -8157,6 +8183,7 @@ mod tests {
                 tool: PaneToolKind::Preview,
                 path: None,
                 terminal_id: None,
+                url: None,
             },
         );
         assert_eq!(metadata_error_code(&missing_preview_path), "invalid_params");
@@ -8168,6 +8195,7 @@ mod tests {
                 tool: PaneToolKind::Preview,
                 path: Some("relative/file.txt".into()),
                 terminal_id: None,
+                url: None,
             },
         );
         assert_eq!(
@@ -8182,6 +8210,7 @@ mod tests {
                 tool: PaneToolKind::Preview,
                 path: Some(missing_path),
                 terminal_id: None,
+                url: None,
             },
         );
         assert_eq!(
@@ -8196,6 +8225,7 @@ mod tests {
                 tool: PaneToolKind::Preview,
                 path: Some(dir_path),
                 terminal_id: None,
+                url: None,
             },
         );
         assert_eq!(metadata_error_code(&dir_preview_path), "invalid_params");
@@ -8207,6 +8237,7 @@ mod tests {
                 tool: PaneToolKind::Terminal,
                 path: None,
                 terminal_id: None,
+                url: None,
             },
         );
         assert_eq!(metadata_error_code(&missing_terminal_id), "invalid_params");
@@ -8218,11 +8249,61 @@ mod tests {
                 tool: PaneToolKind::Terminal,
                 path: None,
                 terminal_id: Some("w99:p99".into()),
+                url: None,
             },
         );
         assert_eq!(metadata_error_code(&unknown_terminal_id), "pane_not_found");
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn pane_show_tool_browser_passes_on_only_web_addresses() {
+        let (mut app, pane_id) = app_with_test_workspace();
+        let show = |app: &mut App, url: Option<&str>| {
+            let seq = app.event_hub.current_sequence();
+            let response = app.handle_pane_show_tool(
+                "req".into(),
+                PaneShowToolParams {
+                    pane_id: pane_id.clone(),
+                    tool: PaneToolKind::Browser,
+                    path: None,
+                    terminal_id: None,
+                    url: url.map(str::to_owned),
+                },
+            );
+            let sent: Vec<_> = app
+                .event_hub
+                .events_after(seq)
+                .into_iter()
+                .filter_map(|(_, ev)| match ev.data {
+                    EventData::PaneToolRequested { url, .. } => Some(url),
+                    _ => None,
+                })
+                .collect();
+            (response, sent)
+        };
+
+        for url in ["http://localhost:5173/shop?id=1", "HTTPS://example.com"] {
+            let (_, sent) = show(&mut app, Some(url));
+            assert_eq!(sent, vec![Some(url.to_owned())], "{url}");
+        }
+        for url in [None, Some("")] {
+            assert_eq!(show(&mut app, url).1, vec![None], "{url:?}");
+        }
+        for url in [
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "localhost:5173",
+            "http://",
+            "https:///path",
+            "http://a b",
+            "http://a\nb",
+        ] {
+            let (response, sent) = show(&mut app, Some(url));
+            assert_eq!(metadata_error_code(&response), "invalid_params", "{url}");
+            assert_eq!(sent, Vec::<Option<String>>::new(), "{url}");
+        }
     }
 
     #[test]
@@ -8249,6 +8330,7 @@ mod tests {
                 tool: PaneToolKind::Preview,
                 path: Some(file_path_str.clone()),
                 terminal_id: None,
+                url: None,
             },
         );
         let parsed: SuccessResponse = serde_json::from_str(&preview_resp).unwrap();
@@ -8262,6 +8344,7 @@ mod tests {
                 tool: PaneToolKind::Terminal,
                 path: None,
                 terminal_id: Some(terminal_id),
+                url: None,
             },
         );
         let parsed: SuccessResponse = serde_json::from_str(&term_resp).unwrap();
@@ -8274,6 +8357,7 @@ mod tests {
                 tool: PaneToolKind::Files,
                 path: None,
                 terminal_id: None,
+                url: None,
             },
         );
         let parsed: SuccessResponse = serde_json::from_str(&files_resp).unwrap();
@@ -8286,6 +8370,7 @@ mod tests {
                 tool: PaneToolKind::Prompts,
                 path: None,
                 terminal_id: None,
+                url: None,
             },
         );
         let parsed: SuccessResponse = serde_json::from_str(&prompts_resp).unwrap();
@@ -8306,12 +8391,14 @@ mod tests {
                 tool,
                 path,
                 terminal_id,
+                url,
                 requested_at_ms,
             } => {
                 assert_eq!(emitted_pane, &pane_id);
                 assert_eq!(*tool, PaneToolKind::Preview);
                 assert_eq!(path.as_deref(), Some(file_path_str.as_str()));
                 assert_eq!(*terminal_id, None);
+                assert_eq!(*url, None);
                 assert!(*requested_at_ms > 0);
             }
             other => panic!("unexpected event: {other:?}"),
@@ -8322,11 +8409,13 @@ mod tests {
                 tool,
                 path,
                 terminal_id,
+                url,
                 requested_at_ms,
             } => {
                 assert_eq!(emitted_pane, &pane_id);
                 assert_eq!(*tool, PaneToolKind::Terminal);
                 assert_eq!(*path, None);
+                assert_eq!(*url, None);
                 assert_eq!(terminal_id.as_deref(), Some(pane_id.as_str()));
                 assert!(*requested_at_ms > 0);
             }

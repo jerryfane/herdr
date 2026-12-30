@@ -311,6 +311,10 @@ pub struct ServerCapabilities {
     /// ask connected clients to open its tools panel.
     #[serde(default)]
     pub pane_show_tool: bool,
+    /// `pane.show_tool` takes a `url` for the `browser` tool and passes it on in
+    /// `pane.tool_requested`.
+    #[serde(default)]
+    pub pane_show_tool_url: bool,
     /// Serves `fs.read_file` to read one bounded regular file (for chat file
     /// preview and project-folder browsing).
     #[serde(default)]

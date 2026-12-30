@@ -196,6 +196,7 @@ const CHAT_CAPABILITIES: &[&str] = &[
     "transcript_images",
     "transcript_compacting",
     "pane_show_tool",
+    "pane_show_tool_url",
     "gitmoot_message_show",
     "site_proxy",
     "agent_files",

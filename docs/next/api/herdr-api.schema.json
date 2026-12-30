@@ -1309,6 +1309,13 @@
                 "type": {
                   "const": "pane_tool_requested",
                   "type": "string"
+                },
+                "url": {
+                  "description": "Address the agent wants to show, only for `browser`. Clients ask the\nperson before they open an address outside the pane's own sites.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 }
               },
               "required": [
@@ -6817,6 +6824,13 @@
             },
             "tool": {
               "$ref": "#/schemas/request/$defs/PaneToolKind"
+            },
+            "url": {
+              "description": "http or https address to open when `tool` is `browser`\n(`capabilities.pane_show_tool_url`; servers without it ignore the field).",
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [
@@ -14021,6 +14035,13 @@
                 "type": {
                   "const": "pane_tool_requested",
                   "type": "string"
+                },
+                "url": {
+                  "description": "Address the agent wants to show, only for `browser`. Clients ask the\nperson before they open an address outside the pane's own sites.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 }
               },
               "required": [
@@ -18023,6 +18044,13 @@
                 "type": {
                   "const": "pane_tool_requested",
                   "type": "string"
+                },
+                "url": {
+                  "description": "Address the agent wants to show, only for `browser`. Clients ask the\nperson before they open an address outside the pane's own sites.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 }
               },
               "required": [
@@ -25351,6 +25379,11 @@
             "pane_show_tool": {
               "default": false,
               "description": "Serves `pane.show_tool` and emits `pane.tool_requested` so an agent can\nask connected clients to open its tools panel.",
+              "type": "boolean"
+            },
+            "pane_show_tool_url": {
+              "default": false,
+              "description": "`pane.show_tool` takes a `url` for the `browser` tool and passes it on in\n`pane.tool_requested`.",
               "type": "boolean"
             },
             "pane_stream_resync": {

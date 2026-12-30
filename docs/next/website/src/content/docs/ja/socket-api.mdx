@@ -746,6 +746,8 @@ workspace の get/list 応答は結果の `tokens` マップを公開し、ス�
 
 これらの呼び出しを使う前に、クライアントは ping の capabilities にある `agent_files`、`fs_read_range`、`site_proxy` を確認できます。
 
+`pane.show_tool` は、接続中のクライアントに、ペインのツールの 1 つを開くよう依頼します。シェルからは `herdr show` を使います。`tool` が `browser` のときは、`url` に http または https のアドレスを指定でき、クライアントはそれを `pane.tool_requested` で受け取ります。古いサーバーは `url` を無視するため、先に ping の capability `pane_show_tool_url` を確認してください。
+
 ## イベント購読
 
 長寿命のストリームが必要なときはイベントを購読します:
