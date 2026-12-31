@@ -2,42 +2,79 @@
   "schema_version": 2,
   "channel": "preview",
   "base_version": "0.9.5",
-  "build_id": "2026-12-31-5f2a0dbe8235",
-  "commit": "5f2a0dbe82354879d43d7b3e0ca99e188e978102",
-  "commit_time": 1798694303,
-  "built_at": "2026-12-31T05:34:12Z",
+  "build_id": "2026-12-31-aad0968c5196",
+  "commit": "aad0968c5196139520974927d04de16f54d3db18",
+  "commit_time": 1798726253,
+  "built_at": "2026-12-31T15:10:37Z",
   "protocol": 22,
   "endpoint_generation": 1,
-  "notes": "Preview build 2026-12-31-5f2a0dbe8235\n\n[View changes](https://github.com/jerryfane/herdr/compare/1b13ed2e871ce142798bba78cf7332cd031eaadb...5f2a0dbe82354879d43d7b3e0ca99e188e978102)",
+  "notes": "Preview build 2026-12-31-aad0968c5196\n\n[View changes](https://github.com/jerryfane/herdr/compare/5f2a0dbe82354879d43d7b3e0ca99e188e978102...aad0968c5196139520974927d04de16f54d3db18)",
   "assets": {
     "linux-x86_64": {
-      "url": "https://github.com/jerryfane/herdr/releases/download/preview-2026-12-31-5f2a0dbe8235/herdr-linux-x86_64",
-      "sha256": "a31138bbdb460b39390a365db4dbba5e3b9470730cc73531967bf75b3203bbb7",
-      "size": 56178800
+      "url": "https://github.com/jerryfane/herdr/releases/download/preview-2026-12-31-aad0968c5196/herdr-linux-x86_64",
+      "sha256": "a92be8a7b215a20384d96e50ea36196e07b39e33d19e078f3605f4e09056373b",
+      "size": 56101280
     },
     "linux-aarch64": {
-      "url": "https://github.com/jerryfane/herdr/releases/download/preview-2026-12-31-5f2a0dbe8235/herdr-linux-aarch64",
-      "sha256": "cda2afa2ab44cfd411ac610d8444eabf28d16debbaa4bed4ae469b3544513cb4",
-      "size": 51515296
+      "url": "https://github.com/jerryfane/herdr/releases/download/preview-2026-12-31-aad0968c5196/herdr-linux-aarch64",
+      "sha256": "26f1b09ea0942bca0320b3ad5d1290d0992401730780202f1217c7a73a122a68",
+      "size": 51615816
     },
     "macos-x86_64": {
-      "url": "https://github.com/jerryfane/herdr/releases/download/preview-2026-12-31-5f2a0dbe8235/herdr-macos-x86_64",
-      "sha256": "759b6ef845c76b0bee61fc8553f97ecaf361e8fcc8c62aa861383a8ae1d083f4",
-      "size": 47904640
+      "url": "https://github.com/jerryfane/herdr/releases/download/preview-2026-12-31-aad0968c5196/herdr-macos-x86_64",
+      "sha256": "153b74e086cefff42c175e4cc5267eca967d47bad57fe76f6f45537329853016",
+      "size": 48009568
     },
     "macos-aarch64": {
-      "url": "https://github.com/jerryfane/herdr/releases/download/preview-2026-12-31-5f2a0dbe8235/herdr-macos-aarch64",
-      "sha256": "3f0f48014b7f7a65f68ce8acd7e40d07890ef4de9d5ca7063c953c3bd1e143f1",
-      "size": 44109744
+      "url": "https://github.com/jerryfane/herdr/releases/download/preview-2026-12-31-aad0968c5196/herdr-macos-aarch64",
+      "sha256": "b6078864638024a898d6dfe924b118050cf2a7fb49d8a928852d2fbc97c90068",
+      "size": 44107968
     },
     "windows-x86_64": {
-      "url": "https://github.com/jerryfane/herdr/releases/download/preview-2026-12-31-5f2a0dbe8235/herdr-windows-x86_64.zip",
-      "sha256": "8e6404c94e471378a6e1688d7e8e341324513bf635f84d7f5c9cea5c77b1ec46",
-      "size": 16741091,
+      "url": "https://github.com/jerryfane/herdr/releases/download/preview-2026-12-31-aad0968c5196/herdr-windows-x86_64.zip",
+      "sha256": "d11ef47be60bc8de0550c5f2462bf2d7dde84918c4bfaed95d366718393d5b99",
+      "size": 16791563,
       "format": "zip"
     }
   },
   "builds": {
+    "2026-12-31-aad0968c5196": {
+      "base_version": "0.9.5",
+      "commit": "aad0968c5196139520974927d04de16f54d3db18",
+      "commit_time": 1798726253,
+      "built_at": "2026-12-31T15:10:37Z",
+      "protocol": 22,
+      "endpoint_generation": 1,
+      "tag": "preview-2026-12-31-aad0968c5196",
+      "assets": {
+        "linux-x86_64": {
+          "url": "https://github.com/jerryfane/herdr/releases/download/preview-2026-12-31-aad0968c5196/herdr-linux-x86_64",
+          "sha256": "a92be8a7b215a20384d96e50ea36196e07b39e33d19e078f3605f4e09056373b",
+          "size": 56101280
+        },
+        "linux-aarch64": {
+          "url": "https://github.com/jerryfane/herdr/releases/download/preview-2026-12-31-aad0968c5196/herdr-linux-aarch64",
+          "sha256": "26f1b09ea0942bca0320b3ad5d1290d0992401730780202f1217c7a73a122a68",
+          "size": 51615816
+        },
+        "macos-x86_64": {
+          "url": "https://github.com/jerryfane/herdr/releases/download/preview-2026-12-31-aad0968c5196/herdr-macos-x86_64",
+          "sha256": "153b74e086cefff42c175e4cc5267eca967d47bad57fe76f6f45537329853016",
+          "size": 48009568
+        },
+        "macos-aarch64": {
+          "url": "https://github.com/jerryfane/herdr/releases/download/preview-2026-12-31-aad0968c5196/herdr-macos-aarch64",
+          "sha256": "b6078864638024a898d6dfe924b118050cf2a7fb49d8a928852d2fbc97c90068",
+          "size": 44107968
+        },
+        "windows-x86_64": {
+          "url": "https://github.com/jerryfane/herdr/releases/download/preview-2026-12-31-aad0968c5196/herdr-windows-x86_64.zip",
+          "sha256": "d11ef47be60bc8de0550c5f2462bf2d7dde84918c4bfaed95d366718393d5b99",
+          "size": 16791563,
+          "format": "zip"
+        }
+      }
+    },
     "2026-12-31-5f2a0dbe8235": {
       "base_version": "0.9.5",
       "commit": "5f2a0dbe82354879d43d7b3e0ca99e188e978102",
@@ -1107,43 +1144,6 @@
           "url": "https://github.com/jerryfane/herdr/releases/download/preview-2026-12-15-c7e9bf669e2a/herdr-windows-x86_64.zip",
           "sha256": "e72065528f38ab76a6b9846ddc982dd6c81f561f5c7e4bfcbc80709683339b5b",
           "size": 15823472,
-          "format": "zip"
-        }
-      }
-    },
-    "2026-12-15-c5800248aed0": {
-      "base_version": "0.9.5",
-      "commit": "c5800248aed088af702a1d01237e87419e0975c9",
-      "commit_time": 1797330301,
-      "built_at": "2026-12-15T11:03:47Z",
-      "protocol": 22,
-      "endpoint_generation": 1,
-      "tag": "preview-2026-12-15-c5800248aed0",
-      "assets": {
-        "linux-x86_64": {
-          "url": "https://github.com/jerryfane/herdr/releases/download/preview-2026-12-15-c5800248aed0/herdr-linux-x86_64",
-          "sha256": "539bee29e2ed94031b2e184cb89ce37ef738cc805da3f42c4b0638edee734804",
-          "size": 53084616
-        },
-        "linux-aarch64": {
-          "url": "https://github.com/jerryfane/herdr/releases/download/preview-2026-12-15-c5800248aed0/herdr-linux-aarch64",
-          "sha256": "3ac5bfd22f1d276ab46bb0d641ed240bf5c487eb05a117c77caf03c6a2d137e9",
-          "size": 48575184
-        },
-        "macos-x86_64": {
-          "url": "https://github.com/jerryfane/herdr/releases/download/preview-2026-12-15-c5800248aed0/herdr-macos-x86_64",
-          "sha256": "9ce8b405e3a5ee37be0443ec180b8e531efaf63f6ffbc8a58246d1e44d335351",
-          "size": 45044856
-        },
-        "macos-aarch64": {
-          "url": "https://github.com/jerryfane/herdr/releases/download/preview-2026-12-15-c5800248aed0/herdr-macos-aarch64",
-          "sha256": "750de0377cb19aed6865aa06247b048c971cc9ac60312a3b7f0bbcb5d7b2d190",
-          "size": 41300400
-        },
-        "windows-x86_64": {
-          "url": "https://github.com/jerryfane/herdr/releases/download/preview-2026-12-15-c5800248aed0/herdr-windows-x86_64.zip",
-          "sha256": "142e81b8020cb4026b60842a99a800bc09bf78c2c178e16924484986b4524288",
-          "size": 15825897,
           "format": "zip"
         }
       }
