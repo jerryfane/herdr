@@ -641,12 +641,12 @@ impl App {
                 (None, Some(target_public_id))
             }
             PaneToolKind::Browser => {
-                url = params.url.filter(|u| !u.is_empty());
+                url = params.url;
                 if url.as_deref().is_some_and(|u| !is_web_address(u)) {
                     return encode_error(
                         id,
                         "invalid_params",
-                        "url must be an http or https address without spaces",
+                        "url must be an http or https address with a host and no spaces or hidden characters",
                     );
                 }
                 (None, None)
@@ -3201,16 +3201,16 @@ fn normalize_state_labels(
         .collect()
 }
 
-/// Whether clients can be asked to open this: http or https with a host, on one line.
+/// Whether clients can be asked to open this: http or https with a host, on one
+/// line, reading the way it is written.
 fn is_web_address(url: &str) -> bool {
-    let Some((scheme, rest)) = url.split_once("://") else {
-        return false;
-    };
-    (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
-        && !rest.is_empty()
-        && !rest.starts_with(['/', '?', '#'])
-        && url.len() <= 4096
-        && !url.contains(|c: char| c.is_whitespace() || c.is_control())
+    url.len() <= 4096
+        && !url.contains(|c: char| {
+            c.is_whitespace()
+                || c.is_control()
+                || crate::app::tab_bar_status::is_unicode_format_control(c)
+        })
+        && crate::api::web_address::host(url).is_some()
 }
 
 fn pane_not_found(id: String, pane_id: &str) -> String {
@@ -8284,14 +8284,31 @@ mod tests {
             (response, sent)
         };
 
-        for url in ["http://localhost:5173/shop?id=1", "HTTPS://example.com"] {
+        for url in [
+            "http://localhost:5173/shop?id=1",
+            "HTTPS://example.com",
+            "http://[::1]:5173/",
+            "https://bücher.example/größe",
+            "http://me@example.com/a@b",
+        ] {
             let (_, sent) = show(&mut app, Some(url));
             assert_eq!(sent, vec![Some(url.to_owned())], "{url}");
         }
-        for url in [None, Some("")] {
-            assert_eq!(show(&mut app, url).1, vec![None], "{url:?}");
-        }
+        assert_eq!(show(&mut app, None).1, vec![None]);
         for url in [
+            "",
+            "http://:80",
+            "http://@",
+            "http://user@/x",
+            "http://\\evil.com",
+            "http://example.com\\@evil.com",
+            "http://ex\u{202e}moc.elpmaxe/",
+            "http://a\u{200b}b.com",
+            "http://localhost:0",
+            "http://localhost:+80",
+            "http://localhost:99999",
+            "http://[::1",
+            "http://[nope]/",
             "javascript:alert(1)",
             "file:///etc/passwd",
             "localhost:5173",
