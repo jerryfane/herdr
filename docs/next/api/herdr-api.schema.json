@@ -25838,6 +25838,13 @@
           ],
           "type": "string"
         },
+        "TranscriptAuthorVia": {
+          "description": "How a guest's prompt arrived, when not through HerdrUp.",
+          "enum": [
+            "mcp"
+          ],
+          "type": "string"
+        },
         "TranscriptCiCheck": {
           "description": "CI / check summary for a PR or GitHub Actions workflow run referenced in the\nagent's tool calls (owner only).",
           "properties": {
@@ -26084,6 +26091,17 @@
                     "string",
                     "null"
                   ]
+                },
+                "author_via": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/schemas/success_response/$defs/TranscriptAuthorVia"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "`mcp` when a guest's prompt came from an AI app; absent for one sent\nthrough HerdrUp, for the owner's and on older servers."
                 },
                 "id": {
                   "type": "string"
