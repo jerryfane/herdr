@@ -933,9 +933,13 @@ fields. No answer ends the wait: the run goes on by itself after the reset, and
 without the fields clears them. Of the official integrations, only omp reports
 it.
 
-Any integration that reports the full agent lifecycle can opt in to heartbeats
-by including `heartbeat: true` and a `seq` in `pane.report_agent`. The bundled
-omp integration does this. Send `pane.report_agent_heartbeat` every minute
+Herdr tracks heartbeats only for these built-in `agent` values: `pi`, `omp`,
+`mastracode`, `opencode`, `kilo` and `kimi`. The `source` must be `herdr:`
+followed by the matching agent name (for example, `herdr:omp` with `omp`).
+Other sources can receive `ok` without ever getting a `state_stale` field.
+
+To opt in, include `heartbeat: true` and a `seq` in `pane.report_agent`, as
+the bundled omp integration does. Send `pane.report_agent_heartbeat` every minute
 with the same `pane_id`, `source` and `agent`, the state report's `seq` as
 `state_seq`, and an increasing `seq`. After three minutes without
 a matching heartbeat or new report, `agent.get`, `agent.list`, `pane.get` and
@@ -1058,6 +1062,8 @@ Use `seq` when a hook may send updates out of order. For the same `source`, repo
 `site.list` lists the web servers on the loopback address that a pane's own processes started. Use `site.http`, `site.http.stream` and `site.ws.open` to reach one of them through herdr, `site.open_port` to add another local port by hand, and `site.close` to drop it. herdr checks on every connection that the port still belongs to the pane. It refuses its own ports, and it reports a redirect to another origin instead of following it. `site.list_changed` tells subscribers when the list changed.
 
 Clients can check the ping capabilities `agent_files`, `fs_read_range` and `site_proxy` before they use these calls.
+
+`pane.show_tool` asks connected clients to open one of their tools for a pane; from the shell this is `herdr show`. With `tool` set to `browser` it takes an http or https address in `url`, which clients receive in `pane.tool_requested`. Check the ping capability `pane_show_tool_url` first: an older server ignores `url`.
 
 ## Event subscriptions
 

@@ -632,7 +632,9 @@ JSON のデコードまで到達したリクエスト行では、メソッドや
 
 `state` は意味的です。wait、通知、ロールアップに影響します。表示専用の値はメタデータで別に報告します。
 
-エージェントのライフサイクル全体を報告するインテグレーションは、`pane.report_agent` に `heartbeat: true` と `seq` を含めると、ハートビートを有効にできます。付属の omp インテグレーションもこの方式を使います。
+Herdr がハートビートを追跡するのは、組み込みの `agent` 値 `pi`、`omp`、`mastracode`、`opencode`、`kilo`、`kimi` のみです。`source` は `herdr:` に同じエージェント名を続けた値です（例：`agent` が `omp` なら `herdr:omp`）。それ以外の報告元には、`ok` が返っても `state_stale` フィールドは表示されません。
+
+付属の omp インテグレーションと同様に、`pane.report_agent` に `heartbeat: true` と `seq` を含めてハートビートを有効にします。
 毎分 `pane.report_agent_heartbeat` を送信し、同じ `pane_id`、`source`、`agent`、状態報告の `seq` を `state_seq` として指定し、ハートビートの `seq` は毎回増やします。
 対応するハートビートも新しい状態報告もないまま 3 分経つと、`agent.get`、`agent.list`、`pane.get`、`pane.list` は `state_stale: true` を返します。最後の状態、ターン、プロバイダーの待機情報は変わりません。新しいハートビートを受け取ると、状態イベントを送らずに `false` に戻ります。従来の報告元や休止中のペインではこのフィールドは省略されます。
 
@@ -743,6 +745,8 @@ workspace の get/list 応答は結果の `tokens` マップを公開し、ス�
 `site.list` は、ペイン自身のプロセスがループバックアドレスで起動した Web サーバーの一覧を返します。herdr を通じてアクセスするには `site.http`、`site.http.stream`、`site.ws.open` を使います。`site.open_port` は別のローカルポートを手動で追加し、`site.close` はサイトを一覧から外します。herdr は接続のたびに、そのポートがまだペインのものかを確認します。herdr 自身のポートは拒否し、別オリジンへのリダイレクトはたどらずに報告します。一覧が変わると `site.list_changed` が購読者に通知されます。
 
 これらの呼び出しを使う前に、クライアントは ping の capabilities にある `agent_files`、`fs_read_range`、`site_proxy` を確認できます。
+
+`pane.show_tool` は、接続中のクライアントに、ペインのツールの 1 つを開くよう依頼します。シェルからは `herdr show` を使います。`tool` が `browser` のときは、`url` に http または https のアドレスを指定でき、クライアントはそれを `pane.tool_requested` で受け取ります。古いサーバーは `url` を無視するため、先に ping の capability `pane_show_tool_url` を確認してください。
 
 ## イベント購読
 
