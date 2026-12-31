@@ -73,7 +73,9 @@ pub struct ServerCapabilities {
     /// `events.subscribe` accepts `events_v2: true` (sequence-numbered lines,
     /// `lagged` and `heartbeat` control lines, per-entry `pane_not_found`
     /// rejection) and all-pane `pane.agent_status_changed` and
-    /// `pane.turn_completed` entries without a `pane_id`.
+    /// `pane.turn_completed` entries without a `pane_id`. For a guest it covers
+    /// the stream format only: a guest may subscribe to `pane.tool_requested`,
+    /// `agent.files_changed` and, with shared sites, `site.list_changed`.
     #[serde(default)]
     pub events_v2: bool,
     /// Supports connection-scoped `server.ssh_agent.register` on the local JSON API.

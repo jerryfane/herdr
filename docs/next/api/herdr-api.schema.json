@@ -15206,7 +15206,7 @@
       "description": "One event line on an `events.subscribe` stream after the acknowledgement.",
       "properties": {
         "seq": {
-          "description": "Event hub sequence number. It never decreases along a stream. Lines for\nhub events carry that event's number; lines Herdr derives from pane\nstate (initial or snapshot status changes, output matches, scroll\nchanges) carry the hub sequence they were computed at, so several lines\ncan share a number. Numbers restart when the server restarts.",
+          "description": "Event hub sequence number. It never decreases along a stream. Lines for\nhub events carry that event's number; lines Herdr derives from pane\nstate (initial or snapshot status changes, output matches, scroll\nchanges) carry the hub sequence they were computed at, so several lines\ncan share a number. Numbers restart when the server restarts. A guest's\nstream counts its own lines instead, from 1, so its numbers say nothing\nabout events outside the grant.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
@@ -25270,7 +25270,7 @@
             },
             "events_v2": {
               "default": false,
-              "description": "`events.subscribe` accepts `events_v2: true` (sequence-numbered lines,\n`lagged` and `heartbeat` control lines, per-entry `pane_not_found`\nrejection) and all-pane `pane.agent_status_changed` and\n`pane.turn_completed` entries without a `pane_id`.",
+              "description": "`events.subscribe` accepts `events_v2: true` (sequence-numbered lines,\n`lagged` and `heartbeat` control lines, per-entry `pane_not_found`\nrejection) and all-pane `pane.agent_status_changed` and\n`pane.turn_completed` entries without a `pane_id`. For a guest it covers\nthe stream format only: a guest may subscribe to `pane.tool_requested`,\n`agent.files_changed` and, with shared sites, `site.list_changed`.",
               "type": "boolean"
             },
             "fs_read_file": {

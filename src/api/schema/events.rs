@@ -488,7 +488,9 @@ pub struct SubscriptionStreamEvent {
     /// hub events carry that event's number; lines Herdr derives from pane
     /// state (initial or snapshot status changes, output matches, scroll
     /// changes) carry the hub sequence they were computed at, so several lines
-    /// can share a number. Numbers restart when the server restarts.
+    /// can share a number. Numbers restart when the server restarts. A guest's
+    /// stream counts its own lines instead, from 1, so its numbers say nothing
+    /// about events outside the grant.
     pub seq: u64,
     #[serde(flatten)]
     pub payload: SubscriptionStreamPayload,

@@ -1011,6 +1011,7 @@ fn project_pong(result: ResponseResult) -> Option<serde_json::Value> {
     // tools panel (Preview, view-only Terminal, Prompts, Files) scoped to the
     // granted agent's project folder; `events_v2`: guests may subscribe that
     // way, and clients follow `pane.tool_requested` only where it is announced.
+    // It covers the stream format, not the owner's all-pane entries.
     Some(serde_json::json!({
         "type": "pong",
         "version": version,
@@ -7765,6 +7766,8 @@ pub(super) mod tests {
         assert_eq!(event["event"], "pane_tool_requested", "{event}");
         assert_eq!(event["data"]["pane_id"], granted_pane, "{event}");
         assert_eq!(event["data"]["requested_at_ms"], 1002, "{event}");
+        // The other pane's request took a number at the server, not in this stream.
+        assert_eq!(event["seq"], 1, "{event}");
 
         drop(reader);
         handle.join().unwrap();
