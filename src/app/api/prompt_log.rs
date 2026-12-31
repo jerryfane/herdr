@@ -455,6 +455,7 @@ mod tests {
             text: text.into(),
             author,
             author_name,
+            author_via: None,
             origin,
         }
     }

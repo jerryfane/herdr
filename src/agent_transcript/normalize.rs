@@ -6,8 +6,8 @@ use serde_json::Value;
 
 use crate::api::schema::{
     AskForm, AskFormAnswer, AskFormStatus, AskQuestion, TopicSuggestionState, TranscriptAuthor,
-    TranscriptJobStatus, TranscriptNoteSource, TranscriptPlanItem, TranscriptSubagentStatus,
-    TranscriptTaskStatus, TranscriptTurnStatus,
+    TranscriptAuthorVia, TranscriptJobStatus, TranscriptNoteSource, TranscriptPlanItem,
+    TranscriptSubagentStatus, TranscriptTaskStatus, TranscriptTurnStatus,
 };
 
 pub(super) const DETAIL_MAX_CHARS: usize = 300;
@@ -19,7 +19,19 @@ pub(super) const THINKING_LEVELS: &[&str] = &["minimal", "low", "medium", "high"
 /// What herdr prefixes to every prompt a guest sends through HerdrUp
 /// (`crate::guest::store`) or an AI app sends through an MCP grant
 /// (`crate::guest::mcp`), so a transcript can tell guests from the owner.
-const GUEST_PROMPT_MARKERS: [&str; 2] = [" (via HerdrUp): ", " (via MCP): "];
+const GUEST_PROMPT_MARKERS: [(&str, Option<TranscriptAuthorVia>); 2] = [
+    (" (via HerdrUp): ", None),
+    (" (via MCP): ", Some(TranscriptAuthorVia::Mcp)),
+];
+
+/// Who wrote a user message, and its text without the guest label.
+pub(super) struct UserAuthor {
+    pub(super) author: TranscriptAuthor,
+    pub(super) name: Option<String>,
+    pub(super) via: Option<TranscriptAuthorVia>,
+    pub(super) text: String,
+}
+
 /// Arguments that say what a tool acted on, in the order worth showing.
 pub(super) const DETAIL_KEYS: &[&str] = &[
     "command", "path", "file", "pattern", "url", "query", "target", "task",
@@ -280,22 +292,31 @@ pub(super) fn content_text(content: &Value) -> String {
 
 /// Split a guest's `<name> (via HerdrUp): <text>` or `<name> (via MCP): <text>`
 /// prompt at whichever marker comes first: a later one is the guest's own text.
-pub(super) fn user_author(text: &str) -> (TranscriptAuthor, Option<String>, String) {
+pub(super) fn user_author(text: &str) -> UserAuthor {
     let split = GUEST_PROMPT_MARKERS
         .iter()
-        .filter_map(|marker| text.split_once(marker))
-        .min_by_key(|(name, _)| name.len());
-    if let Some((name, rest)) = split {
+        .filter_map(|(marker, via)| {
+            text.split_once(marker)
+                .map(|(name, rest)| (name, rest, *via))
+        })
+        .min_by_key(|(name, ..)| name.len());
+    if let Some((name, rest, via)) = split {
         let name = name.trim();
         if !name.is_empty() && !name.contains('\n') {
-            return (
-                TranscriptAuthor::Guest,
-                Some(name.to_owned()),
-                rest.to_owned(),
-            );
+            return UserAuthor {
+                author: TranscriptAuthor::Guest,
+                name: Some(name.to_owned()),
+                via,
+                text: rest.to_owned(),
+            };
         }
     }
-    (TranscriptAuthor::Owner, None, text.to_owned())
+    UserAuthor {
+        author: TranscriptAuthor::Owner,
+        name: None,
+        via: None,
+        text: text.to_owned(),
+    }
 }
 
 pub(super) fn is_final_stop(stop_reason: Option<&str>) -> bool {

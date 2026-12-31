@@ -942,13 +942,14 @@ fn mark_origins(entries: &mut [TranscriptEntry], marks: &[MarkedTurn]) {
 
 /// A user entry for `text`, with its author.
 fn user_entry(id: String, ts_ms: u64, text: &str) -> TranscriptEntry {
-    let (author, author_name, text) = normalize::user_author(text);
+    let sender = normalize::user_author(text);
     TranscriptEntry::User {
         id,
         ts_ms,
-        text,
-        author,
-        author_name,
+        text: sender.text,
+        author: sender.author,
+        author_name: sender.name,
+        author_via: sender.via,
         origin: None,
     }
 }

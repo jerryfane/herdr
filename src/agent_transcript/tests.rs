@@ -336,6 +336,7 @@ fn a_turn_maps_to_user_thinking_reply_and_turn_end() {
                 text: "Fix the flaky test".into(),
                 author: TranscriptAuthor::Owner,
                 author_name: None,
+                author_via: None,
             },
             TranscriptEntry::Thinking {
                 id: format!("{answer}:thinking"),
@@ -421,6 +422,9 @@ fn a_guest_prompt_is_attributed_and_its_prefix_stripped() {
     let wire = serde_json::to_value(&page.entries[0]).unwrap();
     assert_eq!(wire["author"], "guest");
     assert_eq!(wire["author_name"], "Ana");
+    assert!(wire.get("author_via").is_none());
+    let wire = serde_json::to_value(&page.entries[2]).unwrap();
+    assert_eq!(wire["author_via"], "mcp");
 }
 
 #[test]
