@@ -1009,7 +1009,8 @@ fn project_pong(result: ResponseResult) -> Option<serde_json::Value> {
     // `agent_transcript_ci`: guests see review conversations and CI checks for
     // the granted agent; `fs_read_file` and `guest_tools`: guests get the Chat
     // tools panel (Preview, view-only Terminal, Prompts, Files) scoped to the
-    // granted agent's project folder.
+    // granted agent's project folder; `events_v2`: guests may subscribe that
+    // way, and clients follow `pane.tool_requested` only where it is announced.
     Some(serde_json::json!({
         "type": "pong",
         "version": version,
@@ -1037,7 +1038,8 @@ fn project_pong(result: ResponseResult) -> Option<serde_json::Value> {
             "guest_tools": true,
             "pane_show_tool": true,
             "pane_show_tool_url": true,
-            "agent_files": true
+            "agent_files": true,
+            "events_v2": true
         },
     }))
 }
@@ -7719,6 +7721,55 @@ pub(super) mod tests {
         handle.join().unwrap();
     }
 
+    /// Clients follow tool requests with `events_v2`; the grant filters that stream too.
+    #[test]
+    fn guest_events_v2_stream_carries_only_the_granted_panes_tool_requests() {
+        let harness = start("tool-requested-v2");
+        let guest = harness.admit();
+        let granted_pane = harness.pane_ids[0].clone();
+        let (mut reader, handle) = harness.open(
+            &guest,
+            json!({
+                "id": "sub_tool_v2",
+                "method": "events.subscribe",
+                "params": {
+                    "events_v2": true,
+                    "subscriptions": [{"type": "pane.tool_requested"}]
+                }
+            }),
+        );
+        let mut ack_line = String::new();
+        reader.read_line(&mut ack_line).unwrap();
+        let ack: Value = serde_json::from_str(&ack_line).unwrap();
+        assert_eq!(ack["result"]["type"], "subscription_started", "{ack}");
+
+        for (pane_id, requested_at_ms) in [
+            (harness.pane_ids[1].clone(), 1001),
+            (granted_pane.clone(), 1002),
+        ] {
+            harness.event_hub.push(crate::api::schema::EventEnvelope {
+                event: crate::api::schema::EventKind::PaneToolRequested,
+                data: crate::api::schema::EventData::PaneToolRequested {
+                    pane_id,
+                    tool: crate::api::schema::PaneToolKind::Files,
+                    path: None,
+                    terminal_id: None,
+                    url: None,
+                    requested_at_ms,
+                },
+            });
+        }
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let event: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(event["event"], "pane_tool_requested", "{event}");
+        assert_eq!(event["data"]["pane_id"], granted_pane, "{event}");
+        assert_eq!(event["data"]["requested_at_ms"], 1002, "{event}");
+
+        drop(reader);
+        handle.join().unwrap();
+    }
+
     #[test]
     fn attack_9_and_section_9_10_guest_site_gates() {
         let harness = start("site-gates");
@@ -10002,7 +10053,8 @@ pub(super) mod tests {
                 "guest_tools": true,
                 "pane_show_tool": true,
                 "pane_show_tool_url": true,
-                "agent_files": true
+                "agent_files": true,
+                "events_v2": true
             }),
             "only what the gate serves"
         );
