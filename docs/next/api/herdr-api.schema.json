@@ -25831,7 +25831,7 @@
           ]
         },
         "TranscriptAuthor": {
-          "description": "Who wrote a `user` entry: the owner at the terminal, or a guest whose prompt\narrived through HerdrUp with the `<name> (via HerdrUp): ` prefix.",
+          "description": "Who wrote a `user` entry: the owner at the terminal, or a guest whose prompt\narrived with the `<name> (via HerdrUp): ` prefix, or `<name> (via MCP): `\nfrom an AI app.",
           "enum": [
             "owner",
             "guest"

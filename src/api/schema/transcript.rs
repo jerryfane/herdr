@@ -144,7 +144,8 @@ pub enum TranscriptRelayDirection {
 }
 
 /// Who wrote a `user` entry: the owner at the terminal, or a guest whose prompt
-/// arrived through HerdrUp with the `<name> (via HerdrUp): ` prefix.
+/// arrived with the `<name> (via HerdrUp): ` prefix, or `<name> (via MCP): `
+/// from an AI app.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum TranscriptAuthor {

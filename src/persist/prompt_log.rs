@@ -1500,8 +1500,9 @@ fn collapse_whitespace(text: &str) -> String {
 /// Whether `reported` (a user message an integration saw enter the
 /// conversation, whitespace-collapsed) is the prompt `entry` logged, compared
 /// with the text Herdr submitted: a guest prompt reaches the agent behind the
-/// guest's label (`crate::guest::store::guest_label`), which the log does
-/// not show. A stored text truncated at [`MAX_TEXT_BYTES`] matches as a prefix.
+/// guest's label (`crate::guest::store::guest_label`, or
+/// `crate::guest::mcp::mcp_label` from an AI app), which the log does not
+/// show. A stored text truncated at [`MAX_TEXT_BYTES`] matches as a prefix.
 fn prompt_text_matches(entry: &PromptLogEntry, reported: &str) -> bool {
     let Some(text) = entry.text.as_deref() else {
         return false;
@@ -1509,23 +1510,26 @@ fn prompt_text_matches(entry: &PromptLogEntry, reported: &str) -> bool {
     if text.trim().is_empty() {
         return false;
     }
-    let submitted = match (entry.author, entry.guest.as_ref()) {
-        (PromptLogAuthor::Owner, _) => collapse_whitespace(text),
-        #[cfg(unix)]
-        (PromptLogAuthor::Guest, Some(guest)) => {
-            let mut labelled = crate::guest::store::guest_label(&guest.name);
-            labelled.push_str(text);
-            collapse_whitespace(&labelled)
+    let matches = |submitted: &str| {
+        if entry.text_truncated {
+            reported.starts_with(submitted)
+        } else {
+            reported == submitted
         }
+    };
+    match (entry.author, entry.guest.as_ref()) {
+        (PromptLogAuthor::Owner, _) => matches(&collapse_whitespace(text)),
+        #[cfg(unix)]
+        (PromptLogAuthor::Guest, Some(guest)) => [
+            crate::guest::store::guest_label(&guest.name),
+            crate::guest::mcp::mcp_label(&guest.name),
+        ]
+        .into_iter()
+        .any(|label| matches(&collapse_whitespace(&(label + text)))),
         // Herdr serves guests only on unix; elsewhere no report names a guest prompt.
         #[cfg(not(unix))]
-        (PromptLogAuthor::Guest, Some(_)) => return false,
-        (PromptLogAuthor::Guest, None) => return false,
-    };
-    if entry.text_truncated {
-        reported.starts_with(&submitted)
-    } else {
-        reported == submitted
+        (PromptLogAuthor::Guest, Some(_)) => false,
+        (PromptLogAuthor::Guest, None) => false,
     }
 }
 
@@ -2526,6 +2530,31 @@ mod tests {
             2_500
         ));
         assert_eq!(state_of(&log, &labelled), Some(PromptLogState::Working));
+
+        // An AI app's prompt arrives behind the grant's own label.
+        let from_app = chat(
+            &mut log,
+            1_450,
+            "term-1",
+            PromptLogAuthor::Guest,
+            "check it",
+            true,
+        );
+        assert!(!report(
+            &mut log,
+            "term-1",
+            Some("bob (via MCP): check it"),
+            None,
+            2_510
+        ));
+        assert!(report(
+            &mut log,
+            "term-1",
+            Some("alice (via MCP): check it"),
+            None,
+            2_520
+        ));
+        assert_eq!(state_of(&log, &from_app), Some(PromptLogState::Working));
 
         let long_guest = chat(
             &mut log,

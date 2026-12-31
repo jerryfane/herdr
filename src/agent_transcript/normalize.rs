@@ -17,8 +17,9 @@ pub(super) const SUMMARY_TEXT: &str = "Earlier messages were summarised";
 /// omp's effort levels worth showing; `off`, `inherit` and unknown values are not.
 pub(super) const THINKING_LEVELS: &[&str] = &["minimal", "low", "medium", "high", "xhigh", "max"];
 /// What herdr prefixes to every prompt a guest sends through HerdrUp
-/// (`crate::guest::store`), so a transcript can tell guests from the owner.
-const GUEST_PROMPT_MARKER: &str = " (via HerdrUp): ";
+/// (`crate::guest::store`) or an AI app sends through an MCP grant
+/// (`crate::guest::mcp`), so a transcript can tell guests from the owner.
+const GUEST_PROMPT_MARKERS: [&str; 2] = [" (via HerdrUp): ", " (via MCP): "];
 /// Arguments that say what a tool acted on, in the order worth showing.
 pub(super) const DETAIL_KEYS: &[&str] = &[
     "command", "path", "file", "pattern", "url", "query", "target", "task",
@@ -277,9 +278,14 @@ pub(super) fn content_text(content: &Value) -> String {
     }
 }
 
-/// Split a guest's `<name> (via HerdrUp): <text>` prompt.
+/// Split a guest's `<name> (via HerdrUp): <text>` or `<name> (via MCP): <text>`
+/// prompt at whichever marker comes first: a later one is the guest's own text.
 pub(super) fn user_author(text: &str) -> (TranscriptAuthor, Option<String>, String) {
-    if let Some((name, rest)) = text.split_once(GUEST_PROMPT_MARKER) {
+    let split = GUEST_PROMPT_MARKERS
+        .iter()
+        .filter_map(|marker| text.split_once(marker))
+        .min_by_key(|(name, _)| name.len());
+    if let Some((name, rest)) = split {
         let name = name.trim();
         if !name.is_empty() && !name.contains('\n') {
             return (
