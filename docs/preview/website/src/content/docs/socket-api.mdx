@@ -1152,7 +1152,9 @@ events carry that event's number; lines Herdr derives from pane state (an
 initial status, a snapshot status change, `pane.output_matched`,
 `pane.scroll_changed`) carry the sequence the stream had read through, so
 several lines can share a number. Each poll delivers every matching event, in
-server order, across all entries of the request.
+server order, across all entries of the request. A guest's stream counts its own
+lines instead, starting at 1, so its numbers say nothing about events outside
+the grant; a `lagged` line there takes one number, however much was missed.
 
 `pane.agent_status_changed` and `pane.turn_completed` accept an omitted
 `pane_id`, which watches every pane, including panes created after the
