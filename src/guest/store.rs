@@ -94,7 +94,7 @@ pub(crate) fn valid_guest_name(name: &str) -> bool {
 }
 
 pub(crate) fn guest_label(name: &str) -> String {
-    format!("{name} (via HerdrUp): ")
+    format!("{name}{}", crate::api::schema::GUEST_PROMPT_MARKER)
 }
 
 pub(crate) fn now_ms() -> u64 {

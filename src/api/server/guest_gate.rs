@@ -2054,6 +2054,7 @@ fn serve_mcp_request(
             params.guest_prompt = Some(crate::api::schema::GuestPromptContext {
                 id: mcp.grant_id.clone(),
                 name: current.label.clone(),
+                via: Some(crate::api::schema::TranscriptAuthorVia::Mcp),
                 raw_text,
                 revoked: crate::api::schema::GuestRevocationCheck::new(move || {
                     live_watch.tripped()
@@ -3203,6 +3204,7 @@ fn serve_request(
             params.guest_prompt = Some(crate::api::schema::GuestPromptContext {
                 id: guest.guest_id.clone(),
                 name: guest.name.clone(),
+                via: None,
                 raw_text,
                 revoked: crate::api::schema::GuestRevocationCheck::new(move || {
                     live_watch.tripped()

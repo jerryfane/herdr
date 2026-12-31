@@ -501,7 +501,7 @@ pub(crate) fn wants_link_in(dir: &Path, now: u64) -> bool {
 }
 
 pub(crate) fn mcp_label(label: &str) -> String {
-    format!("{label} (via MCP): ")
+    format!("{label}{}", crate::api::schema::MCP_PROMPT_MARKER)
 }
 
 /// Fresh snapshot of a live MCP grant, loaded per request in `guest_gate.rs`.

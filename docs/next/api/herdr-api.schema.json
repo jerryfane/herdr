@@ -21444,6 +21444,17 @@
             },
             "name": {
               "type": "string"
+            },
+            "via": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/TranscriptAuthorVia"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "`mcp` when the prompt came from an AI app; absent for one sent through\nHerdrUp and on entries of older servers."
             }
           },
           "required": [

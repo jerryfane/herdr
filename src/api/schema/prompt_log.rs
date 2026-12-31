@@ -3,6 +3,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::TranscriptAuthorVia;
+
 /// Who authored a logged prompt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -16,6 +18,10 @@ pub enum PromptLogAuthor {
 pub struct PromptLogGuest {
     pub id: String,
     pub name: String,
+    /// `mcp` when the prompt came from an AI app; absent for one sent through
+    /// HerdrUp and on entries of older servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<TranscriptAuthorVia>,
 }
 
 /// How a prompt reached the agent.
@@ -139,7 +145,9 @@ pub struct PromptLogMarkReadParams {
 pub(crate) struct GuestPromptContext {
     pub id: String,
     pub name: String,
-    /// Original prompt text before the `<name> (via HerdrUp): ` label was prepended.
+    /// `Mcp` for an AI app's grant; `None` for a HerdrUp guest.
+    pub via: Option<TranscriptAuthorVia>,
+    /// Original prompt text before the guest's label was prepended.
     pub raw_text: String,
     /// The guest's revocation, rechecked at the prompt's write boundary.
     pub revoked: GuestRevocationCheck,
