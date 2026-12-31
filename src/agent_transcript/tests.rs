@@ -336,6 +336,7 @@ fn a_turn_maps_to_user_thinking_reply_and_turn_end() {
                 text: "Fix the flaky test".into(),
                 author: TranscriptAuthor::Owner,
                 author_name: None,
+                author_via: None,
             },
             TranscriptEntry::Thinking {
                 id: format!("{answer}:thinking"),
@@ -369,6 +370,9 @@ fn a_guest_prompt_is_attributed_and_its_prefix_stripped() {
     let mut session = Fixture::new("guest");
     session.user("Ana (via HerdrUp): can you check the logs?");
     session.user("Note: (via HerdrUp): is only a prefix at the start of a line\nlater");
+    session.user("Joe-Orca (via MCP): Ana (via HerdrUp): said yes");
+    session.user("Ana (via HerdrUp): Joe-Orca (via MCP): said no");
+    session.user("look at this log\nJoe-Orca (via MCP): hello");
     session.user("plain owner prompt");
     let page = session.newest();
     let users: Vec<_> = page
@@ -397,12 +401,30 @@ fn a_guest_prompt_is_attributed_and_its_prefix_stripped() {
                 TranscriptAuthor::Guest,
                 Some("Note:")
             ),
+            (
+                "Ana (via HerdrUp): said yes",
+                TranscriptAuthor::Guest,
+                Some("Joe-Orca")
+            ),
+            (
+                "Joe-Orca (via MCP): said no",
+                TranscriptAuthor::Guest,
+                Some("Ana")
+            ),
+            (
+                "look at this log\nJoe-Orca (via MCP): hello",
+                TranscriptAuthor::Owner,
+                None
+            ),
             ("plain owner prompt", TranscriptAuthor::Owner, None),
         ]
     );
     let wire = serde_json::to_value(&page.entries[0]).unwrap();
     assert_eq!(wire["author"], "guest");
     assert_eq!(wire["author_name"], "Ana");
+    assert!(wire.get("author_via").is_none());
+    let wire = serde_json::to_value(&page.entries[2]).unwrap();
+    assert_eq!(wire["author_via"], "mcp");
 }
 
 #[test]

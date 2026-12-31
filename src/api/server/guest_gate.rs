@@ -8614,6 +8614,7 @@ pub(super) mod tests {
             text: "prompt".into(),
             author: TranscriptAuthor::Owner,
             author_name: None,
+            author_via: None,
             origin: None,
         };
         let note = TranscriptEntry::Note {
@@ -8758,6 +8759,7 @@ pub(super) mod tests {
             text: "prompt".into(),
             author: TranscriptAuthor::Owner,
             author_name: None,
+            author_via: None,
             origin,
         };
         let projected = project_transcript(ResponseResult::AgentTranscript {

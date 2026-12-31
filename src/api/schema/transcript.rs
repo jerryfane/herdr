@@ -144,7 +144,8 @@ pub enum TranscriptRelayDirection {
 }
 
 /// Who wrote a `user` entry: the owner at the terminal, or a guest whose prompt
-/// arrived through HerdrUp with the `<name> (via HerdrUp): ` prefix.
+/// arrived with the `<name> (via HerdrUp): ` prefix, or `<name> (via MCP): `
+/// from an AI app.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum TranscriptAuthor {
@@ -600,6 +601,13 @@ pub struct TranscriptSentMessage {
     pub text_truncated: bool,
 }
 
+/// How a guest's prompt arrived, when not through HerdrUp.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TranscriptAuthorVia {
+    Mcp,
+}
+
 /// One chat entry. Every entry has a stable, unique `id` and a `ts_ms`
 /// (milliseconds since the Unix epoch); clients ignore kinds they do not know.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -612,6 +620,10 @@ pub enum TranscriptEntry {
         author: TranscriptAuthor,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         author_name: Option<String>,
+        /// `mcp` when a guest's prompt came from an AI app; absent for one sent
+        /// through HerdrUp, for the owner's and on older servers.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        author_via: Option<TranscriptAuthorVia>,
         /// `mine` when herdr brokered this prompt for the owner's app
         /// (`agent.prompt` with `"input_source": "app"`; servers advertising
         /// `capabilities.transcript_owner_origin` only). `other` when it

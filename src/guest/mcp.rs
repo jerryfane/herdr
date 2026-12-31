@@ -500,6 +500,10 @@ pub(crate) fn wants_link_in(dir: &Path, now: u64) -> bool {
         .is_ok_and(|store| store.grants.iter().any(|grant| grant.wants_link(now)))
 }
 
+pub(crate) fn mcp_label(label: &str) -> String {
+    format!("{label} (via MCP): ")
+}
+
 /// Fresh snapshot of a live MCP grant, loaded per request in `guest_gate.rs`.
 #[derive(Debug, Clone)]
 pub(crate) struct McpGrantSnapshot {
@@ -510,7 +514,7 @@ pub(crate) struct McpGrantSnapshot {
 impl McpGrantSnapshot {
     /// Prompt prefix: `<label> (via MCP): `.
     pub(crate) fn label_prefix(&self) -> String {
-        format!("{} (via MCP): ", self.label)
+        mcp_label(&self.label)
     }
 
     /// Whether `agent` is currently allowed by this grant's `agents` allowlist.

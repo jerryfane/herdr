@@ -25831,10 +25831,17 @@
           ]
         },
         "TranscriptAuthor": {
-          "description": "Who wrote a `user` entry: the owner at the terminal, or a guest whose prompt\narrived through HerdrUp with the `<name> (via HerdrUp): ` prefix.",
+          "description": "Who wrote a `user` entry: the owner at the terminal, or a guest whose prompt\narrived with the `<name> (via HerdrUp): ` prefix, or `<name> (via MCP): `\nfrom an AI app.",
           "enum": [
             "owner",
             "guest"
+          ],
+          "type": "string"
+        },
+        "TranscriptAuthorVia": {
+          "description": "How a guest's prompt arrived, when not through HerdrUp.",
+          "enum": [
+            "mcp"
           ],
           "type": "string"
         },
@@ -26084,6 +26091,17 @@
                     "string",
                     "null"
                   ]
+                },
+                "author_via": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/schemas/success_response/$defs/TranscriptAuthorVia"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "`mcp` when a guest's prompt came from an AI app; absent for one sent\nthrough HerdrUp, for the owner's and on older servers."
                 },
                 "id": {
                   "type": "string"
