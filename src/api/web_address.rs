@@ -1,6 +1,8 @@
 //! What an address passed to `pane.show_tool` points at.
 
-use std::net::{Ipv4Addr, Ipv6Addr};
+#[cfg(any(unix, test))]
+use std::net::Ipv4Addr;
+use std::net::Ipv6Addr;
 
 /// The host of an http or https address, `None` when it is not one. An IPv6
 /// host keeps its brackets.
@@ -37,6 +39,8 @@ pub(crate) fn host(url: &str) -> Option<&str> {
 }
 
 /// Whether the address is a site on the pane's own computer and carries no login.
+/// Only guest access asks, and that is not built on Windows.
+#[cfg(any(unix, test))]
 pub(crate) fn is_local_site(url: &str) -> bool {
     let Some(host) = host(url) else {
         return false;
@@ -61,6 +65,7 @@ pub(crate) fn is_local_site(url: &str) -> bool {
         || host.parse::<Ipv4Addr>().is_ok_and(is_local_v4)
 }
 
+#[cfg(any(unix, test))]
 fn is_local_v4(addr: Ipv4Addr) -> bool {
     addr.is_loopback() || addr.is_unspecified()
 }
