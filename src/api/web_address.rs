@@ -1,19 +1,24 @@
 //! What an address passed to `pane.show_tool` points at.
 
-#[cfg(any(unix, test))]
-use std::net::Ipv4Addr;
 use std::net::Ipv6Addr;
+
+/// What stands between `://` and the path: login, host and port.
+pub(crate) fn authority(url: &str) -> Option<&str> {
+    let (_, rest) = url.split_once("://")?;
+    rest.split(['/', '?', '#']).next()
+}
 
 /// The host of an http or https address, `None` when it is not one. An IPv6
 /// host keeps its brackets.
 pub(crate) fn host(url: &str) -> Option<&str> {
-    let (scheme, rest) = url.split_once("://")?;
+    let (scheme, _) = url.split_once("://")?;
     if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
         return None;
     }
-    let authority = rest.split(['/', '?', '#']).next()?;
+    let authority = authority(url)?;
     // Browsers read a backslash as a slash, so the host would be another one.
-    if authority.contains('\\') {
+    // Joiners are part of words in a path, but nobody sees them in a host.
+    if authority.contains(['\\', '\u{200c}', '\u{200d}']) {
         return None;
     }
     let host_port = authority.rsplit('@').next()?;
@@ -36,68 +41,4 @@ pub(crate) fn host(url: &str) -> Option<&str> {
         }
     }
     Some(host)
-}
-
-/// Whether the address is a site on the pane's own computer and carries no login.
-/// Only guest access asks, and that is not built on Windows.
-#[cfg(any(unix, test))]
-pub(crate) fn is_local_site(url: &str) -> bool {
-    let Some(host) = host(url) else {
-        return false;
-    };
-    let has_login = url
-        .split_once("://")
-        .and_then(|(_, rest)| rest.split(['/', '?', '#']).next())
-        .is_some_and(|authority| authority.contains('@'));
-    if has_login {
-        return false;
-    }
-    if let Some(v6) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
-        return v6.parse::<Ipv6Addr>().is_ok_and(|addr| {
-            addr.is_loopback()
-                || addr.is_unspecified()
-                || addr.to_ipv4_mapped().is_some_and(is_local_v4)
-        });
-    }
-    let host = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
-    host == "localhost"
-        || host.ends_with(".localhost")
-        || host.parse::<Ipv4Addr>().is_ok_and(is_local_v4)
-}
-
-#[cfg(any(unix, test))]
-fn is_local_v4(addr: Ipv4Addr) -> bool {
-    addr.is_loopback() || addr.is_unspecified()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn local_sites_are_only_those_on_the_same_computer() {
-        for url in [
-            "http://localhost:5173/shop?id=1",
-            "HTTP://LOCALHOST.",
-            "http://shop.localhost:3000",
-            "http://127.0.0.1:8080/@user",
-            "https://0.0.0.0:8443",
-            "http://[::1]:5173/",
-            "http://[::ffff:127.0.0.1]/",
-        ] {
-            assert!(is_local_site(url), "{url}");
-        }
-        for url in [
-            "http://10.0.0.5:8080/?token=PROBE",
-            "http://localhost.example.com",
-            "http://localhost@example.com/",
-            "http://example.com/localhost",
-            "http://me:secret@localhost:5173/",
-            "http://localhost\\@example.com",
-            "http://[2001:db8::1]/",
-            "http://notlocalhost/",
-        ] {
-            assert!(!is_local_site(url), "{url}");
-        }
-    }
 }

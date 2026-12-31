@@ -1009,7 +1009,8 @@ fn project_pong(result: ResponseResult) -> Option<serde_json::Value> {
     // `agent_transcript_ci`: guests see review conversations and CI checks for
     // the granted agent; `fs_read_file` and `guest_tools`: guests get the Chat
     // tools panel (Preview, view-only Terminal, Prompts, Files) scoped to the
-    // granted agent's project folder.
+    // granted agent's project folder; `events_v2`: guests may subscribe that
+    // way, and clients follow `pane.tool_requested` only where it is announced.
     Some(serde_json::json!({
         "type": "pong",
         "version": version,
@@ -1037,9 +1038,36 @@ fn project_pong(result: ResponseResult) -> Option<serde_json::Value> {
             "guest_tools": true,
             "pane_show_tool": true,
             "pane_show_tool_url": true,
-            "agent_files": true
+            "agent_files": true,
+            "events_v2": true
         },
     }))
+}
+
+/// The part of an address a guest may see: only of a site on the pane's own
+/// computer, and only up to the query, because local tools put logins there.
+fn guest_site_url(url: &str) -> Option<&str> {
+    let host = crate::api::web_address::host(url)?;
+    if crate::api::web_address::authority(url)?.contains('@') {
+        return None;
+    }
+    let is_local_v4 = |addr: std::net::Ipv4Addr| addr.is_loopback() || addr.is_unspecified();
+    let local = if let Some(v6) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        v6.parse::<std::net::Ipv6Addr>().is_ok_and(|addr| {
+            addr.is_loopback()
+                || addr.is_unspecified()
+                || addr.to_ipv4_mapped().is_some_and(is_local_v4)
+        })
+    } else {
+        let host = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
+        host == "localhost"
+            || host.ends_with(".localhost")
+            || host.parse::<std::net::Ipv4Addr>().is_ok_and(is_local_v4)
+    };
+    if !local {
+        return None;
+    }
+    url.split(['?', '#']).next()
 }
 
 /// Only forward `pane.tool_requested` events for a pane currently granted to
@@ -1116,7 +1144,8 @@ fn guest_files_revision(
 
 /// Filter and project subscription payloads for a guest stream:
 /// - `pane.tool_requested`: only for granted live panes/terminals; an address
-///   outside the pane's own computer is taken out, the guest shares only its sites.
+///   outside the pane's own computer is taken out, the guest shares only its
+///   sites, and a local one loses its query and fragment.
 /// - `site.list_changed`: only with `share_sites`, only for a granted live pane.
 /// - `agent.files_changed`: only when the guest-openable file list for that
 ///   granted pane actually changed; rewrites `revision` to the guest-filtered
@@ -1141,12 +1170,7 @@ fn guest_filter_subscription_payload(
         if let crate::api::schema::SubscriptionStreamPayload::Event(envelope) = payload {
             if let crate::api::schema::EventData::PaneToolRequested { url, .. } = &mut envelope.data
             {
-                if url
-                    .as_deref()
-                    .is_some_and(|url| !crate::api::web_address::is_local_site(url))
-                {
-                    *url = None;
-                }
+                *url = url.as_deref().and_then(guest_site_url).map(str::to_owned);
             }
         }
         return true;
@@ -7697,6 +7721,55 @@ pub(super) mod tests {
         handle.join().unwrap();
     }
 
+    /// Clients follow tool requests with `events_v2`; the grant filters that stream too.
+    #[test]
+    fn guest_events_v2_stream_carries_only_the_granted_panes_tool_requests() {
+        let harness = start("tool-requested-v2");
+        let guest = harness.admit();
+        let granted_pane = harness.pane_ids[0].clone();
+        let (mut reader, handle) = harness.open(
+            &guest,
+            json!({
+                "id": "sub_tool_v2",
+                "method": "events.subscribe",
+                "params": {
+                    "events_v2": true,
+                    "subscriptions": [{"type": "pane.tool_requested"}]
+                }
+            }),
+        );
+        let mut ack_line = String::new();
+        reader.read_line(&mut ack_line).unwrap();
+        let ack: Value = serde_json::from_str(&ack_line).unwrap();
+        assert_eq!(ack["result"]["type"], "subscription_started", "{ack}");
+
+        for (pane_id, requested_at_ms) in [
+            (harness.pane_ids[1].clone(), 1001),
+            (granted_pane.clone(), 1002),
+        ] {
+            harness.event_hub.push(crate::api::schema::EventEnvelope {
+                event: crate::api::schema::EventKind::PaneToolRequested,
+                data: crate::api::schema::EventData::PaneToolRequested {
+                    pane_id,
+                    tool: crate::api::schema::PaneToolKind::Files,
+                    path: None,
+                    terminal_id: None,
+                    url: None,
+                    requested_at_ms,
+                },
+            });
+        }
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let event: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(event["event"], "pane_tool_requested", "{event}");
+        assert_eq!(event["data"]["pane_id"], granted_pane, "{event}");
+        assert_eq!(event["data"]["requested_at_ms"], 1002, "{event}");
+
+        drop(reader);
+        handle.join().unwrap();
+    }
+
     #[test]
     fn attack_9_and_section_9_10_guest_site_gates() {
         let harness = start("site-gates");
@@ -7803,7 +7876,7 @@ pub(super) mod tests {
                 tool: crate::api::schema::PaneToolKind::Browser,
                 path: None,
                 terminal_id: None,
-                url: Some("http://localhost:5173/shop".into()),
+                url: Some("http://localhost:5173/shop?token=PROBE#PROBE".into()),
                 requested_at_ms: 2004,
             },
         });
@@ -7836,6 +7909,40 @@ pub(super) mod tests {
         assert_eq!(slev["data"]["pane_id"], granted_pane, "{slev}");
         drop(reader2);
         handle2.join().unwrap();
+    }
+
+    #[test]
+    fn guests_see_only_local_addresses_without_query() {
+        for (url, seen) in [
+            (
+                "http://localhost:8888/lab?token=PROBE",
+                "http://localhost:8888/lab",
+            ),
+            (
+                "http://localhost:5173/#access_token=PROBE",
+                "http://localhost:5173/",
+            ),
+            ("HTTP://LOCALHOST.", "HTTP://LOCALHOST."),
+            ("http://shop.localhost:3000", "http://shop.localhost:3000"),
+            ("http://127.0.0.1:8080/@user", "http://127.0.0.1:8080/@user"),
+            ("https://0.0.0.0:8443", "https://0.0.0.0:8443"),
+            ("http://[::1]:5173/", "http://[::1]:5173/"),
+            ("http://[::ffff:127.0.0.1]/", "http://[::ffff:127.0.0.1]/"),
+        ] {
+            assert_eq!(guest_site_url(url), Some(seen), "{url}");
+        }
+        for url in [
+            "http://10.0.0.5:8080/?token=PROBE",
+            "http://localhost.example.com",
+            "http://localhost@example.com/",
+            "http://example.com/localhost",
+            "http://me:secret@localhost:5173/",
+            "http://localhost\\@example.com",
+            "http://[2001:db8::1]/",
+            "http://notlocalhost/",
+        ] {
+            assert_eq!(guest_site_url(url), None, "{url}");
+        }
     }
 
     #[test]
@@ -9946,7 +10053,8 @@ pub(super) mod tests {
                 "guest_tools": true,
                 "pane_show_tool": true,
                 "pane_show_tool_url": true,
-                "agent_files": true
+                "agent_files": true,
+                "events_v2": true
             }),
             "only what the gate serves"
         );
