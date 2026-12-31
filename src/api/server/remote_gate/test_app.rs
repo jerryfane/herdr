@@ -348,19 +348,9 @@ impl Harness {
 
     /// The granted agent's process ends: the pane is left with its shell.
     pub(in crate::api::server) fn agent_exits(&self) {
-        self.control
-            .send(Box::new(|app: &mut App| {
-                let pane = app.state.workspaces[0].tabs[0].root_pane;
-                let terminal_id = app.state.workspaces[0].tabs[0].panes[&pane]
-                    .attached_terminal_id
-                    .clone();
-                app.state
-                    .terminals
-                    .get_mut(&terminal_id)
-                    .unwrap()
-                    .set_detected_state(None, crate::detect::AgentState::Idle);
-            }))
-            .unwrap();
+        self.with_granted_terminal(|terminal| {
+            terminal.set_detected_state(None, crate::detect::AgentState::Idle);
+        });
     }
 }
 
