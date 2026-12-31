@@ -601,6 +601,12 @@ pub struct TranscriptSentMessage {
     pub text_truncated: bool,
 }
 
+/// What herdr puts between a guest's name and their prompt, from HerdrUp and
+/// from an AI app: written by the label builders (`crate::guest`), read back
+/// by the transcript.
+pub(crate) const GUEST_PROMPT_MARKER: &str = " (via HerdrUp): ";
+pub(crate) const MCP_PROMPT_MARKER: &str = " (via MCP): ";
+
 /// How a guest's prompt arrived, when not through HerdrUp.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]

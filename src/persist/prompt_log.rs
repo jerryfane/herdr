@@ -1501,8 +1501,8 @@ fn collapse_whitespace(text: &str) -> String {
 /// conversation, whitespace-collapsed) is the prompt `entry` logged, compared
 /// with the text Herdr submitted: a guest prompt reaches the agent behind the
 /// guest's label (`crate::guest::store::guest_label`, or
-/// `crate::guest::mcp::mcp_label` from an AI app), which the log does not
-/// show. A stored text truncated at [`MAX_TEXT_BYTES`] matches as a prefix.
+/// `crate::guest::mcp::mcp_label` from an AI app, by `guest.via`), which the
+/// log does not show. A stored text truncated at [`MAX_TEXT_BYTES`] matches as a prefix.
 fn prompt_text_matches(entry: &PromptLogEntry, reported: &str) -> bool {
     let Some(text) = entry.text.as_deref() else {
         return false;
@@ -1520,12 +1520,15 @@ fn prompt_text_matches(entry: &PromptLogEntry, reported: &str) -> bool {
     match (entry.author, entry.guest.as_ref()) {
         (PromptLogAuthor::Owner, _) => matches(&collapse_whitespace(text)),
         #[cfg(unix)]
-        (PromptLogAuthor::Guest, Some(guest)) => [
-            crate::guest::store::guest_label(&guest.name),
-            crate::guest::mcp::mcp_label(&guest.name),
-        ]
-        .into_iter()
-        .any(|label| matches(&collapse_whitespace(&(label + text)))),
+        (PromptLogAuthor::Guest, Some(guest)) => {
+            let label = match guest.via {
+                None => crate::guest::store::guest_label(&guest.name),
+                Some(crate::api::schema::TranscriptAuthorVia::Mcp) => {
+                    crate::guest::mcp::mcp_label(&guest.name)
+                }
+            };
+            matches(&collapse_whitespace(&(label + text)))
+        }
         // Herdr serves guests only on unix; elsewhere no report names a guest prompt.
         #[cfg(not(unix))]
         (PromptLogAuthor::Guest, Some(_)) => false,
@@ -1826,6 +1829,7 @@ mod tests {
         let guest = (author == PromptLogAuthor::Guest).then(|| PromptLogGuest {
             id: "g-1".into(),
             name: "alice".into(),
+            via: None,
         });
         log.record_chat_prompt(
             now_ms,
@@ -2531,15 +2535,32 @@ mod tests {
         ));
         assert_eq!(state_of(&log, &labelled), Some(PromptLogState::Working));
 
-        // An AI app's prompt arrives behind the grant's own label.
-        let from_app = chat(
+        // An AI app's prompt arrives behind the grant's own label, which is not
+        // that of a HerdrUp guest with the same name and words waiting before it.
+        let from_guest = chat(
             &mut log,
-            1_450,
+            1_440,
             "term-1",
             PromptLogAuthor::Guest,
             "check it",
             true,
         );
+        let from_app = log.record_chat_prompt(
+            1_450,
+            "w1:p1".into(),
+            "term-1".into(),
+            Some("omp".into()),
+            Some("jarvis".into()),
+            PromptLogAuthor::Guest,
+            Some(PromptLogGuest {
+                id: "mcp-1".into(),
+                name: "alice".into(),
+                via: Some(crate::api::schema::TranscriptAuthorVia::Mcp),
+            }),
+            "check it",
+            true,
+        );
+        assert!(log.settle_chat_prompt(&from_app, true, 1_450));
         assert!(!report(
             &mut log,
             "term-1",
@@ -2555,6 +2576,7 @@ mod tests {
             2_520
         ));
         assert_eq!(state_of(&log, &from_app), Some(PromptLogState::Working));
+        assert_eq!(state_of(&log, &from_guest), Some(PromptLogState::Replied));
 
         let long_guest = chat(
             &mut log,

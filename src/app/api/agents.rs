@@ -2502,6 +2502,7 @@ impl App {
                 Some(crate::api::schema::PromptLogGuest {
                     id: guest.id.clone(),
                     name: guest.name.clone(),
+                    via: guest.via,
                 }),
                 &guest.raw_text,
                 agent_was_working,
@@ -7152,6 +7153,7 @@ How is Antigravity doing this session? (optional)
                 guest_prompt: Some(crate::api::schema::GuestPromptContext {
                     id: "guest-1".into(),
                     name: "Ana".into(),
+                    via: None,
                     raw_text: "fix the build".into(),
                     revoked: crate::api::schema::GuestRevocationCheck::new(|| true),
                 }),
@@ -13262,6 +13264,7 @@ How is Antigravity doing this session? (optional)
                     guest_prompt: Some(crate::api::schema::GuestPromptContext {
                         id: "guest-1".into(),
                         name: "Ana".into(),
+                        via: None,
                         raw_text: "fix the build".into(),
                         revoked: crate::api::schema::GuestRevocationCheck::new(|| false),
                     }),

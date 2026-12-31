@@ -7,7 +7,8 @@ use serde_json::Value;
 use crate::api::schema::{
     AskForm, AskFormAnswer, AskFormStatus, AskQuestion, TopicSuggestionState, TranscriptAuthor,
     TranscriptAuthorVia, TranscriptJobStatus, TranscriptNoteSource, TranscriptPlanItem,
-    TranscriptSubagentStatus, TranscriptTaskStatus, TranscriptTurnStatus,
+    TranscriptSubagentStatus, TranscriptTaskStatus, TranscriptTurnStatus, GUEST_PROMPT_MARKER,
+    MCP_PROMPT_MARKER,
 };
 
 pub(super) const DETAIL_MAX_CHARS: usize = 300;
@@ -20,8 +21,8 @@ pub(super) const THINKING_LEVELS: &[&str] = &["minimal", "low", "medium", "high"
 /// (`crate::guest::store`) or an AI app sends through an MCP grant
 /// (`crate::guest::mcp`), so a transcript can tell guests from the owner.
 const GUEST_PROMPT_MARKERS: [(&str, Option<TranscriptAuthorVia>); 2] = [
-    (" (via HerdrUp): ", None),
-    (" (via MCP): ", Some(TranscriptAuthorVia::Mcp)),
+    (GUEST_PROMPT_MARKER, None),
+    (MCP_PROMPT_MARKER, Some(TranscriptAuthorVia::Mcp)),
 ];
 
 /// Who wrote a user message, and its text without the guest label.
