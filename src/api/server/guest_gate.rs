@@ -1042,6 +1042,32 @@ fn project_pong(result: ResponseResult) -> Option<serde_json::Value> {
     }))
 }
 
+/// The part of an address a guest may see: only of a site on the pane's own
+/// computer, and only up to the query, because local tools put logins there.
+fn guest_site_url(url: &str) -> Option<&str> {
+    let host = crate::api::web_address::host(url)?;
+    if crate::api::web_address::authority(url)?.contains('@') {
+        return None;
+    }
+    let is_local_v4 = |addr: std::net::Ipv4Addr| addr.is_loopback() || addr.is_unspecified();
+    let local = if let Some(v6) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        v6.parse::<std::net::Ipv6Addr>().is_ok_and(|addr| {
+            addr.is_loopback()
+                || addr.is_unspecified()
+                || addr.to_ipv4_mapped().is_some_and(is_local_v4)
+        })
+    } else {
+        let host = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
+        host == "localhost"
+            || host.ends_with(".localhost")
+            || host.parse::<std::net::Ipv4Addr>().is_ok_and(is_local_v4)
+    };
+    if !local {
+        return None;
+    }
+    url.split(['?', '#']).next()
+}
+
 /// Only forward `pane.tool_requested` events for a pane currently granted to
 /// `guest`. For `tool: terminal`, `terminal_id` must also name a pane currently
 /// granted to `guest`; otherwise the event is dropped.
@@ -1116,7 +1142,8 @@ fn guest_files_revision(
 
 /// Filter and project subscription payloads for a guest stream:
 /// - `pane.tool_requested`: only for granted live panes/terminals; an address
-///   outside the pane's own computer is taken out, the guest shares only its sites.
+///   outside the pane's own computer is taken out, the guest shares only its
+///   sites, and a local one loses its query and fragment.
 /// - `site.list_changed`: only with `share_sites`, only for a granted live pane.
 /// - `agent.files_changed`: only when the guest-openable file list for that
 ///   granted pane actually changed; rewrites `revision` to the guest-filtered
@@ -1141,12 +1168,7 @@ fn guest_filter_subscription_payload(
         if let crate::api::schema::SubscriptionStreamPayload::Event(envelope) = payload {
             if let crate::api::schema::EventData::PaneToolRequested { url, .. } = &mut envelope.data
             {
-                if url
-                    .as_deref()
-                    .is_some_and(|url| !crate::api::web_address::is_local_site(url))
-                {
-                    *url = None;
-                }
+                *url = url.as_deref().and_then(guest_site_url).map(str::to_owned);
             }
         }
         return true;
@@ -7803,7 +7825,7 @@ pub(super) mod tests {
                 tool: crate::api::schema::PaneToolKind::Browser,
                 path: None,
                 terminal_id: None,
-                url: Some("http://localhost:5173/shop".into()),
+                url: Some("http://localhost:5173/shop?token=PROBE#PROBE".into()),
                 requested_at_ms: 2004,
             },
         });
@@ -7836,6 +7858,40 @@ pub(super) mod tests {
         assert_eq!(slev["data"]["pane_id"], granted_pane, "{slev}");
         drop(reader2);
         handle2.join().unwrap();
+    }
+
+    #[test]
+    fn guests_see_only_local_addresses_without_query() {
+        for (url, seen) in [
+            (
+                "http://localhost:8888/lab?token=PROBE",
+                "http://localhost:8888/lab",
+            ),
+            (
+                "http://localhost:5173/#access_token=PROBE",
+                "http://localhost:5173/",
+            ),
+            ("HTTP://LOCALHOST.", "HTTP://LOCALHOST."),
+            ("http://shop.localhost:3000", "http://shop.localhost:3000"),
+            ("http://127.0.0.1:8080/@user", "http://127.0.0.1:8080/@user"),
+            ("https://0.0.0.0:8443", "https://0.0.0.0:8443"),
+            ("http://[::1]:5173/", "http://[::1]:5173/"),
+            ("http://[::ffff:127.0.0.1]/", "http://[::ffff:127.0.0.1]/"),
+        ] {
+            assert_eq!(guest_site_url(url), Some(seen), "{url}");
+        }
+        for url in [
+            "http://10.0.0.5:8080/?token=PROBE",
+            "http://localhost.example.com",
+            "http://localhost@example.com/",
+            "http://example.com/localhost",
+            "http://me:secret@localhost:5173/",
+            "http://localhost\\@example.com",
+            "http://[2001:db8::1]/",
+            "http://notlocalhost/",
+        ] {
+            assert_eq!(guest_site_url(url), None, "{url}");
+        }
     }
 
     #[test]

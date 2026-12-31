@@ -642,12 +642,8 @@ impl App {
             }
             PaneToolKind::Browser => {
                 url = params.url;
-                if url.as_deref().is_some_and(|u| !is_web_address(u)) {
-                    return encode_error(
-                        id,
-                        "invalid_params",
-                        "url must be an http or https address with a host and no spaces or hidden characters",
-                    );
+                if let Some(problem) = url.as_deref().and_then(web_address_problem) {
+                    return encode_error(id, "invalid_params", problem);
                 }
                 (None, None)
             }
@@ -3201,16 +3197,22 @@ fn normalize_state_labels(
         .collect()
 }
 
-/// Whether clients can be asked to open this: http or https with a host, on one
-/// line, reading the way it is written.
-fn is_web_address(url: &str) -> bool {
-    url.len() <= 4096
-        && !url.contains(|c: char| {
-            c.is_whitespace()
-                || c.is_control()
-                || crate::app::tab_bar_status::is_unicode_format_control(c)
-        })
-        && crate::api::web_address::host(url).is_some()
+/// Why clients can't be asked to open this, `None` for http or https with a host,
+/// on one line, reading the way it is written. Joiners are allowed: Persian and
+/// Indic words in a path need them.
+fn web_address_problem(url: &str) -> Option<&'static str> {
+    if url.len() > 4096 {
+        return Some("url must not be longer than 4096 bytes");
+    }
+    let hidden = url.contains(|c: char| {
+        c.is_whitespace()
+            || c.is_control()
+            || (crate::app::tab_bar_status::is_unicode_format_control(c)
+                && !matches!(c, '\u{200c}' | '\u{200d}'))
+    });
+    (hidden || crate::api::web_address::host(url).is_none()).then_some(
+        "url must be an http or https address with a host and no spaces or hidden characters",
+    )
 }
 
 fn pane_not_found(id: String, pane_id: &str) -> String {
@@ -8290,6 +8292,7 @@ mod tests {
             "http://[::1]:5173/",
             "https://bücher.example/größe",
             "http://me@example.com/a@b",
+            "https://fa.wikipedia.org/wiki/می\u{200c}خواهم",
         ] {
             let (_, sent) = show(&mut app, Some(url));
             assert_eq!(sent, vec![Some(url.to_owned())], "{url}");
@@ -8304,6 +8307,8 @@ mod tests {
             "http://example.com\\@evil.com",
             "http://ex\u{202e}moc.elpmaxe/",
             "http://a\u{200b}b.com",
+            "http://a\u{200c}b.com",
+            "http://a\u{200d}b.com/x",
             "http://localhost:0",
             "http://localhost:+80",
             "http://localhost:99999",
@@ -8321,6 +8326,10 @@ mod tests {
             assert_eq!(metadata_error_code(&response), "invalid_params", "{url}");
             assert_eq!(sent, Vec::<Option<String>>::new(), "{url}");
         }
+        let long = format!("http://localhost/{}", "a".repeat(4096));
+        let (response, sent) = show(&mut app, Some(&long));
+        assert!(response.contains("longer than 4096 bytes"), "{response}");
+        assert_eq!(sent, Vec::<Option<String>>::new());
     }
 
     #[test]
