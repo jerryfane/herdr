@@ -1115,7 +1115,8 @@ fn guest_files_revision(
 }
 
 /// Filter and project subscription payloads for a guest stream:
-/// - `pane.tool_requested`: only for granted live panes/terminals.
+/// - `pane.tool_requested`: only for granted live panes/terminals; an address
+///   outside the pane's own computer is taken out, the guest shares only its sites.
 /// - `site.list_changed`: only with `share_sites`, only for a granted live pane.
 /// - `agent.files_changed`: only when the guest-openable file list for that
 ///   granted pane actually changed; rewrites `revision` to the guest-filtered
@@ -1134,7 +1135,21 @@ fn guest_filter_subscription_payload(
                 crate::api::schema::EventData::PaneToolRequested { .. }
             )
     ) {
-        return guest_allows_tool_requested_payload(guest, api_tx, payload);
+        if !guest_allows_tool_requested_payload(guest, api_tx, payload) {
+            return false;
+        }
+        if let crate::api::schema::SubscriptionStreamPayload::Event(envelope) = payload {
+            if let crate::api::schema::EventData::PaneToolRequested { url, .. } = &mut envelope.data
+            {
+                if url
+                    .as_deref()
+                    .is_some_and(|url| !crate::api::web_address::is_local_site(url))
+                {
+                    *url = None;
+                }
+            }
+        }
+        return true;
     }
     let crate::api::schema::SubscriptionStreamPayload::Event(envelope) = payload else {
         return false;
@@ -7777,8 +7792,19 @@ pub(super) mod tests {
                 tool: crate::api::schema::PaneToolKind::Browser,
                 path: None,
                 terminal_id: None,
-                url: None,
+                url: Some("http://10.0.0.5:8080/?token=PROBE".into()),
                 requested_at_ms: 2003,
+            },
+        });
+        harness.event_hub.push(crate::api::schema::EventEnvelope {
+            event: crate::api::schema::EventKind::PaneToolRequested,
+            data: crate::api::schema::EventData::PaneToolRequested {
+                pane_id: granted_pane.clone(),
+                tool: crate::api::schema::PaneToolKind::Browser,
+                path: None,
+                terminal_id: None,
+                url: Some("http://localhost:5173/shop".into()),
+                requested_at_ms: 2004,
             },
         });
         harness.event_hub.push(crate::api::schema::EventEnvelope {
@@ -7792,6 +7818,17 @@ pub(super) mod tests {
         reader2.read_line(&mut b_line).unwrap();
         let bev: Value = serde_json::from_str(&b_line).unwrap();
         assert_eq!(bev["data"]["tool"], "browser", "{bev}");
+        assert!(
+            bev["data"]["url"].is_null(),
+            "a guest must not learn an address outside the shared sites: {bev}"
+        );
+        let mut local_line = String::new();
+        reader2.read_line(&mut local_line).unwrap();
+        let local: Value = serde_json::from_str(&local_line).unwrap();
+        assert_eq!(
+            local["data"]["url"], "http://localhost:5173/shop",
+            "{local}"
+        );
         let mut sl_line = String::new();
         reader2.read_line(&mut sl_line).unwrap();
         let slev: Value = serde_json::from_str(&sl_line).unwrap();

@@ -248,7 +248,7 @@ fn sanitize_status_text(value: &str) -> Option<String> {
     (!value.is_empty()).then_some(value)
 }
 
-fn is_unicode_format_control(character: char) -> bool {
+pub(super) fn is_unicode_format_control(character: char) -> bool {
     matches!(
         character,
         '\u{00ad}'

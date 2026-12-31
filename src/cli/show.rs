@@ -84,6 +84,11 @@ fn build_request_with_env(
         .to_owned();
 
     let url = matches.get_one::<String>("url").cloned();
+    if url.as_deref() == Some("") {
+        return Err(ParseError::Usage(
+            "--url needs an address, for example http://localhost:5173".into(),
+        ));
+    }
     let (tool, path, terminal_id) = if let Some(raw_path) = matches.get_one::<String>("path") {
         let candidate = Path::new(raw_path);
         let resolved = if candidate.is_absolute() {
@@ -261,6 +266,10 @@ mod tests {
             })
         );
         assert!(parse(&["--url", url, "--files"], Some("w1:p1"), "/tmp").is_err());
+        assert!(matches!(
+            parse(&["--url", ""], Some("w1:p1"), "/tmp"),
+            Err(ParseError::Usage(_))
+        ));
     }
 
     #[test]

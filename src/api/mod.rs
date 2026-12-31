@@ -26,6 +26,7 @@ mod subscriptions;
 pub(crate) use subscriptions::background_work_subscribed;
 mod transport;
 mod wait;
+pub(crate) mod web_address;
 
 pub use event_hub::EventHub;
 #[cfg(all(test, unix))]
