@@ -3961,7 +3961,8 @@ fn stream_subscriptions_watched(
 
 /// Like [`stream_subscriptions_watched`], plus an optional per-event filter
 /// (used by the guest gate so a guest only receives events for its granted
-/// pane).
+/// pane). A filtered stream numbers its lines itself: the hub's numbers would
+/// tell how much happens outside the filter.
 #[allow(clippy::too_many_arguments)]
 fn stream_subscriptions_watched_filtered(
     stream: &mut ApiStream,
@@ -4017,6 +4018,7 @@ fn stream_subscriptions_watched_filtered(
     }
 
     let mut cursor = event_start_sequence;
+    let mut own_seq = event_filter.is_some().then_some(0_u64);
     let mut last_write = Instant::now();
     let mut lines = Vec::new();
     loop {
@@ -4066,10 +4068,18 @@ fn stream_subscriptions_watched_filtered(
 
         let mut wrote = false;
         if let Some(missed) = batch.missed {
+            // On a filtered stream the whole gap takes one number, whatever its size.
+            let (first, last) = match own_seq.as_mut() {
+                Some(seq) => {
+                    *seq += 1;
+                    (*seq, *seq)
+                }
+                None => (missed.first, missed.last),
+            };
             let lagged = crate::api::schema::SubscriptionControlLine::Lagged {
-                seq: missed.last,
-                first_missed_seq: missed.first,
-                last_missed_seq: missed.last,
+                seq: last,
+                first_missed_seq: first,
+                last_missed_seq: last,
             };
             if !write_subscription_line(stream, &lagged)? {
                 return Ok(());
@@ -4082,8 +4092,15 @@ fn stream_subscriptions_watched_filtered(
                     continue;
                 }
             }
+            let seq = match own_seq.as_mut() {
+                Some(seq) => {
+                    *seq += 1;
+                    *seq
+                }
+                None => line.seq,
+            };
             let event = crate::api::schema::SubscriptionStreamEvent {
-                seq: line.seq,
+                seq,
                 payload: line.payload,
             };
             if !write_subscription_line(stream, &event)? {
@@ -4094,7 +4111,9 @@ fn stream_subscriptions_watched_filtered(
         if wrote {
             last_write = Instant::now();
         } else if events_v2 && last_write.elapsed() >= heartbeat_interval {
-            let heartbeat = crate::api::schema::SubscriptionControlLine::Heartbeat { seq: cursor };
+            let heartbeat = crate::api::schema::SubscriptionControlLine::Heartbeat {
+                seq: own_seq.unwrap_or(cursor),
+            };
             if !write_subscription_line(stream, &heartbeat)? {
                 return Ok(());
             }
@@ -5570,8 +5589,10 @@ mod tests {
         fs::remove_file(path).unwrap();
     }
 
-    /// Serves `stream_subscriptions_with_heartbeat` for `params` on a local
-    /// socket and forwards each client-side line to a channel.
+    type StreamFilter = fn(&mut crate::api::schema::SubscriptionStreamPayload) -> bool;
+
+    /// Serves a subscription stream for `params` on a local socket and
+    /// forwards each client-side line to a channel.
     struct SubscriptionStreamHarness {
         lines: std::sync::mpsc::Receiver<serde_json::Value>,
         running: Arc<AtomicBool>,
@@ -5587,6 +5608,17 @@ mod tests {
             event_hub: &EventHub,
             heartbeat_interval: Duration,
         ) -> Self {
+            Self::start_filtered(name, params, api_tx, event_hub, heartbeat_interval, None)
+        }
+
+        fn start_filtered(
+            name: &str,
+            params: serde_json::Value,
+            api_tx: ApiRequestSender,
+            event_hub: &EventHub,
+            heartbeat_interval: Duration,
+            mut filter: Option<StreamFilter>,
+        ) -> Self {
             let params: crate::api::schema::EventsSubscribeParams =
                 serde_json::from_value(params).unwrap();
             let (client, server, path) = local_stream_pair(name);
@@ -5594,14 +5626,16 @@ mod tests {
             let server_running = Arc::clone(&running);
             let server_hub = event_hub.clone();
             let server = std::thread::spawn(move || {
-                stream_subscriptions_with_heartbeat(
-                    ApiStream::Local(server),
+                stream_subscriptions_watched_filtered(
+                    &mut ApiStream::Local(server),
                     "sub".into(),
                     params,
                     &api_tx,
                     &server_hub,
                     &server_running,
                     heartbeat_interval,
+                    None,
+                    filter.as_mut().map(|filter| filter as _),
                 )
                 .unwrap();
             });
@@ -5827,11 +5861,16 @@ mod tests {
 
     /// Stalls the stream inside a `pane.get` while the ring overflows, then
     /// releases it with the subscriber's cursor already evicted from history.
-    fn stream_after_ring_overflow(events_v2: bool) -> (SubscriptionStreamHarness, EventHub) {
+    fn stream_after_ring_overflow(
+        events_v2: bool,
+        filter: Option<StreamFilter>,
+    ) -> (SubscriptionStreamHarness, EventHub) {
         let (api_tx, blocked, release) = spawn_gated_pane_responder();
         let event_hub = EventHub::default();
-        let stream = SubscriptionStreamHarness::start(
-            if events_v2 {
+        let stream = SubscriptionStreamHarness::start_filtered(
+            if filter.is_some() {
+                "sub-lag-filtered"
+            } else if events_v2 {
                 "sub-lag-v2"
             } else {
                 "sub-lag-v1"
@@ -5846,6 +5885,7 @@ mod tests {
             api_tx,
             &event_hub,
             SUBSCRIPTION_HEARTBEAT_INTERVAL,
+            filter,
         );
         assert_eq!(
             stream.next(),
@@ -5859,9 +5899,68 @@ mod tests {
         (stream, event_hub)
     }
 
+    fn only_mine(payload: &mut crate::api::schema::SubscriptionStreamPayload) -> bool {
+        matches!(
+            payload,
+            crate::api::schema::SubscriptionStreamPayload::Event(event)
+                if matches!(
+                    &event.data,
+                    crate::api::schema::EventData::WorkspaceFocused { workspace_id }
+                        if workspace_id == "mine"
+                )
+        )
+    }
+
+    #[test]
+    fn filtered_stream_does_not_tell_how_much_it_missed() {
+        let (stream, event_hub) = stream_after_ring_overflow(true, Some(only_mine));
+        assert_eq!(
+            stream.next(),
+            serde_json::json!({
+                "control": "lagged", "seq": 1, "first_missed_seq": 1, "last_missed_seq": 1,
+            })
+        );
+        event_hub.push(focused_event("mine"));
+        let event = stream.next();
+        assert_eq!(event["data"]["workspace_id"], "mine", "{event}");
+        assert_eq!(event["seq"], 2, "{event}");
+        stream.stop();
+    }
+
+    #[test]
+    fn filtered_stream_heartbeats_do_not_count_events_it_withheld() {
+        let event_hub = EventHub::default();
+        let (api_tx, _api_rx) = mpsc::unbounded_channel::<ApiRequestMessage>();
+        let stream = SubscriptionStreamHarness::start_filtered(
+            "sub-heartbeat-filtered",
+            serde_json::json!({"subscriptions": [{"type": "workspace.focused"}], "events_v2": true}),
+            api_tx,
+            &event_hub,
+            Duration::from_millis(150),
+            Some(only_mine),
+        );
+        assert_eq!(stream.next()["result"]["type"], "subscription_started");
+        for _ in 0..39 {
+            event_hub.push(focused_event("other"));
+        }
+        let heartbeat = |seq: u64| serde_json::json!({"control": "heartbeat", "seq": seq});
+        assert_eq!(stream.next(), heartbeat(0));
+        assert_eq!(stream.next(), heartbeat(0));
+
+        event_hub.push(focused_event("mine"));
+        let mut line = stream.next();
+        while line == heartbeat(0) {
+            line = stream.next();
+        }
+        assert_eq!(line["data"]["workspace_id"], "mine", "{line}");
+        assert_eq!(line["seq"], 1, "{line}");
+        assert_eq!(stream.next(), heartbeat(1));
+        stream.stop();
+    }
+
     #[test]
     fn lagged_v2_subscription_reports_missed_range_then_continues() {
-        let (stream, event_hub) = stream_after_ring_overflow(true);
+        let (stream, event_hub) = stream_after_ring_overflow(true, None);
         let mut lines = vec![stream.next()];
         while lines.last().unwrap()["seq"] != RING_OVERFLOW_EVENTS as u64 {
             lines.push(stream.next());
@@ -5891,7 +5990,7 @@ mod tests {
 
     #[test]
     fn lagged_legacy_subscription_reports_events_lost_and_closes() {
-        let (stream, _event_hub) = stream_after_ring_overflow(false);
+        let (stream, _event_hub) = stream_after_ring_overflow(false, None);
         let line = stream.next();
         assert_eq!(line["id"], "sub", "{line}");
         assert_eq!(line["error"]["code"], "events_lost", "{line}");
