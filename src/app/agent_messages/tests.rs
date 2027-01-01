@@ -334,8 +334,10 @@ fn a_gitmoot_that_was_away_gets_the_agents_again() {
 #[test]
 fn a_restart_expects_messages_to_work_until_gitmoot_is_gone() {
     use AgentMessagesState::{Failing, Missing, On, Starting, TooOld};
-    let file =
-        std::env::temp_dir().join(format!("herdr-agent-messages-worked-{}", std::process::id()));
+    let file = std::env::temp_dir().join(format!(
+        "herdr-agent-messages-worked-{}",
+        std::process::id()
+    ));
     for (status, expected) in [
         (Starting, false),
         (Missing, false),

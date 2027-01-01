@@ -3,9 +3,10 @@ use std::time::Duration;
 use bytes::Bytes;
 
 use crate::api::schema::{
-    AgentArchiveParams, AgentForgetParams, AgentListParams, AgentMailbox, AgentPromptDelivery, AgentPromptParams,
-    AgentRenameParams, AgentRestartParams, AgentSendKeysParams, AgentStartParams, AgentTarget,
-    AgentTopicsSetEnabledParams, AgentUnarchiveParams, PaneReadResult, ResponseResult,
+    AgentArchiveParams, AgentForgetParams, AgentListParams, AgentMailbox, AgentPromptDelivery,
+    AgentPromptParams, AgentRenameParams, AgentRestartParams, AgentSendKeysParams,
+    AgentStartParams, AgentTarget, AgentTopicsSetEnabledParams, AgentUnarchiveParams,
+    PaneReadResult, ResponseResult,
 };
 use crate::app::App;
 
