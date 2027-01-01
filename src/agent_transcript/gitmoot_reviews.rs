@@ -108,7 +108,7 @@ pub(super) fn default_gitmoot() -> &'static Arc<Gitmoot> {
 /// Process-wide `message_id -> pane_id` cache for `gitmoot.message.show`.
 const MESSAGE_PANE_CAPACITY: usize = 4096;
 /// Environment variable that overrides `HERDR_PANE_ID` role resolution in gitmoot.
-const GITMOOT_ORG_ROLE_ENV_VAR: &str = "GITMOOT_ORG_ROLE";
+pub(crate) const GITMOOT_ORG_ROLE_ENV_VAR: &str = "GITMOOT_ORG_ROLE";
 
 static MESSAGE_PANES: LazyLock<Mutex<MessagePanes>> =
     LazyLock::new(|| Mutex::new(MessagePanes::default()));
@@ -249,9 +249,9 @@ pub(crate) fn message_pane_for_test(id: &str) -> Option<String> {
 
 /// Environment overrides and removals for a single `gitmoot` invocation.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(super) struct RunEnv<'a> {
-    pub(super) set: &'a [(&'a str, &'a str)],
-    pub(super) remove: &'a [&'a str],
+pub(crate) struct RunEnv<'a> {
+    pub(crate) set: &'a [(&'a str, &'a str)],
+    pub(crate) remove: &'a [&'a str],
 }
 
 /// Runs gitmoot.
@@ -272,7 +272,7 @@ pub(super) trait Runner: Send + Sync {
 }
 
 /// The `gitmoot` it names (on `PATH` unless a path).
-struct Cli(PathBuf);
+pub(crate) struct Cli(pub(crate) PathBuf);
 
 impl Runner for Cli {
     fn run(&self, args: &[&str], timeout: Duration) -> io::Result<Vec<u8>> {
@@ -285,10 +285,27 @@ impl Runner for Cli {
         timeout: Duration,
         env: RunEnv<'_>,
     ) -> io::Result<Vec<u8>> {
+        self.call(args, timeout, env, None)
+    }
+}
+
+impl Cli {
+    /// The stdout of one call, with `input` on its stdin.
+    pub(crate) fn call(
+        &self,
+        args: &[&str],
+        timeout: Duration,
+        env: RunEnv<'_>,
+        input: Option<Vec<u8>>,
+    ) -> io::Result<Vec<u8>> {
         let mut command = crate::noninteractive_process::command(&self.0);
         command
             .args(args)
-            .stdin(Stdio::null())
+            .stdin(if input.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         for key in env.remove {
@@ -315,6 +332,13 @@ impl Runner for Cli {
             let _ = child.wait();
             return Err(io::Error::other("gitmoot output was not captured"));
         };
+        if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
+            // Apart, so that the deadline below also bounds a gitmoot that does
+            // not read: ending it closes the pipe and with it this thread.
+            crate::thread_spawn::spawn_named("gitmoot-input", move || {
+                let _ = stdin.write_all(&input);
+            })?;
+        }
         let (drained, errors) = match drain(stdout).and_then(|out| Ok((out, drain(stderr)?))) {
             Ok(pipes) => pipes,
             Err(error) => {

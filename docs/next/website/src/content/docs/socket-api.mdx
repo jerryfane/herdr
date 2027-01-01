@@ -750,6 +750,20 @@ Transport errors, such as invalid UTF-8, can close the connection without a resp
 
 Event subscriptions keep the connection open after the initial response.
 
+The `ping` result also says in `agent_messages` whether the agents on this
+computer can write to each other through gitmoot, for example
+`{"status":"on"}` or `{"status":"failing","reason":"…"}`. Servers without this
+feature leave the field out.
+
+| `status` | Meaning |
+| --- | --- |
+| `off` | Turned off with `[agent_messages] enabled = false`, or the server runs on Windows. |
+| `missing` | No `gitmoot` program was found. |
+| `too_old` | The `gitmoot` found has no mailboxes yet. |
+| `starting` | Herdr is getting gitmoot ready. |
+| `on` | gitmoot and its daemon are ready. |
+| `failing` | gitmoot does not work; `reason` says why. Herdr tries again by itself. |
+
 `pane.stream` keeps up with a slow reader instead of ending under a burst of
 terminal output. Servers that do this report `capabilities.pane_stream_resync:
 true` from `ping`:

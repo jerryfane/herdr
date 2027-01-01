@@ -4,6 +4,7 @@
 //! - `actions.rs` — state mutations (testable without PTYs/async)
 
 pub(crate) mod actions;
+pub(crate) mod agent_messages;
 mod agent_resume;
 pub(crate) use agent_resume::AgentResumeStart;
 pub(crate) use api::usage_fetch::UsageFetchError;
@@ -285,6 +286,8 @@ pub struct App {
     prompt_log_deadline: Option<Instant>,
     /// Keeps omp/agy agents' background work current while followed.
     background_work: background_work::BackgroundWorkRefresher,
+    /// Keeps gitmoot ready for messages between agents.
+    pub(crate) agent_messages: agent_messages::AgentMessages,
     /// Tracks `pane.show_tool` preview files and watches `agent.files_changed`.
     agent_files: api::agent_files::AgentFilesState,
     pane_exit_checkpoint_pending: bool,
@@ -888,6 +891,7 @@ impl App {
             prompt_log_text_lookups: HashMap::new(),
             prompt_log_deadline: None,
             background_work: Default::default(),
+            agent_messages: agent_messages::AgentMessages::new(&config.agent_messages),
             agent_files: Default::default(),
             pane_exit_checkpoint_pending: false,
             #[cfg(not(test))]
@@ -1457,6 +1461,9 @@ impl App {
                 self.hibernate_config.enabled(),
                 Instant::now(),
             );
+        }
+        if !invalid_section("agent_messages") {
+            self.agent_messages.configure(&config.agent_messages);
         }
         if !invalid_section("topics") {
             self.topics_config = config.topics.clone();

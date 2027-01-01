@@ -3412,6 +3412,7 @@ fn handle_request_with_input_guarded(
                 protocol: crate::protocol::PROTOCOL_VERSION,
                 capabilities,
                 boot_id: Some(crate::api::server_boot_id().to_owned()),
+                agent_messages: crate::app::agent_messages::status(),
             },
         })
         .unwrap_or_else(|_| {
@@ -9539,6 +9540,7 @@ mod federation_tests {
                     protocol: 1,
                     capabilities: None,
                     boot_id: None,
+                    agent_messages: None,
                 },
             })
             .unwrap();

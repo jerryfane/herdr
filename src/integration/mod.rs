@@ -25,7 +25,7 @@ pub(crate) use env::{
     HERDR_PANE_SITE_TOKEN_ENV_VAR, HERDR_TAB_ID_ENV_VAR, HERDR_WORKSPACE_ID_ENV_VAR,
 };
 pub(crate) use registry::{
-    experimental_letta_integration_status, installed_integration_statuses,
+    executable_file_exists, experimental_letta_integration_status, installed_integration_statuses,
     integration_recommendations, integration_target_label, print_outdated_update_notice,
 };
 pub(crate) use targets::claude_session_hook_installed;

@@ -75,6 +75,7 @@ enum ServerRuntimeStatus {
         version: Option<String>,
         protocol: Option<u32>,
         capabilities: Option<crate::api::schema::ServerCapabilities>,
+        agent_messages: Option<crate::api::schema::AgentMessagesStatus>,
     },
     NotRunning,
 }
@@ -152,6 +153,7 @@ fn print_server_status_body(server: &ServerRuntimeStatus, indent: &str) {
             version,
             protocol,
             capabilities,
+            agent_messages,
         } => {
             println!("{indent}status: running");
             println!("{indent}version: {}", option_label(version.as_deref()));
@@ -164,6 +166,9 @@ fn print_server_status_body(server: &ServerRuntimeStatus, indent: &str) {
                 "{indent}private_protocol_compatible: {}",
                 compatibility_label(*protocol)
             );
+            if let Some(messages) = agent_messages {
+                println!("{indent}agent_messages: {}", agent_messages_label(messages));
+            }
             println!("{indent}socket: {}", super::target::socket_label());
         }
         ServerRuntimeStatus::NotRunning => {
@@ -179,6 +184,7 @@ fn read_server_runtime_status() -> std::io::Result<ServerRuntimeStatus> {
             version: status.version,
             protocol: status.protocol,
             capabilities: status.capabilities,
+            agent_messages: status.agent_messages,
         }),
         Err(err) if super::target::is_remote() => Err(super::target::remote_error(
             super::api_client_error_to_io(err),
@@ -187,6 +193,22 @@ fn read_server_runtime_status() -> std::io::Result<ServerRuntimeStatus> {
             Ok(ServerRuntimeStatus::NotRunning)
         }
         Err(err) => Err(super::api_client_error_to_io(err)),
+    }
+}
+
+fn agent_messages_label(messages: &crate::api::schema::AgentMessagesStatus) -> String {
+    use crate::api::schema::AgentMessagesState::{Failing, Missing, Off, On, Starting, TooOld};
+    let label = match messages.status {
+        Off => "off",
+        Missing => "gitmoot not found",
+        TooOld => "gitmoot too old",
+        Starting => "starting",
+        On => "on",
+        Failing => "failing",
+    };
+    match &messages.reason {
+        Some(reason) => format!("{label} ({reason})"),
+        None => label.to_owned(),
     }
 }
 
@@ -265,6 +287,8 @@ struct ServerStatusJson {
     version: Option<String>,
     protocol: Option<u32>,
     capabilities: Option<ServerCapabilitiesJson>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent_messages: Option<crate::api::schema::AgentMessagesStatus>,
     compatible: Option<bool>,
     endpoint_compatible: Option<bool>,
     socket: String,
@@ -314,7 +338,9 @@ fn server_status_json(server: &ServerRuntimeStatus) -> ServerStatusJson {
             version,
             protocol,
             capabilities,
+            agent_messages,
         } => ServerStatusJson {
+            agent_messages: agent_messages.clone(),
             status: "running",
             running: true,
             version: version.clone(),
@@ -347,6 +373,7 @@ fn server_status_json(server: &ServerRuntimeStatus) -> ServerStatusJson {
             version: None,
             protocol: None,
             capabilities: None,
+            agent_messages: None,
             compatible: None,
             endpoint_compatible: None,
             socket: api::socket_path().display().to_string(),
@@ -420,6 +447,7 @@ mod tests {
         ServerRuntimeStatus::Running {
             version: version.map(str::to_owned),
             protocol: Some(crate::protocol::PROTOCOL_VERSION),
+            agent_messages: None,
             capabilities: Some(crate::api::schema::ServerCapabilities {
                 live_handoff: true,
                 detached_server_daemon: true,

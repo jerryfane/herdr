@@ -16064,6 +16064,60 @@
           ],
           "type": "object"
         },
+        "AgentMessagesState": {
+          "description": "Whether the agents on this computer can write to each other through gitmoot.",
+          "oneOf": [
+            {
+              "const": "off",
+              "description": "Turned off with `[agent_messages] enabled = false`, or on Windows.",
+              "type": "string"
+            },
+            {
+              "const": "missing",
+              "description": "No gitmoot program was found.",
+              "type": "string"
+            },
+            {
+              "const": "too_old",
+              "description": "The gitmoot program found has no mailboxes yet.",
+              "type": "string"
+            },
+            {
+              "const": "starting",
+              "description": "Herdr is getting gitmoot ready.",
+              "type": "string"
+            },
+            {
+              "const": "on",
+              "description": "gitmoot and its daemon are ready.",
+              "type": "string"
+            },
+            {
+              "const": "failing",
+              "description": "gitmoot does not work; Herdr tries again by itself.",
+              "type": "string"
+            }
+          ]
+        },
+        "AgentMessagesStatus": {
+          "description": "The state of messages between agents, and why they fail.",
+          "properties": {
+            "reason": {
+              "description": "Why, in one line; only with `failing`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "status": {
+              "$ref": "#/schemas/success_response/$defs/AgentMessagesState"
+            }
+          },
+          "required": [
+            "status"
+          ],
+          "type": "object"
+        },
         "AgentPromptDelivery": {
           "enum": [
             "written_to_pty",
@@ -21630,6 +21684,17 @@
           "oneOf": [
             {
               "properties": {
+                "agent_messages": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/schemas/success_response/$defs/AgentMessagesStatus"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "Whether messages between agents work here. Absent on older servers\nand for guests."
+                },
                 "boot_id": {
                   "description": "Unique per-process daemon boot id (`crate::api::server_boot_id()`),\nanswered directly on the connection thread without waiting on the\napp loop.",
                   "type": [

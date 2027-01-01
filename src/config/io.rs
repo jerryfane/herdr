@@ -7,6 +7,7 @@ use super::{model::LoadedConfig, Config, CONFIG_PATH_ENV_VAR};
 const KNOWN_TOP_LEVEL_CONFIG_KEYS: &[&str] = &[
     "accounts",
     "advanced",
+    "agent_messages",
     "experimental",
     "fence",
     "federation",
@@ -446,6 +447,14 @@ fn load_live_config_from_str(content: &str) -> Result<LoadedConfig, Vec<String>>
         &mut diagnostics,
         &mut invalid_sections,
         |section| config.hibernate = section,
+    );
+    load_live_section(
+        table,
+        "agent_messages",
+        "agent messages config",
+        &mut diagnostics,
+        &mut invalid_sections,
+        |section| config.agent_messages = section,
     );
 
     diagnostics.extend(config.theme.diagnostics());
@@ -1111,6 +1120,14 @@ resume_agents_on_restore = true
         assert!(loaded.config.session.resume_agents_on_restore);
         assert!(loaded.diagnostics.is_empty());
         assert!(loaded.invalid_sections.is_empty());
+    }
+
+    #[test]
+    fn load_live_config_turns_agent_messages_off() {
+        let loaded = load_live_config_from_str("[agent_messages]\nenabled = false\n").unwrap();
+
+        assert!(!loaded.config.agent_messages.enabled);
+        assert!(loaded.diagnostics.is_empty());
     }
 
     #[test]

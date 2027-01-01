@@ -347,6 +347,23 @@ pub struct Config {
     pub fence: FenceConfig,
     pub topics: TopicsConfig,
     pub hibernate: HibernateConfig,
+    pub agent_messages: AgentMessagesConfig,
+}
+
+/// `[agent_messages]`: agents on this computer write to each other through
+/// gitmoot's mailboxes.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct AgentMessagesConfig {
+    /// Get gitmoot ready for messages and start its daemon when none runs.
+    /// Default: true. Always off on Windows.
+    pub enabled: bool,
+}
+
+impl Default for AgentMessagesConfig {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
 }
 
 /// `[hibernate]`: stop idle agent processes while keeping their panes, and
