@@ -92,7 +92,7 @@ impl Server {
         })
     }
 
-    fn save_seen(&self, seen: &SeenAgents) {
+    pub(super) fn save_seen(&self, seen: &SeenAgents) {
         let saved = serde_json::to_vec(seen)
             .map_err(std::io::Error::from)
             .and_then(|text| crate::persist::write_private(&self.seen_file, &text));
