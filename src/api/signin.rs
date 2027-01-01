@@ -449,12 +449,21 @@ impl Session {
             changed: Condvar::new(),
         });
         let reading = Arc::clone(&session);
-        std::thread::spawn(move || reading.follow(reader));
         let expiring = Arc::clone(&session);
-        std::thread::spawn(move || {
-            expiring.wait(Instant::now() + LIFETIME, |_| false);
-            expiring.stop(AgentSigninErrorCode::Expired);
-        });
+        crate::thread_spawn::spawn_named("herdr-signin-read", move || reading.follow(reader))
+            .and_then(|_| {
+                crate::thread_spawn::spawn_named("herdr-signin-end", move || {
+                    expiring.wait(Instant::now() + LIFETIME, |_| false);
+                    expiring.stop(AgentSigninErrorCode::Expired);
+                })
+            })
+            .map_err(|err| {
+                // Without both threads nobody would end or collect the login.
+                let mut child = lock(&session.child);
+                let _ = child.kill();
+                let _ = child.wait();
+                cannot_run(err)
+            })?;
         Ok(session)
     }
 

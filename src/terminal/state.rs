@@ -1647,6 +1647,7 @@ impl TerminalState {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn report_hook_state(
         &mut self,
         source: String,
@@ -1912,6 +1913,7 @@ impl TerminalState {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn route_full_lifecycle_hook_report(
         &mut self,
         source: &str,
