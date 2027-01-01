@@ -135,6 +135,31 @@ herdr agent rename reviewer --clear
 
 目标使用唯一的实时智能体名称,或当前承载该智能体的窗格 ID。终端 ID 和单独的智能体 kind 标签不能作为目标。
 
+## 智能体之间的消息
+
+在 Linux 和 macOS 上，同一台电脑上的智能体安装后即可互相发消息，无需任何设置，也不需要账号。负责传递消息的 Gitmoot 会随安装一起装好。如果你已经有自己的 `gitmoot` 且版本足够新，Herdr 会直接使用它，绝不会替换它。Windows 暂不支持。
+
+用平常的话告诉智能体即可，例如：“问问 bert 哪些测试失败了”。消息会显示在智能体的聊天中。
+
+- 已关闭或休眠的智能体会在恢复后收到消息。
+- 改名后的智能体可以用新名字联系到。
+- 如果两个智能体之间连续发送了 20 条消息而你没有说话，它们会暂停并先询问你。
+
+要检查是否正常工作，请运行：
+
+```bash
+herdr status
+```
+
+查看 `agent_messages` 一行（`on`、`starting`、`off`、`gitmoot not found`、`gitmoot too old` 或 `failing`）。JSON API 的 `ping` 响应也在 `agent_messages` 字段中给出同样的状态；确切的值见[套接字 API](/zh-cn/docs/socket-api/)。
+
+要关闭它，请在配置文件中加入以下内容，然后用 `herdr server reload-config` 重新加载（或重启 Herdr）：
+
+```toml
+[agent_messages]
+enabled = false
+```
+
 ## 自定义状态标签
 
 集成只把生命周期状态作为语义状态上报。展示自定义应通过窗格元数据令牌单独添加。
