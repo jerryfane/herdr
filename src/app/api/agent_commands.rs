@@ -124,7 +124,11 @@ impl App {
                 Ok(_) => false,
                 Err(refusal) if refusal.code == NOT_READY => true,
                 Err(refusal) => {
-                    tracing::info!(command, reason = refusal.message, "omp cannot run a command");
+                    tracing::info!(
+                        command,
+                        reason = refusal.message,
+                        "omp cannot run a command"
+                    );
                     false
                 }
             });
