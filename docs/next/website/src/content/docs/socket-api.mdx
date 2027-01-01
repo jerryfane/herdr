@@ -771,7 +771,10 @@ feature leave the field out.
 
 Where omp is installed, Herdr also has gitmoot install its add-on for omp
 (`gitmoot plugin install omp`), through which an omp agent gets a message while it
-waits. An omp agent that was already running loads the add-on after `/restart`.
+waits. Into an omp agent that was already running, Herdr types `/reload keep`
+once, as soon as the agent is idle and its input line is empty. That loads the
+add-on and keeps the conversation. An omp before 19.8.15 loads it only after
+`/restart`.
 
 `pane.stream` keeps up with a slow reader instead of ending under a burst of
 terminal output. Servers that do this report `capabilities.pane_stream_resync:

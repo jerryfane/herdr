@@ -2,7 +2,7 @@
 // managed by herdr; reinstalling or updating the integration overwrites this file.
 // add custom hooks/plugins beside this file instead of editing it.
 // HERDR_INTEGRATION_ID=omp
-// HERDR_INTEGRATION_VERSION=24
+// HERDR_INTEGRATION_VERSION=25
 // @ts-nocheck
 
 import net from "node:net";
@@ -39,6 +39,24 @@ function agentMessagesHintEnabled(): boolean {
     agentMessagesHint.length > 0 &&
     agentMessagesHint !== "__HERDR_AGENT_MESSAGES_HINT_" + "JSON__"
   );
+}
+
+/** What Herdr tells the agent that `prompt` does not say yet. */
+function missingHints(
+  prompt: unknown,
+  ctx: { hasUI?: boolean; agent?: { kind?: string } } | undefined,
+): string[] {
+  if (!Array.isArray(prompt) || ctx?.hasUI !== true) {
+    return [];
+  }
+  const hints: string[] = [];
+  if (replyHintEnabled()) {
+    hints.push(replyHint);
+  }
+  if (ctx?.agent?.kind !== "sub" && agentMessagesHintEnabled()) {
+    hints.push(agentMessagesHint);
+  }
+  return hints.filter((hint) => !prompt.includes(hint));
 }
 
 function enabled() {
@@ -944,29 +962,38 @@ export default function (pi) {
   }
 
   pi.on("before_agent_start", (event, ctx) => {
-    if (!rootSession || ctx?.hasUI !== true) {
-      return;
+    const hints = rootSession ? missingHints(event?.systemPrompt, ctx) : [];
+    if (hints.length > 0) {
+      return { systemPrompt: [...event.systemPrompt, ...hints] };
     }
-    const prompt = event?.systemPrompt;
-    if (!Array.isArray(prompt)) {
-      return;
-    }
-    const additions: string[] = [];
-    if (replyHintEnabled() && !prompt.includes(replyHint)) {
-      additions.push(replyHint);
-    }
-    if (
-      ctx?.agent?.kind !== "sub" &&
-      agentMessagesHintEnabled() &&
-      !prompt.includes(agentMessagesHint)
-    ) {
-      additions.push(agentMessagesHint);
-    }
-    if (additions.length === 0) {
-      return;
-    }
-    return { systemPrompt: [...prompt, ...additions] };
   });
+
+  // A turn that an add-on starts, as Gitmoot's does for a message from another
+  // agent, raises no `before_agent_start` and runs on omp's plain system
+  // prompt. `context` is raised before every model request; what it returns is
+  // sent and not saved. The text goes in front, where it stays in one place
+  // while the turn grows. omp copies the conversation for this handler, so it
+  // is there only with a hint to give.
+  if (replyHintEnabled() || agentMessagesHintEnabled()) {
+    const timestamp = Date.now();
+    pi.on("context", (event, ctx) => {
+      if (!rootSession || typeof ctx?.getSystemPrompt !== "function") {
+        return;
+      }
+      const hints = missingHints(ctx.getSystemPrompt(), ctx);
+      if (hints.length > 0) {
+        const note = {
+          role: "custom",
+          customType: "herdr-hints",
+          content: hints.join("\n\n"),
+          display: false,
+          attribution: "agent",
+          timestamp,
+        };
+        return { messages: [note, ...event.messages] };
+      }
+    });
+  }
 
   pi.on("agent_start", (_event, ctx) => {
     if (!rootSession && !activateRootSession(ctx)) {
