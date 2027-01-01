@@ -1184,6 +1184,7 @@ impl App {
         if update.agent_released || update.previous_agent_label != update.agent_label {
             self.reconcile_agent_control(update.ws_idx, update.pane_id);
         }
+        self.note_agent_update(update);
         let Some(pane_id) = self.public_pane_id(update.ws_idx, update.pane_id) else {
             return;
         };
@@ -1221,6 +1222,7 @@ impl App {
             || update.previous_input_prompt_kind != update.input_prompt_kind
             || update.previous_stop_reason != update.stop_reason
             || update.previous_provider_wait != update.provider_wait
+            || update.previous_setup_required != update.setup_required
             || update.compacting_changed
         {
             let presentation = update.presentation.clone();
@@ -1237,6 +1239,7 @@ impl App {
                     provider_reset_unix_ms: update
                         .provider_wait
                         .and_then(|wait| wait.reset_unix_ms),
+                    setup_required: update.setup_required.map(Into::into),
                     agent: update.agent_label.clone(),
                     title: presentation.title,
                     display_agent: presentation.display_agent,
@@ -5838,7 +5841,7 @@ mod tests {
         app.handle_internal_event(AppEvent::InputStateChanged {
             runtime_epoch: None,
             pane_id,
-            kind: Some(crate::detect::InputPromptKind::Select),
+            prompt: Some(crate::detect::InputPromptKind::Select.into()),
         });
 
         let terminal = &app.state.terminals[&terminal_id];
@@ -5877,7 +5880,7 @@ mod tests {
         app.handle_internal_event(AppEvent::InputStateChanged {
             runtime_epoch: None,
             pane_id,
-            kind: None,
+            prompt: None,
         });
         let terminal = &app.state.terminals[&terminal_id];
         assert!(terminal.full_lifecycle_hook_authority_active());

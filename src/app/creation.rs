@@ -1230,6 +1230,7 @@ impl App {
             stop_reason: terminal.stop_reason(),
             provider_wait: terminal.provider_wait().map(|wait| wait.reason),
             provider_reset_unix_ms: terminal.provider_wait().and_then(|wait| wait.reset_unix_ms),
+            setup_required: terminal.setup_required().map(Into::into),
             composer,
             state_labels: presentation.state_labels,
             tokens: terminal.metadata_tokens.values(),

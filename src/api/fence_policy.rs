@@ -200,6 +200,8 @@ mod tests {
             "agent.commands.list",
             "agent.commands.run",
             "agent.transfer_session",
+            "agent.signin.start",
+            "agent.signin.submit",
             "accounts.create",
             "integration.install",
             "layout.apply",

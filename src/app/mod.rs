@@ -4,9 +4,12 @@
 //! - `actions.rs` — state mutations (testable without PTYs/async)
 
 pub(crate) mod actions;
+pub(crate) mod agent_messages;
 mod agent_resume;
 pub(crate) use agent_resume::AgentResumeStart;
 pub(crate) use api::usage_fetch::UsageFetchError;
+#[cfg(test)]
+mod agent_setup_tests;
 #[cfg(test)]
 mod agent_suspend_tests;
 pub(crate) mod agent_view;
@@ -285,6 +288,8 @@ pub struct App {
     prompt_log_deadline: Option<Instant>,
     /// Keeps omp/agy agents' background work current while followed.
     background_work: background_work::BackgroundWorkRefresher,
+    /// Keeps gitmoot ready for messages between agents.
+    pub(crate) agent_messages: agent_messages::AgentMessages,
     /// Tracks `pane.show_tool` preview files and watches `agent.files_changed`.
     agent_files: api::agent_files::AgentFilesState,
     pane_exit_checkpoint_pending: bool,
@@ -548,6 +553,8 @@ impl App {
         let mut restored_terminals = std::collections::HashMap::new();
         let mut restored_terminal_runtimes = crate::terminal::TerminalRuntimeRegistry::new();
         crate::integration::set_agent_reply_hint_enabled(config.session.agent_reply_hint);
+        #[cfg(not(test))]
+        agent_messages::expect(&config.agent_messages);
         // Archived agents own no pane, so they bypass workspace restore.
         let mut restored_archived_agents: Vec<crate::persist::ArchivedAgentSnapshot> = Vec::new();
         let snapshot = policy.restore_session.then(crate::persist::load).flatten();
@@ -888,6 +895,7 @@ impl App {
             prompt_log_text_lookups: HashMap::new(),
             prompt_log_deadline: None,
             background_work: Default::default(),
+            agent_messages: agent_messages::AgentMessages::new(&config.agent_messages),
             agent_files: Default::default(),
             pane_exit_checkpoint_pending: false,
             #[cfg(not(test))]
@@ -1457,6 +1465,9 @@ impl App {
                 self.hibernate_config.enabled(),
                 Instant::now(),
             );
+        }
+        if !invalid_section("agent_messages") {
+            self.agent_messages.configure(&config.agent_messages);
         }
         if !invalid_section("topics") {
             self.topics_config = config.topics.clone();
@@ -5755,6 +5766,7 @@ mod tests {
                         compacting: None,
                         stop_reason: None,
                         provider_wait: None,
+                        setup_required: None,
                         provider_reset_unix_ms: None,
                         heartbeat: false,
                     },

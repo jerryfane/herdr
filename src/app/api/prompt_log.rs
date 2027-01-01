@@ -72,6 +72,7 @@ impl App {
         let revision = self.state.prompt_log.revision();
         let revision_changed = revision != self.last_emitted_prompt_log_revision;
         if revision_changed {
+            self.agent_messages.agents_changed();
             let log = &self.state.prompt_log;
             self.prompt_log_text_lookups.retain(|entry_id, lookup| {
                 lookup.in_flight || log.unresolved_terminal_entry(entry_id).is_some()
@@ -881,6 +882,7 @@ mod tests {
             message: None,
             stop_reason: None,
             provider_wait: None,
+            setup_required: None,
             heartbeat: None,
             reported_at: Instant::now(),
             session_ref: None,

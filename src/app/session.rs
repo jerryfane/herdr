@@ -37,6 +37,8 @@ pub(crate) struct PromptLogSaveStatus {
 
 impl App {
     pub(super) fn schedule_session_save(&mut self) {
+        // What is worth saving is what may change the list of agents.
+        self.agent_messages.agents_changed();
         if self.policy.persist_session {
             self.pane_exit_checkpoint_pending = false;
             self.prompt_log_only_save = false;

@@ -1,0 +1,36 @@
+
+                                            ████████████
+                                               ██  ██       ▄▀▀▄ █▀▄▀▄ █▀▀▄
+                                               ██  ██       ▀▄▄▀ █ █ █ █▄▄▀
+                                               ▒▒  ██                  █
+                                                   ██       v19.8.14
+
+                          Tip: `/force read` pins the next turn to one specific tool when the
+                                        model keeps reaching for the wrong one
+
+ Warning: No default model selected. Use /login, set an API key environment variable, or select a local model with
+ /model or --model.
+
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Update Available
+ New version 19.9.1 is available. Run: omp update
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+ Starting sign-in: ChatGPT Plus/Pro (Codex Subscription)…
+
+╭─ ChatGPT Plus/Pro (Codex Subscription) ─────────────────────────────────────────────────────────────────────────────╮
+│                                                                                                                     │
+│ Ctrl+click to open sign-in page                                                                                     │
+│ Sign-in link on this machine: http://localhost:1455/launch                                                          │
+│                                                                                                                     │
+│ A browser window should open. Complete login to finish.                                                             │
+│ Waiting for you to finish in the browser…                                                                           │
+│                                                                                                                     │
+│ If sign-in didn’t finish, paste the address from your browser (or the code it shows), then press ⏎:                 │
+│ >                                                                                                                   │
+│ (⎋ to cancel)                                                                                                       │
+╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+https://auth.openai.com/oauth/authorize?client_id=example&response_type=code&redirect_uri=http%3A%
+2F%2Flocalhost%3A1455%2Fauth%2Fcallback&scope=openid+profile+email+offline_access+api.connectors.read+api.connectors.in
+voke&code_challenge=example&code_challenge_method=S256&state=example
+5674f5b599&id_token_add_organizations=true&codex_cli_simplified_flow=true&originator=omp

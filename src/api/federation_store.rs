@@ -1026,6 +1026,7 @@ pub fn agent_status_event(agent: &AgentInfo) -> PaneAgentStatusChangedEvent {
         stop_reason: agent.stop_reason,
         provider_wait: agent.provider_wait,
         provider_reset_unix_ms: agent.provider_reset_unix_ms,
+        setup_required: agent.setup_required,
         agent: agent.agent.clone(),
         title: agent.title.clone(),
         display_agent: agent.display_agent.clone(),
@@ -1046,6 +1047,7 @@ fn apply_status_event(agent: &mut AgentInfo, event: &PaneAgentStatusChangedEvent
     agent.stop_reason = event.stop_reason;
     agent.provider_wait = event.provider_wait;
     agent.provider_reset_unix_ms = event.provider_reset_unix_ms;
+    agent.setup_required = event.setup_required;
     agent.agent.clone_from(&event.agent);
     agent.title.clone_from(&event.title);
     agent.display_agent.clone_from(&event.display_agent);
@@ -1062,6 +1064,8 @@ fn stamp_agent(agent: &AgentInfo, reachability: Reachability) -> AgentInfo {
     // Peers' background work counts are not federated: a remote agent always
     // reports none, whatever the peer's agent.list said (refs #824).
     stamped.background_work = None;
+    // Only an agent's own computer knows its mailbox.
+    stamped.mailbox = None;
     // Only a `Reachable` peer surfaces its real live status. The moment a peer
     // stops answering — `Degraded` (1-2 misses) OR `Unreachable` (>= 3) — its
     // last poll's `idle`/`done` is no longer known to be current, so it must not

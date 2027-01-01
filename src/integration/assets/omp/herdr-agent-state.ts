@@ -2,7 +2,7 @@
 // managed by herdr; reinstalling or updating the integration overwrites this file.
 // add custom hooks/plugins beside this file instead of editing it.
 // HERDR_INTEGRATION_ID=omp
-// HERDR_INTEGRATION_VERSION=23
+// HERDR_INTEGRATION_VERSION=24
 // @ts-nocheck
 
 import net from "node:net";
@@ -20,6 +20,7 @@ const source = "herdr:omp";
 const nestedOmpSession = process.env.OMPCODE === "1";
 
 const replyHint: string = "__HERDR_REPLY_HINT_JSON__";
+const agentMessagesHint: string = "__HERDR_AGENT_MESSAGES_HINT_JSON__";
 
 function replyHintEnabled(): boolean {
   return (
@@ -27,6 +28,16 @@ function replyHintEnabled(): boolean {
     process.env.HERDR_REPLY_HINT !== "0" &&
     replyHint.length > 0 &&
     replyHint !== "__HERDR_REPLY_HINT_" + "JSON__"
+  );
+}
+
+function agentMessagesHintEnabled(): boolean {
+  return (
+    enabled() &&
+    process.env.HERDR_AGENT_MESSAGES === "1" &&
+    !process.env.GITMOOT_ORG_ROLE &&
+    agentMessagesHint.length > 0 &&
+    agentMessagesHint !== "__HERDR_AGENT_MESSAGES_HINT_" + "JSON__"
   );
 }
 
@@ -180,6 +191,52 @@ export function runningBackgroundJobs(ctx: unknown): number | undefined {
   } catch {
     return undefined;
   }
+}
+
+// omp reports neither a start without a login nor one that another process
+// stored or removed, so the add-on looks: often while the user signs in.
+const loginCheckMs = parseDurationEnv("HERDR_OMP_LOGIN_CHECK_MS", 10_000);
+const signInCheckMs = Math.min(loginCheckMs, 2_000);
+
+// No provider can take a request. omp drops a login whose refresh is refused,
+// so an expired one counts too. False when this omp cannot say.
+function signedOut(ctx: any): boolean {
+  try {
+    return ctx?.modelRegistry?.getAvailable?.().length === 0;
+  } catch {
+    return false;
+  }
+}
+
+// Some services name their models only once asked with the login. omp does that
+// when it starts and after its own `/login`, not for a login it took in later.
+async function askForModels(registry: any): Promise<void> {
+  const stored = registry.authStorage.credentials.list();
+  for (const provider of new Set<string>(stored.map((each: any) => each.provider))) {
+    await registry.refreshProvider(provider, "online");
+  }
+}
+
+// omp picks a model only when it starts and after its own `/login`. After any
+// other sign-in this makes the choice omp makes at its start, for this session
+// only. Returns whether omp can take a prompt now.
+async function ensureModel(pi: any, ctx: any): Promise<boolean> {
+  const registry = ctx.modelRegistry;
+  if (ctx.model && registry.hasConfiguredAuth(ctx.model)) {
+    return true;
+  }
+  const models = registry.getAvailable();
+  let defaults: Record<string, string> = {};
+  // Not a static import: older omp builds do not serve this module.
+  try {
+    defaults = (await import("@oh-my-pi/pi-catalog/provider-models")).DEFAULT_MODEL_PER_PROVIDER ?? {};
+  } catch {}
+  const model =
+    ctx.models?.resolve("@default") ??
+    models.find((each: any) => each.isProviderDefault) ??
+    models.find((each: any) => defaults[each.provider] === each.id) ??
+    models[0];
+  return (await pi.setModel(model)) === true;
 }
 
 function updateSessionRef(ctx: any): void {
@@ -355,6 +412,7 @@ function stateRequest(
   compacting?: CompactingPayload,
   stopReason?: StopReason,
   usageWait?: UsageWait,
+  signIn?: boolean,
 ): unknown {
   reportedBackgroundJobs = runningBackgroundJobs(jobContext);
   stateSeq = nextReportSeq();
@@ -375,6 +433,7 @@ function stateRequest(
       ...(usageWait === undefined
         ? {}
         : { provider_wait: "usage_limit", provider_reset_unix_ms: usageWait.resetUnixMs }),
+      ...(signIn ? { setup_required: { reason: "sign_in" } } : {}),
     }),
   };
 }
@@ -439,9 +498,10 @@ function queueState(
   compacting?: CompactingPayload,
   stopReason?: StopReason,
   usageWait?: UsageWait,
+  signIn?: boolean,
 ): void {
   const item = {
-    request: stateRequest(state, message, compacting, stopReason, usageWait),
+    request: stateRequest(state, message, compacting, stopReason, usageWait, signIn),
     replaceable: !boundary,
     status: true,
   };
@@ -512,6 +572,10 @@ export default function (pi) {
   let idleTimer: ReturnType<typeof setTimeout> | undefined;
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
   let resendTimer: ReturnType<typeof setTimeout> | undefined;
+  let loginTimer: ReturnType<typeof setTimeout> | undefined;
+  let checkingLogin = false;
+  let signInRequired = false;
+  let modelsAskedAt = 0;
   let rootSession = false;
   let heartbeat: NodeJS.Timeout | undefined;
 
@@ -589,6 +653,10 @@ export default function (pi) {
     if (agentActive || retryHoldActive) {
       return { state: "working" as const, message: undefined };
     }
+    // A run that fails on its login ends first; the sign-in follows its end.
+    if (signInRequired && published?.state !== "working") {
+      return { state: "blocked" as const, message: "Sign-in required", signIn: true };
+    }
     // A failed run waits for the next prompt, not for an answer.
     return { state: "idle" as const, ...failure };
   }
@@ -632,8 +700,44 @@ export default function (pi) {
       compactingPayload,
       next.stopReason,
       next.usageWait,
+      next.signIn,
     );
     syncJobRefresh();
+    if (signInRequired && next.state === "idle") {
+      publishState();
+    }
+  }
+
+  async function checkLogin() {
+    if (checkingLogin) {
+      return;
+    }
+    checkingLogin = true;
+    clearTimer(loginTimer);
+    const ctx: any = jobContext;
+    let required = signInRequired;
+    try {
+      // Takes in what another omp process stored or removed.
+      const changed = await ctx.modelRegistry.authStorage.credentials.poll();
+      if (signedOut(ctx) && (changed || Date.now() - modelsAskedAt >= loginCheckMs)) {
+        modelsAskedAt = Date.now();
+        await askForModels(ctx.modelRegistry);
+      }
+      required = signedOut(ctx) || (signInRequired && !(await ensureModel(pi, ctx)));
+    } catch {}
+    checkingLogin = false;
+    if (!rootSession || !onStatusLost) {
+      return;
+    }
+    if (required !== signInRequired) {
+      signInRequired = required;
+      if (!required) {
+        failure = {};
+      }
+      publishState();
+    }
+    loginTimer = setTimeout(checkLogin, signInRequired ? signInCheckMs : loginCheckMs);
+    loginTimer.unref?.();
   }
 
   // Send the newest reported status again, not the lost report: Herdr may have
@@ -650,6 +754,7 @@ export default function (pi) {
         activeCompacting(),
         published.stopReason,
         published.usageWait,
+        published.signIn,
       );
       syncJobRefresh();
     }
@@ -760,7 +865,17 @@ export default function (pi) {
     }
     // A reload can replace this extension mid-run without emitting another agent_start.
     agentActive = ctx?.isIdle?.() === false;
+    signInRequired = signedOut(ctx);
     publishState(true);
+    if (ctx.modelRegistry?.authStorage) {
+      void checkLogin();
+    }
+  });
+
+  pi.on("credential_disabled", () => {
+    if (rootSession) {
+      void checkLogin();
+    }
   });
 
   pi.on("session_switch", (event, ctx) => {
@@ -810,14 +925,28 @@ export default function (pi) {
   }
 
   pi.on("before_agent_start", (event, ctx) => {
-    if (!rootSession || ctx?.hasUI !== true || !replyHintEnabled()) {
+    if (!rootSession || ctx?.hasUI !== true) {
       return;
     }
     const prompt = event?.systemPrompt;
-    if (!Array.isArray(prompt) || prompt.includes(replyHint)) {
+    if (!Array.isArray(prompt)) {
       return;
     }
-    return { systemPrompt: [...prompt, replyHint] };
+    const additions: string[] = [];
+    if (replyHintEnabled() && !prompt.includes(replyHint)) {
+      additions.push(replyHint);
+    }
+    if (
+      ctx?.agent?.kind !== "sub" &&
+      agentMessagesHintEnabled() &&
+      !prompt.includes(agentMessagesHint)
+    ) {
+      additions.push(agentMessagesHint);
+    }
+    if (additions.length === 0) {
+      return;
+    }
+    return { systemPrompt: [...prompt, ...additions] };
   });
 
   pi.on("agent_start", (_event, ctx) => {
@@ -991,6 +1120,8 @@ export default function (pi) {
       }
       clearTimer(resendTimer);
       resendTimer = undefined;
+      clearTimer(loginTimer);
+      loginTimer = undefined;
       compacting = undefined;
       if (jobRefresh) {
         clearInterval(jobRefresh);

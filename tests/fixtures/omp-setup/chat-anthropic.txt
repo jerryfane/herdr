@@ -1,0 +1,37 @@
+
+                                            ████████████
+                                               ██  ██       ▄▀▀▄ █▀▄▀▄ █▀▀▄
+                                               ██  ██       ▀▄▄▀ █ █ █ █▄▄▀
+                                               ▒▒  ██                  █
+                                                   ██       v19.8.14
+
+                          Tip: `/force read` pins the next turn to one specific tool when the
+                                        model keeps reaching for the wrong one
+
+ Warning: No default model selected. Use /login, set an API key environment variable, or select a local model with
+ /model or --model.
+
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Update Available
+ New version 19.9.1 is available. Run: omp update
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+ Starting sign-in: Anthropic (Claude Pro/Max)…
+
+╭─ Anthropic (Claude Pro/Max) ────────────────────────────────────────────────────────────────────────────────────────╮
+│                                                                                                                     │
+│ Ctrl+click to open sign-in page                                                                                     │
+│ Sign-in link on this machine: http://localhost:54545/launch                                                         │
+│                                                                                                                     │
+│ Complete login in your browser. If the browser cannot reach this machine, paste the final redirect URL or           │
+│ authorization code when prompted.                                                                                   │
+│ Waiting for you to finish in the browser…                                                                           │
+│                                                                                                                     │
+│ If sign-in didn’t finish, paste the address from your browser (or the code it shows), then press ⏎:                 │
+│ >                                                                                                                   │
+│ (⎋ to cancel)                                                                                                       │
+╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+https://claude.ai/oauth/authorize?client_id=example&response_type=code&redirect_uri=http%3
+A%2F%2Flocalhost%3A54545%2Fcallback&scope=org%3Acreate_api_key+user%3Aprofile+user%3Ainference+user%3Asessions%3Aclaude
+_code+user%3Amcp_servers+user%3Afile_upload&code_challenge=example&code_challenge_m
+ethod=S256&state=example&code=true

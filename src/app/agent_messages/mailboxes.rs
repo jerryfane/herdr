@@ -1,0 +1,249 @@
+//! Which agents have a mailbox: the list gitmoot gets, and the two strings that
+//! name an agent in it and in the JSON API.
+
+use std::collections::{BTreeMap, HashMap};
+
+use serde::{Deserialize, Serialize};
+
+use crate::api::schema::{AgentInfo, AgentMailbox, PromptLogAuthor};
+use crate::app::creation::terminal_agent_session_info;
+use crate::app::App;
+use crate::detect::{Agent, AgentState};
+use crate::terminal::TerminalState;
+
+/// One agent of this computer, as gitmoot reads it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(super) struct Mailbox {
+    pub(super) id: String,
+    pub(super) session: String,
+    pub(super) name: String,
+    pub(super) kind: String,
+    pub(super) pane: String,
+    pub(super) state: Presence,
+    /// When the owner last wrote to the agent; 0 = never.
+    pub(super) owner_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Presence {
+    Live,
+    Asleep,
+    Closed,
+}
+
+pub(super) type SeenAgents = BTreeMap<String, Seen>;
+
+/// What is remembered of the agent in one place, also across server restarts.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Seen {
+    /// Counts the programs and conversations that took this place.
+    session: u64,
+    kind: String,
+    /// The agent's own name for its conversation, once it told.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    conversation: Option<String>,
+    /// Tells two runs apart while the conversation is unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    run: Option<String>,
+    #[serde(default)]
+    owner_ms: u64,
+}
+
+impl Seen {
+    fn now(before: Option<&Self>, terminal: &TerminalState) -> Self {
+        let live = terminal.effective_agent_label();
+        if let (Some(before), None) = (before, live) {
+            return before.clone();
+        }
+        let told = terminal_agent_session_info(terminal)
+            .filter(|told| live.is_none_or(|live| live == told.agent));
+        let kind = live
+            .or(told.as_ref().map(|told| told.agent.as_str()))
+            .unwrap_or_default()
+            .to_owned();
+        let conversation = told.map(|told| conversation_name(&told.value));
+        let run = terminal.agent_incarnation_token();
+        let Some(before) = before else {
+            return Self {
+                session: 1,
+                kind,
+                conversation,
+                run,
+                owner_ms: 0,
+            };
+        };
+        let same = before.kind.is_empty()
+            || before.kind == kind
+                && match (&before.conversation, &conversation) {
+                    (Some(before), Some(now)) => before == now,
+                    _ => before.run == run,
+                };
+        Self {
+            session: before.session + u64::from(!same),
+            kind,
+            conversation: conversation.or_else(|| before.conversation.clone().filter(|_| same)),
+            run,
+            owner_ms: before.owner_ms,
+        }
+    }
+
+    fn archived(before: Option<&Self>, record: &crate::persist::ArchivedAgentSnapshot) -> Self {
+        before.cloned().unwrap_or_else(|| Self {
+            session: 1,
+            kind: record.kind.clone(),
+            conversation: Some(conversation_name(&record.agent_session.value)),
+            run: None,
+            owner_ms: 0,
+        })
+    }
+}
+
+/// A conversation named by its file stays the same when the file is moved.
+fn conversation_name(value: &str) -> String {
+    value.rsplit(['/', '\\']).next().unwrap_or(value).to_owned()
+}
+
+impl App {
+    /// The `(id, session)` that name the agent of `terminal_id` to gitmoot, in
+    /// the list it gets, in the API and for `herdr agent deliver --expect`.
+    /// `id` stays for the agent's life; `session` changes when another program
+    /// or a new conversation takes its place. Neither contains a slash.
+    pub(crate) fn mailbox_identity(&self, terminal_id: &str) -> (String, String) {
+        let session = self
+            .seen_agent(terminal_id)
+            .map_or(1, |seen| seen.session)
+            .to_string();
+        (terminal_id.to_owned(), session)
+    }
+
+    fn seen_agent(&self, terminal_id: &str) -> Option<Seen> {
+        let before = self.agent_messages.seen.get(terminal_id);
+        if let Some(terminal) = self.state.terminals.get(terminal_id) {
+            return Some(Seen::now(before, terminal));
+        }
+        self.state
+            .archived_agents
+            .iter()
+            .find(|record| record.terminal_id == terminal_id)
+            .map(|record| Seen::archived(before, record))
+    }
+
+    /// The `mailbox` of one local agent in `agent.get` and `agent.list`.
+    pub(crate) fn agent_mailbox(&self, agent: &AgentInfo) -> Option<AgentMailbox> {
+        if !self.agent_messages.enabled {
+            return None;
+        }
+        let (id, session) = self.mailbox_identity(&agent.terminal_id);
+        Some(AgentMailbox {
+            id,
+            session,
+            ready: None,
+        })
+    }
+
+    /// `mailbox.ready`, for one agent at a time: whether what is typed now
+    /// reaches omp's input line. The screen is read last, so only for an omp
+    /// that reports itself idle.
+    pub(crate) fn mailbox_ready(&self, agent: &AgentInfo) -> bool {
+        let Some(terminal) = self.state.terminals.get(agent.terminal_id.as_str()) else {
+            return false;
+        };
+        agent.setup_required.is_none()
+            && terminal.effective_known_agent() == Some(Agent::Omp)
+            && terminal.full_lifecycle_hook_authority_active()
+            && terminal
+                .hook_authority
+                .as_ref()
+                .is_some_and(|reported| reported.state == AgentState::Idle)
+            && terminal.state == AgentState::Idle
+            && !terminal.input_pending
+            && self
+                .terminal_runtimes
+                .get(&terminal.id)
+                .is_some_and(|runtime| ends_in_omp_input_line(&runtime.detection_text()))
+    }
+
+    /// Every local agent, and what to remember of them.
+    pub(super) fn mailboxes(&self) -> (Vec<Mailbox>, SeenAgents) {
+        let mut wrote: HashMap<&str, u64> = HashMap::new();
+        for entry in self.state.prompt_log.entries() {
+            if entry.author == PromptLogAuthor::Owner {
+                let last = wrote.entry(&entry.terminal_id).or_default();
+                *last = entry.created_unix_ms.max(*last);
+            }
+        }
+        // An agent that closed leaves its place, where it can come back.
+        let mut seen = self.agent_messages.seen.clone();
+        seen.retain(|id, _| {
+            self.state.terminals.contains_key(id.as_str())
+                || self
+                    .state
+                    .archived_agents
+                    .iter()
+                    .any(|record| record.terminal_id == *id)
+        });
+        let mut mailboxes = Vec::new();
+        for agent in self.collect_agent_infos() {
+            let Some(mut now) = self.seen_agent(&agent.terminal_id) else {
+                continue;
+            };
+            let wrote = wrote.get(agent.terminal_id.as_str()).copied();
+            now.owner_ms = now.owner_ms.max(wrote.unwrap_or(0));
+            mailboxes.push(Mailbox {
+                id: agent.terminal_id.clone(),
+                session: now.session.to_string(),
+                state: self.presence(&agent),
+                name: shown_name(&agent, &now.kind),
+                kind: agent.agent.unwrap_or_else(|| now.kind.clone()),
+                pane: agent.pane_id,
+                owner_ms: now.owner_ms,
+            });
+            seen.insert(agent.terminal_id, now);
+        }
+        (mailboxes, seen)
+    }
+
+    fn presence(&self, agent: &AgentInfo) -> Presence {
+        match self.state.terminals.get(agent.terminal_id.as_str()) {
+            Some(terminal) if terminal.hibernation.is_some() => Presence::Asleep,
+            Some(terminal)
+                if terminal.effective_agent_label().is_some()
+                    || terminal.pending_agent_resume_plan.is_some()
+                    || terminal.managed_agent_launch_pending() =>
+            {
+                Presence::Live
+            }
+            _ => Presence::Closed,
+        }
+    }
+}
+
+/// The name the apps show: the agent's own, else its title, else its pane.
+fn shown_name(agent: &AgentInfo, kind: &str) -> String {
+    [
+        agent.name.as_deref(),
+        agent.terminal_title_stripped.as_deref(),
+        Some(agent.pane_id.as_str()),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|name| !name.is_empty())
+    .unwrap_or(kind)
+    .to_owned()
+}
+
+/// omp's normal input line: its status line, then the rounded corner the draft
+/// starts at. A menu, window or picker draws something below or over them, and
+/// another shape chosen in omp's settings is not recognised.
+fn ends_in_omp_input_line(screen: &str) -> bool {
+    let mut from_end = screen
+        .lines()
+        .rev()
+        .map(str::trim)
+        .filter(|line| !line.is_empty());
+    let (Some(input), Some(status)) = (from_end.next(), from_end.next()) else {
+        return false;
+    };
+    input.starts_with("╰─") && !input.ends_with('╯') && status.starts_with("π >")
+}

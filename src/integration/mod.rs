@@ -1,4 +1,5 @@
 mod actions;
+mod agent_messages_hint;
 mod claude_settings;
 mod command;
 mod config_edit;
@@ -25,7 +26,7 @@ pub(crate) use env::{
     HERDR_PANE_SITE_TOKEN_ENV_VAR, HERDR_TAB_ID_ENV_VAR, HERDR_WORKSPACE_ID_ENV_VAR,
 };
 pub(crate) use registry::{
-    experimental_letta_integration_status, installed_integration_statuses,
+    executable_file_exists, experimental_letta_integration_status, installed_integration_statuses,
     integration_recommendations, integration_target_label, print_outdated_update_notice,
 };
 pub(crate) use targets::claude_session_hook_installed;
@@ -41,10 +42,10 @@ pub(crate) const EXPERIMENTAL_INTEGRATION_TARGET_LABELS: &[&str] = &["letta"];
 
 const PI_EXTENSION_INSTALL_NAME: &str = "herdr-agent-state.ts";
 const PI_EXTENSION_ASSET: &str = include_str!("assets/pi/herdr-agent-state.ts");
-const PI_INTEGRATION_VERSION: u32 = 10;
+const PI_INTEGRATION_VERSION: u32 = 11;
 const OMP_EXTENSION_INSTALL_NAME: &str = "herdr-omp-agent-state.ts";
 const OMP_EXTENSION_ASSET: &str = include_str!("assets/omp/herdr-agent-state.ts");
-const OMP_INTEGRATION_VERSION: u32 = 23;
+const OMP_INTEGRATION_VERSION: u32 = 24;
 const CLAUDE_HOOK_INSTALL_NAME: &str = if cfg!(windows) {
     "herdr-agent-state.ps1"
 } else {
@@ -55,7 +56,7 @@ const CLAUDE_HOOK_ASSET: &str = if cfg!(windows) {
 } else {
     include_str!("assets/claude/herdr-agent-state.sh")
 };
-const CLAUDE_INTEGRATION_VERSION: u32 = 12;
+const CLAUDE_INTEGRATION_VERSION: u32 = 13;
 const CODEX_HOOK_INSTALL_NAME: &str = if cfg!(windows) {
     "herdr-agent-state.ps1"
 } else {
@@ -66,7 +67,7 @@ const CODEX_HOOK_ASSET: &str = if cfg!(windows) {
 } else {
     include_str!("assets/codex/herdr-agent-state.sh")
 };
-const CODEX_INTEGRATION_VERSION: u32 = 11;
+const CODEX_INTEGRATION_VERSION: u32 = 12;
 const KIMI_HOOK_INSTALL_NAME: &str = if cfg!(windows) {
     "herdr-agent-state.ps1"
 } else {
@@ -271,7 +272,7 @@ const ANTIGRAVITY_CLI_HOOK_ASSET: &str =
 #[cfg(not(windows))]
 const ANTIGRAVITY_CLI_HOOK_ASSET: &str =
     include_str!("assets/antigravity_cli/herdr-agent-state.sh");
-const ANTIGRAVITY_CLI_INTEGRATION_VERSION: u32 = 7;
+const ANTIGRAVITY_CLI_INTEGRATION_VERSION: u32 = 8;
 /// Antigravity CLI keys `hooks.json` by hook name, so every Herdr entry lives
 /// under one Herdr-owned block that install rewrites and uninstall removes.
 const ANTIGRAVITY_CLI_HOOK_BLOCK_NAME: &str = "herdr";
@@ -289,24 +290,29 @@ const ANTIGRAVITY_CLI_HOOK_EVENTS: [(&str, &str); 2] = [
     ("SessionStart", "session_start"),
 ];
 
+fn render_session_hints(template: &str, reply_hint: &str) -> String {
+    let rendered = reply_hint::render_asset(template, reply_hint);
+    agent_messages_hint::render_asset(&rendered)
+}
+
 pub(crate) fn rendered_pi_extension_asset() -> String {
-    reply_hint::render_asset(PI_EXTENSION_ASSET, &reply_hint::full_hint())
+    render_session_hints(PI_EXTENSION_ASSET, &reply_hint::full_hint())
 }
 
 pub(crate) fn rendered_omp_extension_asset() -> String {
-    reply_hint::render_asset(OMP_EXTENSION_ASSET, &reply_hint::omp_hint())
+    render_session_hints(OMP_EXTENSION_ASSET, &reply_hint::omp_hint())
 }
 
 pub(crate) fn rendered_claude_hook_asset() -> String {
-    reply_hint::render_asset(CLAUDE_HOOK_ASSET, &reply_hint::full_hint())
+    render_session_hints(CLAUDE_HOOK_ASSET, &reply_hint::full_hint())
 }
 
 pub(crate) fn rendered_codex_hook_asset() -> String {
-    reply_hint::render_asset(CODEX_HOOK_ASSET, &reply_hint::full_hint())
+    render_session_hints(CODEX_HOOK_ASSET, &reply_hint::full_hint())
 }
 
 pub(crate) fn rendered_antigravity_cli_hook_asset() -> String {
-    reply_hint::render_asset(ANTIGRAVITY_CLI_HOOK_ASSET, &reply_hint::full_hint())
+    render_session_hints(ANTIGRAVITY_CLI_HOOK_ASSET, &reply_hint::full_hint())
 }
 const INTEGRATION_VERSION_MARKER: &str = "HERDR_INTEGRATION_VERSION=";
 const MASTRACODE_HOOK_INSTALL_NAME: &str = if cfg!(windows) {

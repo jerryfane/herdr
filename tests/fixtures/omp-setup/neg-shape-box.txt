@@ -1,0 +1,29 @@
+
+             ████████████
+                ██  ██       ▄▀▀▄ █▀▄▀▄ █▀▀▄
+                ██  ██       ▀▄▄▀ █ █ █ █▄▄▀
+                ▒▒  ██                  █
+                    ██       v19.8.14
+
+  Tip: Press Alt+P (or /switch) to switch provider, and
+     Ctrl+P to cycle role models smol -> slow -> etc
+
+ Warning: No default model selected. Use /login, set an
+ API key environment variable, or select a local model
+ with /model or --model.
+
+---------------------------------------------------------
+ $ cat cli-codex-device
+
+ Initiating device authorization…
+
+ Open this URL in your browser:
+ https://auth.openai.com/codex/device
+ Enter code: ABCD-EFGHI
+
+ Waiting for browser authorization (code: ABCD-EFGHI)…
+
+---------------------------------------------------------
+
++-- pi > [M] no-model > [T] …7J4Cfa/w > ctx: 0/? [A]…---+
++-                                                     -+

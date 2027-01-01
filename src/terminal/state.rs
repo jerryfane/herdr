@@ -185,6 +185,8 @@ pub struct HookAuthority {
     pub stop_reason: Option<crate::api::schema::AgentStopReason>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_wait: Option<ProviderWait>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_required: Option<crate::detect::SetupReason>,
     #[serde(skip, default = "Instant::now")]
     pub reported_at: Instant,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -452,6 +454,9 @@ pub struct TerminalState {
     pub state: AgentState,
     pub input_pending: bool,
     pub input_prompt_kind: Option<crate::detect::InputPromptKind>,
+    /// The agent's screen shows its setup or a sign-in. No input line exists
+    /// then, so the agent is blocked whatever its integration reports.
+    pub(crate) screen_setup: Option<crate::detect::SetupReason>,
     pub(crate) composer_write: Option<super::ComposerWrite>,
     /// Raised by a delayed agent-prompt submission whose guard refused to write
     /// because the pane's occupant changed inside the submit delay. The prompt
@@ -631,6 +636,7 @@ impl TerminalState {
             state: AgentState::Unknown,
             input_pending: false,
             input_prompt_kind: None,
+            screen_setup: None,
             composer_write: None,
             prompt_submit_abandoned: None,
             displaced_submit_unknown: false,
@@ -1575,6 +1581,7 @@ impl TerminalState {
             None,
             None,
             None,
+            None,
             session_ref,
             seq,
             now,
@@ -1593,6 +1600,16 @@ impl TerminalState {
         self.hook_authority
             .as_ref()
             .and_then(|authority| authority.provider_wait)
+    }
+
+    /// The sign-in or setup the agent needs before it can take a message: what
+    /// its screen shows, else what its current report says.
+    pub(crate) fn setup_required(&self) -> Option<crate::detect::SetupReason> {
+        self.screen_setup.or_else(|| {
+            self.hook_authority
+                .as_ref()
+                .and_then(|authority| authority.setup_required)
+        })
     }
 
     pub(crate) fn state_stale(&self, now: impl FnOnce() -> u64) -> Option<bool> {
@@ -1630,6 +1647,7 @@ impl TerminalState {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn report_hook_state(
         &mut self,
         source: String,
@@ -1638,6 +1656,7 @@ impl TerminalState {
         message: Option<String>,
         stop_reason: Option<crate::api::schema::AgentStopReason>,
         provider_wait: Option<ProviderWait>,
+        setup_required: Option<crate::detect::SetupReason>,
         heartbeat_at: Option<u64>,
         session_ref: Option<crate::agent_resume::AgentSessionRef>,
         seq: Option<u64>,
@@ -1669,6 +1688,7 @@ impl TerminalState {
             message.as_deref(),
             stop_reason,
             provider_wait,
+            setup_required,
             heartbeat,
             &session_ref,
             seq,
@@ -1756,6 +1776,7 @@ impl TerminalState {
             message,
             stop_reason,
             provider_wait,
+            setup_required,
             heartbeat,
             reported_at: now,
             session_ref,
@@ -1892,6 +1913,7 @@ impl TerminalState {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn route_full_lifecycle_hook_report(
         &mut self,
         source: &str,
@@ -1900,6 +1922,7 @@ impl TerminalState {
         message: Option<&str>,
         stop_reason: Option<crate::api::schema::AgentStopReason>,
         provider_wait: Option<ProviderWait>,
+        setup_required: Option<crate::detect::SetupReason>,
         heartbeat: Option<ReporterHeartbeat>,
         session_ref: &Option<crate::agent_resume::AgentSessionRef>,
         seq: Option<u64>,
@@ -2020,6 +2043,7 @@ impl TerminalState {
                     message: message.map(str::to_string),
                     stop_reason,
                     provider_wait,
+                    setup_required,
                     heartbeat,
                     reported_at,
                     session_ref: Some(session_ref),
@@ -3351,6 +3375,30 @@ impl TerminalState {
         true
     }
 
+    /// Takes over a detected prompt whose `setup_required` differs from the
+    /// current one, which also changes the effective state.
+    pub(crate) fn set_setup_prompt_at(
+        &mut self,
+        prompt: Option<crate::detect::InputPrompt>,
+        now: Instant,
+    ) -> TerminalStateMutation {
+        let previous = self.unchanged_effective_state_change_at(now);
+        self.screen_setup = prompt.and_then(|prompt| prompt.setup_required);
+        if !self.set_input_prompt_kind(prompt.map(|prompt| prompt.kind)) {
+            self.revision = self.revision.saturating_add(1);
+        }
+        TerminalStateMutation {
+            effective_state_change: self.recompute_effective_state(
+                previous.agent_label,
+                previous.known_agent,
+                previous.state,
+                previous.presentation,
+                now,
+            ),
+            ..Default::default()
+        }
+    }
+
     pub fn full_lifecycle_hook_authority_active(&self) -> bool {
         self.live_full_lifecycle_hook_authority()
     }
@@ -3822,6 +3870,7 @@ impl TerminalState {
         self.state = AgentState::Unknown;
         self.input_pending = false;
         self.input_prompt_kind = None;
+        self.screen_setup = None;
         self.composer_write = None;
         self.last_agent_state_change_seq = None;
         self.agent_status_since_unix_ms = None;
@@ -4009,7 +4058,7 @@ impl TerminalState {
         previous_presentation: EffectivePresentation,
         now: Instant,
     ) -> Option<EffectiveStateChange> {
-        let state = if self.visible_blocker_overrides_hook() {
+        let state = if self.setup_required().is_some() || self.visible_blocker_overrides_hook() {
             AgentState::Blocked
         } else {
             self.hook_authority
@@ -8583,6 +8632,7 @@ mod tests {
             message: Some(format!("{}é", "x".repeat(TURN_MESSAGE_MAX_BYTES - 1))),
             stop_reason: None,
             provider_wait: None,
+            setup_required: None,
             heartbeat: None,
             reported_at: Instant::now(),
             session_ref: Some(

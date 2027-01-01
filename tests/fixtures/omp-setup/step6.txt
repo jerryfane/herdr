@@ -1,0 +1,40 @@
+
+                                                     ████████████
+                                                        ██  ██
+                                                        ██  ██
+                                                        ▒▒  ██
+                                                            ██
+                                                          omp
+                                                   Setup step 6 of 6
+
+    Keep omp up to date
+    Choose how new releases reach you.
+
+    Updates install through whatever installed omp: the standalone binary, Homebrew, mise, bun, or npm. Change this
+    later in /settings.
+
+      1 Update automatically          Installs in the background; the next launch runs it
+    ❯ 2 Notify me                     Show a notice on startup; run omp update yourself
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+                             Up/Down select · Enter confirm · Esc skip · Ctrl+C exit setup

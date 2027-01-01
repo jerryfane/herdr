@@ -755,6 +755,20 @@ Transport errors, such as invalid UTF-8, can close the connection without a resp
 
 Event subscriptions keep the connection open after the initial response.
 
+The `ping` result also says in `agent_messages` whether the agents on this
+computer can write to each other through gitmoot, for example
+`{"status":"on"}` or `{"status":"failing","reason":"…"}`. Servers without this
+feature leave the field out.
+
+| `status` | Meaning |
+| --- | --- |
+| `off` | Turned off with `[agent_messages] enabled = false`, or the server runs on Windows. |
+| `missing` | No `gitmoot` program was found. |
+| `too_old` | The `gitmoot` found has no mailboxes yet. |
+| `starting` | Herdr is getting gitmoot ready. |
+| `on` | gitmoot and its daemon are ready. |
+| `failing` | gitmoot does not work; `reason` says why. Herdr tries again by itself. |
+
 `pane.stream` keeps up with a slow reader instead of ending under a burst of
 terminal output. Servers that do this report `capabilities.pane_stream_resync:
 true` from `ping`:
@@ -938,6 +952,59 @@ fields. No answer ends the wait: the run goes on by itself after the reset, and
 without the fields clears them. Of the official integrations, only omp reports
 it.
 
+An agent that needs a sign-in or a step of its first-run setup cannot take a
+message. `agent.get`, `agent.list`, `pane.get`, `pane.list` and
+`pane.agent_status_changed` then carry `setup_required: {"reason": "sign_in"}`,
+or `"setup"` for any other setup step; treat an unknown reason like `"setup"`.
+The agent is `blocked` while the field is present, and `agent.prompt` answers
+`agent_blocked` without writing anything. The field is absent otherwise.
+Terminal input still reaches the pane, so the step can be finished there.
+
+Herdr knows this for omp only. It reads omp's setup and sign-in screens, with or
+without the integration. The integration also reports a login that is missing at
+any later time: signed out, removed, or expired and refused on renewal. It clears
+the field within seconds after a sign-in, even one from another omp process such
+as `omp login`, and then picks omp's default model if the session has none. An
+API key that the provider no longer accepts still counts as a login. Another
+reporter can send `setup_required` in `pane.report_agent`; its next accepted
+report without the field clears it.
+
+A server with the `agent_signin` capability can sign an omp agent in without its
+terminal, at any time. `agent.signin.options {"target"}` lists the AI services.
+`agent.signin.start {"target", "provider"}` runs omp's own login with the
+environment of that agent and answers with what the user has to do:
+
+```json
+{
+  "type": "agent_signin",
+  "signin": {
+    "id": "signin-18a6c0de",
+    "provider": "anthropic",
+    "state": "waiting",
+    "url": "https://claude.ai/oauth/authorize?...",
+    "input": { "kind": "code", "prompt": "Paste the address from your browser (or the code it shows)" },
+    "callback": { "port": 54545, "path": "/callback" }
+  }
+}
+```
+
+Open `url` on the user's device. If `user_code` is present, the user types it on
+that page and nothing comes back. If `input` is present, send what it asks for
+with `agent.signin.submit {"target", "signin_id", "value"}`. With `callback` the
+page ends on `localhost`, where omp listens on the server; on any other device
+that page does not load, and its full address is the value to submit.
+An `input` of kind `text` also takes an empty value, which means omp's default.
+`agent.signin.status {"target"}` returns the same object until `state` is `done`
+or `failed`, and `agent.signin.cancel {"target", "signin_id"}` ends it. One
+sign-in runs at a time on a server: a new one cancels the last one, and an
+unfinished one ends after 15 minutes.
+
+omp stores the login. Herdr does not store, log or return what was submitted.
+The methods need terminal access; other servers, guests and sandboxed agents
+cannot call them. In Herdr panes omp starts without its full-screen setup, with
+its defaults. Set `OMP_SKIP_SETUP=` in the pane's launch environment to get the
+setup back.
+
 Herdr tracks heartbeats only for these built-in `agent` values: `pi`, `omp`,
 `mastracode`, `opencode`, `kilo` and `kimi`. The `source` must be `herdr:`
 followed by the matching agent name (for example, `herdr:omp` with `omp`).
@@ -1001,6 +1068,8 @@ If no native session reference is stored, the field is omitted.
 On servers that advertise `agent_topics`, `agent.list` and `agent.get` also expose `topic_sessions` for an omp agent: one object per topic file of its current session, `{ topic_id, path, title?, created_unix_ms? }`. `path` is the `agent_session` path without `.jsonl`, followed by `<topic_id>.jsonl`, and a topic is listed only while its file exists.
 
 External tools rely on these two fields: workspace-janitor protects `agent_session.value` and every `topic_sessions[].path` from cleanup and fails closed on any other shape. Their shape is pinned by a contract test; tell workspace-janitor before changing either.
+
+While [messages between agents](/docs/config-reference/) are on, `agent.get` and `agent.list` also expose `mailbox` for the agents of this computer: `{ id, session }`. `id` names the agent and stays the same when it is renamed, sleeps, is archived and opened again, or Herdr restarts. `session` changes when another program or a new conversation takes the agent's place. Neither contains a slash. `agent.get` adds `ready`: `true` only when the agent is an idle omp at its normal input line, so that a message reaches it now; it is `false` whenever Herdr is not certain, and it does not say whether a draft is already in that line.
 
 `pane.get`, `pane.list`, `agent.get`, and `agent.list` also expose `foreground_cwd` when Herdr can resolve the cwd of the process currently controlling the pane PTY. The existing `cwd` field remains the pane/workspace cwd used for labels, follow-cwd behavior, and restored session state.
 

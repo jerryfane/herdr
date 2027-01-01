@@ -365,6 +365,7 @@ impl App {
     #[cfg(unix)]
     pub(crate) fn follow_recreated_guest_agents_if_changed(&mut self) {
         if std::mem::take(&mut self.state.agents_changed) {
+            self.agent_messages.agents_changed();
             self.follow_recreated_guest_agents();
         }
     }
@@ -1624,6 +1625,7 @@ impl App {
             stop_reason: pane.stop_reason,
             provider_wait: pane.provider_wait,
             provider_reset_unix_ms: pane.provider_reset_unix_ms,
+            setup_required: pane.setup_required,
             state_labels: pane.state_labels.clone(),
             tokens: pane.tokens.clone(),
             agent_session: pane.agent_session.clone(),
@@ -1652,6 +1654,7 @@ impl App {
             reachability: None,
             last_known_status: None,
             gram_reachable: None,
+            mailbox: None,
             // A live pane is never archived; the archived list is emitted
             // separately in `collect_agent_infos`.
             archived: None,
@@ -2026,6 +2029,7 @@ fn archived_agent_info(
         stop_reason: None,
         provider_wait: None,
         provider_reset_unix_ms: None,
+        setup_required: None,
         state_labels: Default::default(),
         tokens: Default::default(),
         agent_session: Some(crate::api::schema::AgentSessionInfo {
@@ -2058,6 +2062,7 @@ fn archived_agent_info(
         reachability: None,
         last_known_status: None,
         gram_reachable: None,
+        mailbox: None,
         archived: Some(crate::api::schema::AgentArchivedInfo {
             at: record.archived.at.clone(),
             by: record.archived.by.clone(),

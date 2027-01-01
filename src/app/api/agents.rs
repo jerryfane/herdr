@@ -3,9 +3,10 @@ use std::time::Duration;
 use bytes::Bytes;
 
 use crate::api::schema::{
-    AgentArchiveParams, AgentForgetParams, AgentListParams, AgentPromptDelivery, AgentPromptParams,
-    AgentRenameParams, AgentRestartParams, AgentSendKeysParams, AgentStartParams, AgentTarget,
-    AgentTopicsSetEnabledParams, AgentUnarchiveParams, PaneReadResult, ResponseResult,
+    AgentArchiveParams, AgentForgetParams, AgentListParams, AgentMailbox, AgentPromptDelivery,
+    AgentPromptParams, AgentRenameParams, AgentRestartParams, AgentSendKeysParams,
+    AgentStartParams, AgentTarget, AgentTopicsSetEnabledParams, AgentUnarchiveParams,
+    PaneReadResult, ResponseResult,
 };
 use crate::app::App;
 
@@ -176,6 +177,9 @@ impl App {
         // local-only state so peers cannot recursively re-export aggregates.
         self.refresh_missing_agy_agent_sessions();
         let mut agents = self.collect_agent_infos();
+        for agent in &mut agents {
+            agent.mailbox = self.agent_mailbox(agent);
+        }
         let session_files = agents
             .iter()
             .map(|agent| self.topic_session_file(&agent.terminal_id))
@@ -789,10 +793,14 @@ impl App {
         if let Ok(resolved) = self.resolve_agent_target(&target.target) {
             self.refresh_agy_agent_session(resolved.ws_idx, resolved.pane_id, false);
         }
-        let agent = match self.agent_info_for_target(&target.target) {
+        let mut agent = match self.agent_info_for_target(&target.target) {
             Ok(agent) => agent,
             Err(err) => return Err(encode_error_body(id, self.agent_target_error_body(err))),
         };
+        agent.mailbox = self.agent_mailbox(&agent).map(|mailbox| AgentMailbox {
+            ready: Some(self.mailbox_ready(&agent)),
+            ..mailbox
+        });
 
         Ok(AgentListing {
             id,
@@ -2155,9 +2163,10 @@ impl App {
                 ),
             ));
         }
-        // A wait for the provider asks nothing, and the agent queues what is typed meanwhile.
+        // A wait for the provider asks nothing, and the agent queues what is typed meanwhile,
+        // unless a sign-in screen has taken the place of its input line.
         if terminal.state == crate::detect::AgentState::Blocked
-            && terminal.provider_wait().is_none()
+            && (terminal.provider_wait().is_none() || terminal.setup_required().is_some())
         {
             return Err(encode_error(
                 id,
@@ -2920,7 +2929,7 @@ fn classify_agy_post_survey_screen(
     if crate::detect::agy_screen::screen_has_active_write_in_dialog(&frame.screen) {
         return AgyPostSurveyScreenState::WriteInEditor;
     }
-    if let Some(input_kind) = crate::detect::manifest::detect_input_with_osc(
+    if let Some(prompt) = crate::detect::manifest::detect_input_with_osc(
         crate::detect::Agent::Antigravity,
         crate::detect::manifest::DetectionInput {
             screen: &frame.screen,
@@ -2928,7 +2937,7 @@ fn classify_agy_post_survey_screen(
             osc_progress: "",
         },
     ) {
-        return AgyPostSurveyScreenState::InputPending(input_kind);
+        return AgyPostSurveyScreenState::InputPending(prompt.kind);
     }
     if crate::detect::agy_screen::screen_has_active_completion_picker(&frame.screen) {
         return AgyPostSurveyScreenState::NotReady;
@@ -5288,6 +5297,7 @@ mod tests {
                 None,
                 None,
                 provider_wait,
+                None,
                 None,
                 None,
                 Some(1),
@@ -9570,7 +9580,7 @@ How is Antigravity doing this session? (optional)
             crate::events::AppEvent::InputStateChanged {
                 pane_id,
                 runtime_epoch: Some(retired_target_epoch),
-                kind: Some(crate::detect::InputPromptKind::Confirm),
+                prompt: Some(crate::detect::InputPromptKind::Confirm.into()),
             }
         ));
         let terminal = app.state.terminals.get(&terminal_id).unwrap();
@@ -13199,6 +13209,7 @@ How is Antigravity doing this session? (optional)
                 compacting: None,
                 stop_reason: None,
                 provider_wait: None,
+                setup_required: None,
                 heartbeat: false,
             });
         };

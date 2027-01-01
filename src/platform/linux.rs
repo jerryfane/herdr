@@ -42,7 +42,9 @@ mod priority;
 pub use priority::raise_server_priority;
 pub(crate) use priority::{configure_pty_command, prepare_server_thread, reset_child_priority};
 mod systemd;
-pub(crate) use systemd::{show_own_systemd_unit, systemd_notify, systemd_notify_barrier};
+pub(crate) use systemd::{
+    outside_own_service, show_own_systemd_unit, systemd_notify, systemd_notify_barrier,
+};
 mod site_listeners;
 pub(crate) use site_listeners::{
     discover_panes_loopback_listeners, own_listening_ports, verify_loopback_listener,
@@ -877,13 +879,14 @@ pub fn process_open_files(pid: u32) -> Vec<PathBuf> {
 
 /// Read a Herdr agent identity hint from a process environment.
 pub fn process_agent_hint(pid: u32) -> Option<crate::detect::Agent> {
+    super::parse_agent_env_hint(&process_environ_block(pid)?)
+}
+
+/// A process's NUL-separated environment block.
+pub(super) fn process_environ_block(pid: u32) -> Option<Vec<u8>> {
     if pid == 0 {
         return None;
     }
-    super::parse_agent_env_hint(&process_environ(pid)?)
-}
-
-fn process_environ(pid: u32) -> Option<Vec<u8>> {
     let (_, comm, state) = process_pgrp_comm_and_state(pid)?;
     if !process_allows_remote_memory_read(state, &comm, running_inside_wsl()) {
         return None;
@@ -902,7 +905,7 @@ pub(crate) fn process_start(pid: u32) -> Option<super::ProcessStart> {
     Some(super::ProcessStart {
         program,
         argv: process_argv(pid)?,
-        environ: process_environ(pid).unwrap_or_default(),
+        environ: process_environ_block(pid).unwrap_or_default(),
     })
 }
 

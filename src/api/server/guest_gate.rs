@@ -8839,6 +8839,7 @@ pub(super) mod tests {
             protocol: 1,
             capabilities: None,
             boot_id: None,
+            agent_messages: None,
         })
         .unwrap();
         assert_eq!(pong["capabilities"]["transcript_origin_updates"], true);

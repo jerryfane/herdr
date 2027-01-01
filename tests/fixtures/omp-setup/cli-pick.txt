@@ -1,0 +1,40 @@
+  68. Synthetic
+  69. NanoGPT
+  70. Wafer Serverless (pay-as-you-go)
+  71. CoreWeave Serverless Inference
+  72. Vercel AI Gateway
+  73. Cloudflare AI Gateway
+  74. Cloudflare Workers AI
+  75. Snowflake Cortex
+  76. LiteLLM
+  77. Bifrost
+  78. Kilo Gateway
+  79. ZenMux
+  80. OpenCode Console
+  81. OpenCode Go
+  82. Tavily
+  83. Kagi
+  84. Exa
+  85. Parallel
+  86. TypeSafe
+  87. Liquid AI
+  88. Nace
+  89. SubQ
+  90. Ollama (Local OpenAI-compatible)
+  91. Ollama Cloud
+  92. LM Studio (Local OpenAI-compatible)
+  93. llama.cpp (Local OpenAI-compatible)
+  94. vLLM (Local OpenAI-compatible)
+  95. GMI Cloud
+  96. SingularityAPI
+  97. SingularityAPI Lanes
+  98. CoralBricks
+  99. CoralBricks Subscription
+  100. Modular
+  101. Mistral
+  102. Scaleway
+  103. Otari
+  104. Verda
+  105. Sarvam
+
+Enter number (1-105):

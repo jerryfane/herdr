@@ -206,6 +206,12 @@ impl std::fmt::Display for SystemdUnitQueryError {
 #[cfg(unix)]
 impl std::error::Error for SystemdUnitQueryError {}
 
+/// Only Linux runs under systemd: a started program already outlives this one.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn outside_own_service() -> Option<Vec<String>> {
+    None
+}
+
 /// Only Linux runs under systemd: no unit to describe.
 #[cfg(all(unix, not(target_os = "linux")))]
 pub(crate) fn show_own_systemd_unit(
@@ -1247,6 +1253,41 @@ pub(crate) fn process_start(_pid: u32) -> Option<ProcessStart> {
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn process_agent_hint(_pid: u32) -> Option<crate::detect::Agent> {
     None
+}
+
+/// The environment a process of this user was started with. `None` when it
+/// cannot be read.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn process_environment(
+    pid: u32,
+) -> Option<Vec<(std::ffi::OsString, std::ffi::OsString)>> {
+    use std::os::unix::ffi::OsStringExt as _;
+
+    let os_string = |bytes: &[u8]| std::ffi::OsString::from_vec(bytes.to_vec());
+    let environ = process_environ_block(pid)?;
+    Some(
+        environ
+            .split(|&byte| byte == 0)
+            .filter_map(|record| {
+                let equals = record.iter().position(|&byte| byte == b'=')?;
+                (equals > 0).then(|| {
+                    (
+                        os_string(&record[..equals]),
+                        os_string(&record[equals + 1..]),
+                    )
+                })
+            })
+            .collect(),
+    )
+}
+
+/// The environment processes in this server's panes start from. There is no
+/// supported way here to read the environment of another process.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn process_environment(
+    _pid: u32,
+) -> Option<Vec<(std::ffi::OsString, std::ffi::OsString)>> {
+    Some(std::env::vars_os().collect())
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
