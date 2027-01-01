@@ -1775,6 +1775,18 @@
       ]
     },
     {
+      "id": "agent_messages",
+      "title": "Messages between agents",
+      "keys": [
+        {
+          "key": "agent_messages.enabled",
+          "type": "boolean",
+          "default": "true",
+          "description": "Let the agents on this computer write to each other through gitmoot. Herdr looks for the `gitmoot` program (`HERDR_GITMOOT_BIN`, next to the herdr program, on `PATH`, then `~/.local/bin`) and starts its daemon when none runs; a daemon that already runs is never stopped or changed. Without gitmoot nothing else changes. `herdr status` shows whether messages work. Always off on Windows. Applies on `herdr server reload-config`."
+        }
+      ]
+    },
+    {
       "id": "hibernate",
       "title": "Agent hibernation",
       "keys": [
