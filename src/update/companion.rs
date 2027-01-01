@@ -7,7 +7,8 @@
 //! whatever fails here is one line for the user, never a failed update.
 //! `install.sh` follows the same rules on a first install.
 //!
-//! A `gitmoot` the user has is never touched. Ours is the regular file in
+//! Gitmoot is left out while `agent_messages.enabled` is off. A `gitmoot` the
+//! user has is never touched. Ours is the regular file in
 //! herdr's own folder whose checksum is in `<state dir>/gitmoot.sha256`, which
 //! is written only when we put a file there.
 
@@ -26,7 +27,18 @@ const MARKER_FILE: &str = "gitmoot.sha256";
 
 /// Complete the install at `herdr`. Blocks for the download: never call it on
 /// the server's main loop.
-pub(super) fn complete(companions: &serde_json::Value, herdr: &Path, mut say: impl FnMut(String)) {
+pub(super) fn complete(companions: &serde_json::Value, herdr: &Path, say: impl FnMut(String)) {
+    let messages = crate::config::Config::load().config.agent_messages.enabled;
+    complete_for(messages, companions, herdr, say);
+}
+
+/// Gitmoot comes along only for `messages` between agents.
+fn complete_for(
+    messages: bool,
+    companions: &serde_json::Value,
+    herdr: &Path,
+    mut say: impl FnMut(String),
+) {
     let Some(bin_dir) = herdr.parent() else {
         return;
     };
@@ -35,6 +47,9 @@ pub(super) fn complete(companions: &serde_json::Value, herdr: &Path, mut say: im
             "could not add the name herdrup in {}: {err}",
             bin_dir.display()
         ));
+    }
+    if !messages {
+        return;
     }
     let places = Places {
         bin_dir: bin_dir.to_path_buf(),
@@ -404,6 +419,23 @@ mod tests {
         std::fs::write(&herdrup, b"foreign").unwrap();
         link_herdrup(&herdr).unwrap();
         assert_eq!(std::fs::read(&herdrup).unwrap(), b"foreign");
+    }
+
+    #[test]
+    fn with_messages_off_an_update_brings_the_name_but_no_gitmoot() {
+        let home = Home::new("messages");
+        let herdr = home.places.bin_dir.join("herdr");
+        std::fs::write(&herdr, b"herdr").unwrap();
+        // The smallest sign that it goes for Gitmoot: it reads its part.
+        let unreadable = serde_json::json!({"gitmoot": 1});
+        let said = |messages| {
+            let mut said = Vec::new();
+            complete_for(messages, &unreadable, &herdr, |line| said.push(line));
+            said
+        };
+        assert!(said(false).is_empty());
+        assert!(herdr.with_file_name("herdrup").exists());
+        assert_eq!(said(true).len(), 1);
     }
 
     #[test]
