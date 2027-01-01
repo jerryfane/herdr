@@ -47,6 +47,31 @@ impl App {
         }
     }
 
+    /// Stop a terminal whose armed resume plan relaunches its agent, without
+    /// blocking the event loop. The agent gets the configured stop grace to save
+    /// and release its session, and the relaunch waits until it is gone: a second
+    /// process on a session still in use opens a copy of it.
+    pub(crate) fn stop_terminal_runtime_for_relaunch(
+        &mut self,
+        terminal_id: &crate::terminal::TerminalId,
+    ) {
+        let Some(agent_pid) = self.running_agent_pid(terminal_id) else {
+            self.shutdown_terminal_runtime(terminal_id.clone());
+            return;
+        };
+        let grace =
+            std::time::Duration::from_secs(u64::from(self.hibernate_config.stop_grace_seconds));
+        if let Some((_, pane_id)) = self.state.pane_location_for_terminal(terminal_id) {
+            let now = Instant::now();
+            self.relaunch_stops.insert(
+                pane_id,
+                now.checked_add(super::hibernate::drain_timeout(grace))
+                    .unwrap_or(now),
+            );
+        }
+        self.stop_terminal_runtime_gracefully(terminal_id, vec![agent_pid], grace);
+    }
+
     /// Unregister a terminal's runtime and expect its exit, leaving the caller
     /// to stop it.
     fn detach_terminal_runtime_for_shutdown(

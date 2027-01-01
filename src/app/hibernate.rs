@@ -102,7 +102,7 @@ pub(crate) struct WakeBlocked {
 /// How long a stopping terminal may take to report its exit before its
 /// processes are killed and the pane counts as hibernated anyway: the
 /// agent's whole stop grace, then [`DRAIN_MARGIN`].
-fn drain_timeout(stop_grace: Duration) -> Duration {
+pub(super) fn drain_timeout(stop_grace: Duration) -> Duration {
     stop_grace.saturating_add(DRAIN_MARGIN)
 }
 
@@ -397,8 +397,9 @@ impl App {
         }
     }
 
-    /// The agent pid an explicit `pane.hibernate` stops first, if one is found.
-    fn running_agent_pid(&self, terminal_id: &TerminalId) -> Option<u32> {
+    /// The agent pid an explicit `pane.hibernate` or a restart stops first, if one
+    /// is found.
+    pub(super) fn running_agent_pid(&self, terminal_id: &TerminalId) -> Option<u32> {
         let shell_pid = self.terminal_runtimes.get(terminal_id)?.child_pid()?;
         crate::detect::identify_agent_process_in_job(&crate::detect::foreground_job(shell_pid)?)
             .map(|(_, _, pid)| pid)

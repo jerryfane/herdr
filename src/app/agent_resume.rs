@@ -36,8 +36,9 @@ pub(crate) enum AgentResumeStart {
     Started,
     /// The resume failed for good; the pane now carries a `restore_error`.
     Failed,
-    /// Waiting for a saved directory that was missing at restore (#477): the scheduler
-    /// retries it, so callers must not fall back to a plain shell.
+    /// Waiting for a saved directory that was missing at restore (#477), or for the
+    /// agent being restarted to exit: it is started later, so callers must not fall
+    /// back to a plain shell.
     Deferred,
     /// Nothing was started and nothing is scheduled: no plan, no geometry, or a
     /// refusal that leaves the plan in place. Callers may fall back to a plain shell.
@@ -217,7 +218,11 @@ impl App {
                         plan,
                         rows: info.inner_rect.height,
                         cols: info.inner_rect.width,
-                        retry_at: terminal.restore_dir_wait.and_then(|wait| wait.retry_at()),
+                        // Nor before the agent being stopped for it is gone.
+                        retry_at: terminal
+                            .restore_dir_wait
+                            .and_then(|wait| wait.retry_at())
+                            .max(self.relaunch_stops.get(&info.id).copied()),
                     });
                 }
             }
@@ -290,6 +295,15 @@ impl App {
         }) else {
             return AgentResumeStart::Declined;
         };
+        // The agent being stopped for this relaunch still holds its session; its exit
+        // starts the relaunch.
+        if self
+            .relaunch_stops
+            .get(&pane_id)
+            .is_some_and(|until| Instant::now() < *until)
+        {
+            return AgentResumeStart::Deferred;
+        }
 
         let started = self.start_pending_agent_resume(
             pane_id,

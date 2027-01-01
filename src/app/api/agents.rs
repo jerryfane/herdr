@@ -1547,7 +1547,7 @@ impl App {
                 None => terminal.pending_launch_env.clear(),
             }
         }
-        self.shutdown_terminal_runtime(terminal_id);
+        self.stop_terminal_runtime_for_relaunch(&terminal_id);
         Ok(agent_info)
     }
 
@@ -3855,6 +3855,8 @@ mod tests {
         std::env::temp_dir().join(name).display().to_string()
     }
     use super::*;
+    #[cfg(unix)]
+    use crate::events::AppEvent;
     use crate::{
         api::schema::{
             AgentSessionTransferHarness, AgentSessionTransferPhase, AgentStatus,
@@ -8115,6 +8117,211 @@ How is Antigravity doing this session? (optional)
         // The imminent PaneDied must respawn the pane (with resume), not close it.
         assert!(terminal.respawn_shell_on_exit);
         super::super::test_support::shutdown_test_runtimes(&mut app);
+    }
+
+    /// Runs `script` as the `claude` process of a real pane, under a shell that
+    /// outlives it, and returns the pane, its runtime epoch and the agent's pid.
+    /// `script` creates `$1/ready` once its signal handlers are set.
+    #[cfg(unix)]
+    async fn run_claude_script(
+        app: &mut App,
+        dir: &std::path::Path,
+        script: &str,
+    ) -> (crate::layout::PaneId, u64, u32) {
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.workspaces[0].tabs[0].panes[&pane_id]
+            .attached_terminal_id
+            .clone();
+        app.state.view.terminal_area = ratatui::layout::Rect::new(0, 0, 80, 24);
+        let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+        terminal.set_agent_name("reviewer".into());
+        terminal.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+            source: "herdr:claude".into(),
+            agent: "claude".into(),
+            session_ref: crate::agent_resume::AgentSessionRef::id("sess-123").unwrap(),
+        });
+        let agent = dir.join("agent.sh");
+        std::fs::write(&agent, script).unwrap();
+        let argv: Vec<String> = [
+            "bash",
+            "-c",
+            r#"(exec -a claude bash "$1" "$2"); sleep 60"#,
+            "pane",
+            agent.to_str().unwrap(),
+            dir.to_str().unwrap(),
+        ]
+        .map(String::from)
+        .to_vec();
+        let runtime = crate::terminal::TerminalRuntime::spawn_argv_command(
+            pane_id,
+            24,
+            80,
+            dir.to_path_buf(),
+            &argv,
+            &crate::pane::PaneLaunchEnv::default(),
+            crate::pane::AgentDetection::Disabled,
+            app.state.pane_scrollback_limit_bytes,
+            app.state.host_terminal_theme,
+            app.pane_host_terminal_appearance(),
+            app.event_tx.clone(),
+            app.render_notify.clone(),
+            app.render_dirty.clone(),
+        )
+        .unwrap();
+        let epoch = runtime.epoch();
+        app.terminal_runtimes.insert(terminal_id.clone(), runtime);
+        let started = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            loop {
+                if dir.join("ready").exists() {
+                    if let Some(pid) = app.running_agent_pid(&terminal_id) {
+                        return pid;
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        });
+        let agent_pid = started.await.expect("the agent process is found");
+        (pane_id, epoch, agent_pid)
+    }
+
+    /// Restarts the agent of [`run_claude_script`]. Its relaunch is then refused
+    /// before anything is spawned, which leaves `account_resume_blocked` as the
+    /// mark that a relaunch was tried.
+    #[cfg(unix)]
+    fn restart_claude_script(app: &mut App) {
+        let response = app.handle_agent_restart(
+            "req".into(),
+            AgentRestartParams {
+                target: "reviewer".into(),
+                account: None,
+            },
+        );
+        let success: SuccessResponse = serde_json::from_str(&response).unwrap();
+        assert!(matches!(success.result, ResponseResult::AgentInfo { .. }));
+        for terminal in app.state.terminals.values_mut() {
+            terminal.agent_account = Some("missing-account".into());
+        }
+    }
+
+    #[cfg(unix)]
+    async fn next_pane_exit(app: &mut App) -> AppEvent {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            loop {
+                let event = app.event_rx.recv().await.expect("event channel is open");
+                if matches!(event, AppEvent::PaneDied { .. }) {
+                    return event;
+                }
+            }
+        })
+        .await
+        .expect("the stopped pane reports its exit")
+    }
+
+    #[cfg(unix)]
+    fn relaunch_was_tried(app: &App) -> bool {
+        app.state
+            .terminals
+            .values()
+            .any(|terminal| terminal.account_resume_blocked.is_some())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_restart_waits_for_the_agent_to_finish_its_own_exit() {
+        let mut app = app_with_agent();
+        let dir = swap_temp_root("restart-waits");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (pane_id, epoch, _) = run_claude_script(
+            &mut app,
+            &dir,
+            "trap '' HUP\n\
+             trap 'sleep 1.5; echo saved > \"$1/saved\"; exit 0' TERM\n\
+             : > \"$1/ready\"\n\
+             while :; do sleep 0.05; done\n",
+        )
+        .await;
+
+        restart_claude_script(&mut app);
+
+        // The request returned while the agent is still saving.
+        assert!(!dir.join("saved").exists());
+        // Neither an attaching client nor the scheduler may start the relaunch yet.
+        let terminal_id = app.state.workspaces[0].tabs[0].panes[&pane_id]
+            .attached_terminal_id
+            .clone();
+        assert_eq!(
+            app.start_pending_agent_resume_for_terminal(&terminal_id, 24, 80, true),
+            crate::app::AgentResumeStart::Deferred
+        );
+        assert!(!app.start_pending_agent_resumes(std::time::Instant::now(), true));
+        assert!(!relaunch_was_tried(&app));
+
+        let exit = next_pane_exit(&mut app).await;
+        assert!(
+            dir.join("saved").exists(),
+            "the agent was killed while it was still saving its session"
+        );
+        assert!(
+            matches!(exit, AppEvent::PaneDied { pane_id: pane, runtime_epoch, .. }
+                if pane == pane_id && runtime_epoch == Some(epoch))
+        );
+        app.handle_internal_event(exit);
+        assert!(relaunch_was_tried(&app));
+        assert!(app.relaunch_stops.is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_restart_kills_an_agent_that_ignores_the_stop_before_relaunching() {
+        let mut app = app_with_agent();
+        app.hibernate_config.stop_grace_seconds = 1;
+        let dir = swap_temp_root("restart-stubborn");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (_, _, agent_pid) = run_claude_script(
+            &mut app,
+            &dir,
+            "trap '' HUP TERM\n: > \"$1/ready\"\nwhile :; do sleep 0.05; done\n",
+        )
+        .await;
+
+        restart_claude_script(&mut app);
+        let exit = next_pane_exit(&mut app).await;
+
+        assert!(!crate::platform::process_exists(agent_pid));
+        app.handle_internal_event(exit);
+        assert!(relaunch_was_tried(&app));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A stop whose exit never arrives must not leave the pane without its agent.
+    #[tokio::test]
+    async fn a_restart_whose_exit_never_comes_is_relaunched_by_the_scheduler() {
+        let mut app = app_with_agent();
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        app.state.view.terminal_area = ratatui::layout::Rect::new(0, 0, 80, 24);
+        for terminal in app.state.terminals.values_mut() {
+            terminal.arm_restart(crate::agent_resume::AgentResumePlan {
+                agent: "claude".into(),
+                argv: vec!["claude".into(), "--resume".into(), "sess-x".into()],
+                dedupe_key: "claude:sess-x".into(),
+            });
+            terminal.agent_account = Some("missing-account".into());
+        }
+        let now = std::time::Instant::now();
+        let until = now + std::time::Duration::from_secs(30);
+        app.relaunch_stops.insert(pane_id, until);
+
+        app.sync_pending_agent_resume_deadline(now);
+        assert!(!app.pending_agent_resume_due(until - std::time::Duration::from_secs(1)));
+        assert!(app.pending_agent_resume_due(until));
+        app.start_pending_agent_resumes(until, true);
+
+        assert!(app
+            .state
+            .terminals
+            .values()
+            .any(|terminal| terminal.account_resume_blocked.is_some()));
     }
 
     /// Arms an agent holding `session` of `source`/`agent` with the reported
