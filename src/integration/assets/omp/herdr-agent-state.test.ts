@@ -12,6 +12,7 @@ const environmentNames = [
   "HERDR_OMP_RETRY_GRACE_MS",
   "HERDR_OMP_STATUS_RESEND_MS",
   "HERDR_OMP_HEARTBEAT_MS",
+  "HERDR_OMP_LOGIN_CHECK_MS",
   "HERDR_PANE_ID",
   "HERDR_SOCKET_PATH",
   "OMPCODE",
@@ -27,6 +28,7 @@ type Report = {
     heartbeat?: boolean;
     message?: string;
     stop_reason?: string;
+    setup_required?: { reason: string };
     seq: number;
     agent_session_path?: string;
   };
@@ -107,7 +109,7 @@ function lose(count: number, how: Loss) {
   loss = how;
 }
 
-async function installExtension() {
+async function installExtension(setModel?: (model: unknown) => Promise<boolean>) {
   const handlers = new Map<string, Handler>();
   importCounter += 1;
   // A fresh module per test: it reads the environment as it loads.
@@ -115,6 +117,7 @@ async function installExtension() {
   install({
     on: (event: string, handler: Handler) => handlers.set(event, handler),
     events: { on: () => () => {} },
+    setModel,
   });
   return (event: string, data: unknown, context: unknown) => handlers.get(event)?.(data, context);
 }
@@ -466,5 +469,57 @@ test("a lost session report is resent before the state that needs it", async () 
   expect(taken.slice(2).map(({ method }) => method)).toEqual([state, session, state]);
   for (const report of taken.slice(2)) {
     expect(report.params.agent_session_path).toBe("/tmp/omp-new.jsonl");
+  }
+});
+
+test("a login that is missing, comes back or expires is reported, each after the run it ends", async () => {
+  process.env.HERDR_OMP_LOGIN_CHECK_MS = "10";
+  // What another omp process left in the credential store, and what omp serves.
+  let stored: { provider: string; id: string; isProviderDefault?: boolean }[] = [];
+  let available = stored;
+  const context = {
+    ...agentContext(true),
+    model: undefined as unknown,
+    modelRegistry: {
+      getAvailable: () => available,
+      hasConfiguredAuth: (model: { provider: string }) =>
+        available.some(({ provider }) => provider === model.provider),
+      authStorage: { credentials: { poll: async () => void (available = stored) } },
+    },
+  };
+  const emit = await installExtension(async (model) => {
+    context.model = model;
+    return true;
+  });
+  const shown = () => taken.map(({ params }) => [params.state, params.setup_required?.reason]);
+  const signIn = ["blocked", "sign_in"];
+  const idle = ["idle", undefined];
+  try {
+    emit("session_start", {}, context);
+    await waitFor(() => taken.length === 1);
+    expect(shown()).toEqual([signIn]);
+
+    stored = [
+      { provider: "acme", id: "small" },
+      { provider: "acme", id: "best", isProviderDefault: true },
+    ];
+    await waitFor(() => taken.length === 2);
+    expect(shown().at(-1)).toEqual(idle);
+    // Without a model omp refuses the message that waited for the login.
+    expect(context.model).toMatchObject({ id: "best" });
+
+    emit("agent_start", {}, context);
+    await waitFor(() => taken.length === 3);
+    // omp drops a login whose refresh is refused in the middle of the run.
+    stored = available = [];
+    emit("credential_disabled", { provider: "acme" }, context);
+    await Bun.sleep(50);
+    expect(shown().at(-1)).toEqual(["working", undefined]);
+    emit("agent_end", { messages: [{ role: "assistant", stopReason: "error", errorMessage: "login expired" }] }, context);
+    await waitFor(() => taken.length === 5);
+    expect(shown().slice(3)).toEqual([idle, signIn]);
+    expect(taken[3].params.message).toBe("login expired");
+  } finally {
+    emit("session_shutdown", {}, context);
   }
 });

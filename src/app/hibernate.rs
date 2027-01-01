@@ -901,6 +901,7 @@ impl App {
         // new process reports its own, and only that ends the wake.
         terminal.state = AgentState::Unknown;
         terminal.input_pending = false;
+        terminal.screen_setup = None;
         terminal.revision = terminal.revision.saturating_add(1);
         self.hibernate_sweep.waking.insert(terminal_id.clone());
         tracing::info!(terminal = %terminal_id, attempt, "waking hibernated agent");

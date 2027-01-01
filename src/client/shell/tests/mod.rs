@@ -196,6 +196,7 @@ fn pane_scroll_result(
             stop_reason: None,
             provider_wait: None,
             provider_reset_unix_ms: None,
+            setup_required: None,
             composer: crate::api::schema::ComposerInfo::default(),
             state_labels: HashMap::new(),
             tokens: HashMap::new(),

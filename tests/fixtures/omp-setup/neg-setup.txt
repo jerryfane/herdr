@@ -1,0 +1,40 @@
+ A%
+ 2F%2Flocalhost%3A1455%2Fauth%2Fcallback&scope=openid+profile+email+offline_access+api.connectors.read+api.connectors.
+ in
+ voke&code_challenge=example&code_challenge_method=S256&state=example
+ bc
+ 5674f5b599&id_token_add_organizations=true&codex_cli_simplified_flow=true&originator=omp
+
+
+ … 17 more lines (Ctrl+O to expand)
+-----------------------------------------------------------------------------------------------------------------------
+
+-----------------------------------------------------------------------------------------------------------------------
+ $ cat step1-providers
+
+     │   OpenRouter                                                                                              │ │
+     │   GitHub Copilot                                                                                          │ │
+     │   Cursor (Claude, GPT, etc.)                                                                              │ │
+     │   Devin (sign in, CLI credentials or Windsurf Enterprise)                                                 │ │
+     │ Type to search                                                                                              │
+     ╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+
+
+
+
+
+
+
+
+
+
+
+
+                              Up/Down select · Enter confirm · Esc skip · Ctrl+C exit setup
+
+
+ … 21 more lines (Ctrl+O to expand)
+-----------------------------------------------------------------------------------------------------------------------
+
+ pi > [M] no-model > [T] example-home/w > ctx: 13K/? [A] >----------------------------------------------------------
+╰─

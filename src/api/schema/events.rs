@@ -554,6 +554,8 @@ pub struct PaneAgentStatusChangedEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_reset_unix_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_required: Option<super::panes::AgentSetupRequired>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
@@ -733,6 +735,8 @@ pub enum EventData {
         provider_wait: Option<super::panes::AgentProviderWait>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         provider_reset_unix_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        setup_required: Option<super::panes::AgentSetupRequired>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         agent: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]

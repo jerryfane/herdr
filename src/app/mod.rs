@@ -8,6 +8,8 @@ mod agent_resume;
 pub(crate) use agent_resume::AgentResumeStart;
 pub(crate) use api::usage_fetch::UsageFetchError;
 #[cfg(test)]
+mod agent_setup_tests;
+#[cfg(test)]
 mod agent_suspend_tests;
 pub(crate) mod agent_view;
 mod agents;
@@ -5755,6 +5757,7 @@ mod tests {
                         compacting: None,
                         stop_reason: None,
                         provider_wait: None,
+                        setup_required: None,
                         provider_reset_unix_ms: None,
                         heartbeat: false,
                     },

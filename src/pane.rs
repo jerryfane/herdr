@@ -377,13 +377,13 @@ async fn publish_input_state_changed_event(
     state_events: crate::events::AppEventSender,
     pane_id: PaneId,
     runtime_epoch: u64,
-    kind: Option<crate::detect::InputPromptKind>,
+    prompt: Option<crate::detect::InputPrompt>,
 ) {
     if let Err(err) = state_events
         .send(AppEvent::InputStateChanged {
             pane_id,
             runtime_epoch: Some(runtime_epoch),
-            kind,
+            prompt,
         })
         .await
     {

@@ -2426,6 +2426,7 @@ impl App {
                     reason,
                     reset_unix_ms: params.provider_reset_unix_ms,
                 }),
+            setup_required: params.setup_required.map(|setup| setup.reason),
             heartbeat: params.heartbeat,
         });
         #[cfg(unix)]
@@ -3520,6 +3521,7 @@ mod tests {
                 compacting: None,
                 stop_reason: None,
                 provider_wait: None,
+                setup_required: None,
                 provider_reset_unix_ms: None,
                 heartbeat: false,
             };
@@ -3720,6 +3722,7 @@ mod tests {
             compacting: None,
             stop_reason: None,
             provider_wait: None,
+            setup_required: None,
             provider_reset_unix_ms: None,
             heartbeat: false,
         };
@@ -4334,6 +4337,7 @@ mod tests {
                 compacting,
                 stop_reason: None,
                 provider_wait: None,
+                setup_required: None,
                 provider_reset_unix_ms: None,
                 heartbeat: false,
             };

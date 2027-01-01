@@ -1,0 +1,40 @@
+
+                                                     ████████████
+                                                        ██  ██
+                                                        ██  ██
+                                                        ▒▒  ██
+                                                            ██
+                                                          omp
+                                                   Setup step 2 of 6
+
+    Choose your default model
+    Search configured models and save the model used for new sessions.
+
+    Type to search. Enter saves the highlighted model as your default.
+
+     🔍 >
+
+      No models available in this scope
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+                             Up/Down select · Enter confirm · Esc skip · Ctrl+C exit setup

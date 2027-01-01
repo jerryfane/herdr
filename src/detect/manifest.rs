@@ -9,7 +9,7 @@ use unicode_width::UnicodeWidthChar;
 
 use super::{
     agent_label, manifest_update::ManifestVersion, parse_agent_label, Agent, AgentDetection,
-    AgentState, InputPromptKind,
+    AgentState, InputPrompt, InputPromptKind, SetupReason,
 };
 
 pub const DEFAULT_KNOWN_AGENT_IDLE_FALLBACK: &str = "default_known_agent_idle_fallback";
@@ -34,6 +34,7 @@ pub struct DetectionExplain {
     pub matched_input_rule: Option<MatchedInputRule>,
     pub input_pending: bool,
     pub input_prompt_kind: Option<InputPromptKind>,
+    pub setup_required: Option<SetupReason>,
     pub screen_detection_skipped: bool,
     pub visible_idle: bool,
     pub visible_blocker: bool,
@@ -123,6 +124,7 @@ pub struct MatchedInputRule {
     pub priority: i32,
     pub region: String,
     pub kind: InputPromptKind,
+    pub setup_required: Option<SetupReason>,
     pub shared: bool,
 }
 
@@ -272,6 +274,10 @@ struct ManifestRule {
 struct InputManifestRule {
     id: String,
     kind: InputPromptKind,
+    /// The prompt is part of the agent's setup or sign-in: until it is gone the
+    /// agent is blocked, whatever its integration reports.
+    #[serde(default)]
+    setup_required: Option<SetupReason>,
     #[serde(default)]
     priority: i32,
     #[serde(default = "default_region")]
@@ -370,6 +376,7 @@ const BUNDLED_MANIFESTS: &[(&str, &str)] = &[
     ("letta", include_str!("manifests/letta.toml")),
     ("maki", include_str!("manifests/maki.toml")),
     ("muse", include_str!("manifests/muse.toml")),
+    ("omp", include_str!("manifests/omp.toml")),
     ("opencode", include_str!("manifests/opencode.toml")),
     ("pi", include_str!("manifests/pi.toml")),
     ("qodercli", include_str!("manifests/qodercli.toml")),
@@ -497,9 +504,14 @@ pub fn detect_with_osc(agent: Agent, input: DetectionInput<'_>) -> AgentDetectio
     evaluate_loaded_manifest(agent, input, loaded, false).into_detection()
 }
 
-pub fn detect_input_with_osc(agent: Agent, input: DetectionInput<'_>) -> Option<InputPromptKind> {
+pub fn detect_input_with_osc(agent: Agent, input: DetectionInput<'_>) -> Option<InputPrompt> {
     let loaded = load_manifest(agent);
-    evaluate_input_rules(loaded.as_ref(), input).kind
+    evaluate_input_rules(loaded.as_ref(), input)
+        .matched_rule
+        .map(|rule| InputPrompt {
+            kind: rule.kind,
+            setup_required: rule.setup_required,
+        })
 }
 
 pub fn explain(agent: Agent, screen_content: &str) -> DetectionExplain {
@@ -517,7 +529,16 @@ pub fn explain_with_input(agent: Agent, input: DetectionInput<'_>) -> DetectionE
     let Some(loaded) = load_manifest(agent) else {
         return fallback_explain(Some(agent), None, true);
     };
-    evaluate_loaded_manifest(agent, input, loaded, true)
+    let mut explain = evaluate_loaded_manifest(agent, input, loaded, true);
+    if explain.setup_required.is_some() {
+        // The terminal reports the same: see `TerminalState::setup_required`.
+        explain.state = AgentState::Blocked;
+        explain.visible_blocker = true;
+        explain.visible_idle = false;
+        explain.visible_working = false;
+        explain.fallback_reason = None;
+    }
+    explain
 }
 
 pub fn explain_for_label(agent_label: &str, screen_content: &str) -> DetectionExplain {
@@ -530,6 +551,7 @@ pub fn explain_for_label(agent_label: &str, screen_content: &str) -> DetectionEx
             matched_input_rule: None,
             input_pending: false,
             input_prompt_kind: None,
+            setup_required: None,
             screen_detection_skipped: false,
             visible_idle: false,
             visible_blocker: false,
@@ -640,6 +662,7 @@ fn evaluate_loaded_manifest(
         matched_input_rule: None,
         input_pending: false,
         input_prompt_kind: None,
+        setup_required: None,
         screen_detection_skipped: false,
         visible_idle: rule.visible_idle && state == AgentState::Idle,
         visible_blocker: rule.visible_blocker && state == AgentState::Blocked,
@@ -703,6 +726,7 @@ fn fallback_explain(
         matched_input_rule: None,
         input_pending: false,
         input_prompt_kind: None,
+        setup_required: None,
         screen_detection_skipped: false,
         visible_idle: false,
         visible_blocker: false,
@@ -733,6 +757,10 @@ struct InputEvaluation {
 fn apply_input_evaluation(explain: &mut DetectionExplain, evaluation: InputEvaluation) {
     explain.input_pending = evaluation.kind.is_some();
     explain.input_prompt_kind = evaluation.kind;
+    explain.setup_required = evaluation
+        .matched_rule
+        .as_ref()
+        .and_then(|rule| rule.setup_required);
     explain.matched_input_rule = evaluation.matched_rule;
     explain.evaluated_input_rules = evaluation.evaluated_rules;
 }
@@ -816,6 +844,7 @@ fn evaluate_input_rule_set(
                 priority: rule.priority,
                 region: rule.region.clone(),
                 kind: rule.kind,
+                setup_required: rule.setup_required,
                 shared,
             });
         }
@@ -1464,7 +1493,7 @@ pub fn explain_to_json_value(explain: &DetectionExplain) -> serde_json::Value {
         })
         .collect();
 
-    serde_json::json!({
+    let mut value = serde_json::json!({
         "agent": explain.agent,
         "state": agent_state_label(explain.state),
         "manifest_source": explain.source.as_ref().map(|source| source.label()),
@@ -1487,7 +1516,11 @@ pub fn explain_to_json_value(explain: &DetectionExplain) -> serde_json::Value {
         "warning": explain.warning,
         "evaluated_rules": evaluated_rules,
         "evaluated_input_rules": evaluated_input_rules,
-    })
+    });
+    if let Some(reason) = explain.setup_required {
+        value["setup_required"] = serde_json::json!({ "reason": reason });
+    }
+    value
 }
 
 pub fn input_prompt_kind_label(kind: InputPromptKind) -> &'static str {
@@ -1601,6 +1634,16 @@ fn validate_manifest(manifest: &AgentManifest) -> Result<(), String> {
         }
         validate_region_name(&rule.region)
             .map_err(|err| format!("input rule {} uses invalid region: {err}", rule.id))?;
+        if rule.setup_required.is_some()
+            && manifest
+                .min_engine_version
+                .is_some_and(|version| version < SETUP_REQUIRED_ENGINE_VERSION)
+        {
+            return Err(format!(
+                "input rule {} uses setup_required but min_engine_version is below {}",
+                rule.id, SETUP_REQUIRED_ENGINE_VERSION
+            ));
+        }
         validate_input_rule_gate(rule, &mut complexity)
             .map_err(|err| format!("input rule {} has invalid matcher gates: {err}", rule.id))?;
     }
@@ -2030,6 +2073,7 @@ fn region_count(spec: &str, name: &str) -> Option<usize> {
 }
 
 const TOP_NON_EMPTY_LINES_ENGINE_VERSION: u32 = 3;
+const SETUP_REQUIRED_ENGINE_VERSION: u32 = 8;
 const MAX_TOP_REGION_LINE_COUNT: usize = u16::MAX as usize;
 
 fn top_region_count(spec: &str) -> Option<usize> {

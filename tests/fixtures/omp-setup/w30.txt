@@ -1,0 +1,38 @@
+
+       ████████████
+          ██  ██
+          ██  ██
+          ▒▒  ██
+              ██
+            omp
+     Setup step 1 of 6
+
+    Sign in to your provid…
+    Sign in to one or more…
+
+    Pick a provider to
+    sign in — you can
+    connect more than
+    one.
+
+    ╭─ Select provide…─╮
+    │ ❯ Stencil      █ │
+    │   Google (Goog…│ │
+    │   OpenAI (Chat…│ │
+    │   Anthropic (C…│ │
+    │   Z.AI / Zhipu…│ │
+    │   Kimi (Kimi C…│ │
+    │   OpenRouter   │ │
+    │   GitHub Copil…│ │
+    │   Cursor (Clau…│ │
+    │   Devin (sign …│ │
+    │ Type to search   │
+    ╰──────────────────╯
+
+
+
+
+
+
+
+Up/Down select · Enter con…

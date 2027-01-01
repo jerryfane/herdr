@@ -259,6 +259,7 @@ fn an_agent_running_background_jobs_refuses_to_hibernate() {
                 compacting: None,
                 stop_reason: None,
                 provider_wait: None,
+                setup_required: None,
                 provider_reset_unix_ms: None,
                 heartbeat: false,
             }),

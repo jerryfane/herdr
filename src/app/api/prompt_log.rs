@@ -881,6 +881,7 @@ mod tests {
             message: None,
             stop_reason: None,
             provider_wait: None,
+            setup_required: None,
             heartbeat: None,
             reported_at: Instant::now(),
             session_ref: None,

@@ -1,0 +1,40 @@
+
+                                                     ████████████
+                                                        ██  ██
+                                                        ██  ██
+                                                        ▒▒  ██
+                                                            ██
+                                                          omp
+                                                   Setup step 1 of 6
+
+    Sign in to your providers
+    Sign in to one or more providers. Press Esc when you're done.
+
+    Pick a provider to sign in — you can connect more than one.
+
+    +- Select provider to login ----------------------------------------------------------------------------------+
+    | > Stencil                                                                                                 █ |
+    |   Google (Google AI Ultra plan or Gemini API key)                                                         │ |
+    |   OpenAI (ChatGPT Plus/Pro subscription)                                                                  │ |
+    |   Anthropic (Claude Pro/Max)                                                                              │ |
+    |   Z.AI / Zhipu (GLM Coding Plan)                                                                          │ |
+    |   Kimi (Kimi Code or Moonshot API)                                                                        │ |
+    |   OpenRouter                                                                                              │ |
+    |   GitHub Copilot                                                                                          │ |
+    |   Cursor (Claude, GPT, etc.)                                                                              │ |
+    |   Devin (sign in, CLI credentials or Windsurf Enterprise)                                                 │ |
+    | Type to search                                                                                              |
+    +-------------------------------------------------------------------------------------------------------------+
+
+
+
+
+
+
+
+
+
+
+
+
+                             Up/Down select · Enter confirm · Esc skip · Ctrl+C exit setup

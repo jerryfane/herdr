@@ -639,6 +639,10 @@ pub struct AgentInfo {
     /// When the provider ends `provider_wait`, in Unix milliseconds, if known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_reset_unix_ms: Option<u64>,
+    /// What the agent still needs from a person before it can take a
+    /// message. Absent otherwise; `agent_status` is `blocked` while it is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_required: Option<super::panes::AgentSetupRequired>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub state_labels: HashMap<String, String>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]

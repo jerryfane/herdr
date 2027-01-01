@@ -214,6 +214,7 @@ fn harness(questions: Value) -> Harness {
         stop_reason: None,
         provider_wait: None,
         provider_reset_unix_ms: None,
+        setup_required: None,
         state_labels: Default::default(),
         tokens: Default::default(),
         agent_session: Some(AgentSessionInfo {

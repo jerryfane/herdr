@@ -41,7 +41,8 @@ BUILTIN_MATCHERS = {
     "agy_survey_running": 7,
 }
 GATE_KEYS = {"all", "any", "not", "contains", "regex", "line_regex"}
-INPUT_RULE_KEYS = GATE_KEYS | {"id", "kind", "priority", "region"}
+INPUT_RULE_KEYS = GATE_KEYS | {"id", "kind", "priority", "region", "setup_required"}
+SETUP_REASONS = {"sign_in", "setup"}
 INPUT_KINDS = {"confirm", "select", "free_text", "unknown"}
 STATES = {"idle", "working", "blocked", "unknown"}
 REGION_RE = re.compile(
@@ -80,7 +81,13 @@ STAGED_PUBLISHED_MANIFESTS: dict[str, tuple[str, str, str]] = {
     ),
 }
 
-UNPUBLISHED_BUNDLED_MANIFESTS: dict[str, tuple[str, str]] = {}
+UNPUBLISHED_BUNDLED_MANIFESTS: dict[str, tuple[str, str]] = {
+    # Needs engine 8 (`setup_required`), which no released client has yet.
+    "omp": (
+        "2026.10.30.1",
+        "cd8d14dfdd5608f319cd9fbd110788ddf24e6c224d70db19d088e9bb9302318d",
+    ),
+}
 
 
 def parse_args() -> argparse.Namespace:
@@ -259,6 +266,9 @@ def validate_input_rule(path: Path, index: int, rule: object, complexity: dict[s
     kind = rule.get("kind")
     if kind not in INPUT_KINDS:
         raise CheckError(f"{path}: input rule {rule_id} has invalid kind {kind!r}")
+    setup_required = rule.get("setup_required")
+    if setup_required is not None and setup_required not in SETUP_REASONS:
+        raise CheckError(f"{path}: input rule {rule_id} has invalid setup_required {setup_required!r}")
     priority = rule.get("priority", 0)
     if isinstance(priority, bool) or not isinstance(priority, int) or not -(2**31) <= priority < 2**31:
         raise CheckError(f"{path}: input rule {rule_id} has invalid priority {priority!r}")

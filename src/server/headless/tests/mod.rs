@@ -6555,6 +6555,7 @@ fn headless_scheduled_tasks_expire_agent_metadata() {
             compacting: None,
             stop_reason: None,
             provider_wait: None,
+            setup_required: None,
             heartbeat: false,
         })
     );
@@ -8286,6 +8287,7 @@ fn api_report_agent_stores_valid_resume_argv_and_rejects_invalid() {
             compacting: None,
             stop_reason: None,
             provider_wait: None,
+            setup_required: None,
             provider_reset_unix_ms: None,
             heartbeat: false,
         })
@@ -8476,6 +8478,7 @@ fn completion_guard_api_startup_blocker_respects_suppression() {
                 compacting: None,
                 stop_reason: None,
                 provider_wait: None,
+                setup_required: None,
                 provider_reset_unix_ms: None,
                 heartbeat: false,
             }),
@@ -8563,6 +8566,7 @@ fn completion_guard_api_session_replacement_does_not_notify_finished() {
                 compacting: None,
                 stop_reason: None,
                 provider_wait: None,
+                setup_required: None,
                 provider_reset_unix_ms: None,
                 heartbeat: false,
             };
@@ -8764,6 +8768,7 @@ fn stale_api_agent_report_does_not_forward_done_sound() {
                 compacting: None,
                 stop_reason: None,
                 provider_wait: None,
+                setup_required: None,
                 provider_reset_unix_ms: None,
                 heartbeat: false,
             }),
