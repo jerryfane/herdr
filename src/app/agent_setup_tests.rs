@@ -185,6 +185,7 @@ fn report(app: &mut App, seq: u64, state: &str, setup: Option<&str>) {
         .unwrap();
     let mut params = serde_json::json!({
         "pane_id": pane, "source": "herdr:omp", "agent": "omp", "state": state, "seq": seq,
+        "agent_session_id": "sess-omp",
     });
     if let Some(reason) = setup {
         params["setup_required"] = serde_json::json!({"reason": reason});
