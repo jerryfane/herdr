@@ -541,6 +541,10 @@ pub struct TerminalState {
     /// shell is first observed without an agent. While this holds, the old
     /// agent's exit and the shell in between are not a release of the seat.
     restart_in_flight: bool,
+    /// Herdr relaunched this pane's agent into the session it had, and that
+    /// agent has not exited since. It says so itself only seconds after its
+    /// process is seen; see [`Self::resumes_last_session`].
+    resumes_last_session: bool,
     /// Extra `(env_var, value)` pairs to inject into the next deferred
     /// shell spawn for this terminal (the account config-home env selected by an
     /// `agent.restart`). Consumed and cleared at the resume/respawn spawn site so
@@ -670,6 +674,7 @@ impl TerminalState {
             agent_process_acquisition_pending: false,
             pending_agent_resume_plan: None,
             restart_in_flight: false,
+            resumes_last_session: false,
             pending_launch_env: Vec::new(),
             account_resume_blocked: None,
             restore_dir_wait: None,
@@ -1298,6 +1303,7 @@ impl TerminalState {
         self.fallback_visible_blocker = visible_blocker && fallback_state == AgentState::Blocked;
         self.fallback_observed_at = Some(now);
         if process_exited {
+            self.resumes_last_session &= self.deliberate_relaunch_keeps_seat();
             if let Some(agent) = agent {
                 self.recent_agent_process_exit = Some(RecentAgentProcessExit {
                     agent,
@@ -1306,12 +1312,7 @@ impl TerminalState {
             }
         } else if agent.is_some() {
             self.recent_agent_process_exit = None;
-            // The relaunch has started and an agent runs again: the restart is
-            // over. Before the relaunch, a late observation of the old process
-            // must not end it.
-            if self.pending_agent_resume_plan.is_none() {
-                self.restart_in_flight = false;
-            }
+            self.end_restart_if_relaunched();
         }
         if process_exited {
             let mut reset_sources = Vec::new();
@@ -1501,11 +1502,7 @@ impl TerminalState {
         // releasing its old session anchor; all other exits free the name,
         // which only the same session resumed in this pane takes back.
         if agent.is_none() && self.recent_agent_process_exit.is_some() {
-            if self.deliberate_relaunch_keeps_name() {
-                self.release_agent_name_session_anchor();
-            } else {
-                self.release_agent_name_on_exit();
-            }
+            self.release_seat_on_exit();
         }
         let effective_state_change = self.recompute_effective_state(
             previous_agent_label,
@@ -1786,6 +1783,10 @@ impl TerminalState {
             reported_at: now,
             session_ref,
         });
+        // Herdr never sees this agent's process, only its reports.
+        if self.self_reported_agent_active() {
+            self.end_restart_if_relaunched();
+        }
         let current_session = self.current_session_identity_for_persistence();
         let effective_state_change = self.recompute_effective_state(
             previous_agent_label,
@@ -3089,7 +3090,7 @@ impl TerminalState {
         if !process_owns_agent {
             self.bump_agent_incarnation();
             self.detected_agent = None;
-            self.release_agent_name_on_exit();
+            self.release_seat_on_exit();
         }
         self.hook_authority = None;
         self.reported_background_jobs = None;
@@ -3143,7 +3144,7 @@ impl TerminalState {
         self.fallback_state = AgentState::Unknown;
         self.fallback_visible_blocker = false;
         self.fallback_observed_at = None;
-        self.release_agent_name_on_exit();
+        self.release_seat_on_exit();
         let current_session = self.current_session_identity_for_persistence();
         Some(TerminalStateMutation {
             effective_state_change: self.recompute_effective_state(
@@ -3591,7 +3592,7 @@ impl TerminalState {
         let Some(managed) = self.managed_agent else {
             return false;
         };
-        let relaunch_keeps_name = self.deliberate_relaunch_keeps_name();
+        let relaunch_keeps_seat = self.deliberate_relaunch_keeps_seat();
         let known_agent = self.effective_known_agent();
         let observed_expected = match managed.phase {
             ManagedAgentPhase::Pending {
@@ -3599,14 +3600,14 @@ impl TerminalState {
             } => observed_expected || known_agent == Some(managed.kind),
             ManagedAgentPhase::Blocked | ManagedAgentPhase::Active => false,
         };
-        let clear = !relaunch_keeps_name
+        let clear = !relaunch_keeps_seat
             && (process_exited
                 || known_agent.is_some_and(|agent| agent != managed.kind)
                 || matches!(managed.phase, ManagedAgentPhase::Pending { .. })
                     && observed_expected
                     && known_agent.is_none());
         if clear {
-            self.release_agent_name_on_exit();
+            self.release_seat_on_exit();
             return true;
         }
         if managed.phase == ManagedAgentPhase::Blocked {
@@ -3638,7 +3639,7 @@ impl TerminalState {
                 });
                 return true;
             }
-            if now >= deadline && !relaunch_keeps_name {
+            if now >= deadline && !relaunch_keeps_seat {
                 self.clear_agent_name();
                 return true;
             }
@@ -3724,12 +3725,21 @@ impl TerminalState {
         // A restart waits for a missing directory like a restore does (#477).
         self.restore_dir_wait = Some(RestoreDirWait::default());
         self.restart_in_flight = true;
+        self.resumes_last_session = true;
         self.release_agent_name_session_anchor();
         if let Some(managed) = self.managed_agent.as_mut() {
             if managed.phase != ManagedAgentPhase::Active {
                 managed.phase = ManagedAgentPhase::Active;
                 self.managed_agent_launch_session = None;
             }
+        }
+    }
+
+    /// An agent runs in this pane. Once the relaunch has started, that ends the
+    /// restart; before it, it is a late sign of the old process.
+    fn end_restart_if_relaunched(&mut self) {
+        if self.pending_agent_resume_plan.is_none() {
+            self.restart_in_flight = false;
         }
     }
 
@@ -3741,8 +3751,8 @@ impl TerminalState {
 
     /// Herdr is relaunching this pane's agent on purpose, as an `agent.restart`
     /// or a session transfer: its exit, a sign-off from the old session and the
-    /// shell in between leave the seat's name in place.
-    fn deliberate_relaunch_keeps_name(&self) -> bool {
+    /// shell in between leave the seat to it.
+    fn deliberate_relaunch_keeps_seat(&self) -> bool {
         self.restart_in_flight
             || self.hibernation.is_some()
             || self.pending_agent_resume_plan.is_some()
@@ -3750,6 +3760,12 @@ impl TerminalState {
                 .session_transfer
                 .as_ref()
                 .is_some_and(|transfer| transfer.preserves_agent_name_on_process_exit())
+    }
+
+    /// The agent in this pane is the earlier one, relaunched by a restart or a
+    /// wake, also while it has not yet reported which session it runs.
+    pub(crate) fn resumes_last_session(&self) -> bool {
+        self.resumes_last_session
     }
 
     pub fn clear_agent_name(&mut self) {
@@ -3769,11 +3785,17 @@ impl TerminalState {
         self.sync_live_folder_state();
     }
 
-    /// The agent that held this pane's name left the pane. The name is free
+    /// The agent that held this pane's name left the pane. When Herdr is
+    /// relaunching it, the name only forgets its session. Otherwise it is free
     /// again, but the pane remembers the session the agent ran: that session
     /// resumed here takes the name back (#480), whatever binary resumes it.
     /// An exit with no name to record keeps the name remembered already.
-    fn release_agent_name_on_exit(&mut self) {
+    fn release_seat_on_exit(&mut self) {
+        if self.deliberate_relaunch_keeps_seat() {
+            self.release_agent_name_session_anchor();
+            return;
+        }
+        self.resumes_last_session = false;
         let released = self.agent_name.clone().and_then(|name| {
             let owner = self.agent_name_owner.as_ref()?;
             let session_ref = owner
@@ -3887,6 +3909,7 @@ impl TerminalState {
         self.agent_process_acquisition_pending = false;
         self.pending_agent_resume_plan = None;
         self.restart_in_flight = false;
+        self.resumes_last_session = false;
         self.clear_agent_name();
     }
 
@@ -7988,6 +8011,55 @@ mod tests {
         );
         terminal.set_detected_state(None, AgentState::Unknown);
         assert!(terminal.agent_name.is_none());
+    }
+
+    #[test]
+    fn a_restarting_agents_sign_off_keeps_the_name() {
+        // An agent herdr knows only from its reports: it says goodbye itself,
+        // or the shell it leaves behind shows that it is gone.
+        type SignOff = fn(&mut TerminalState, u64);
+        let sign_offs: [SignOff; 2] = [
+            |terminal, seq| {
+                terminal
+                    .release_agent_with_mutation("custom:bot", "bot", Some(seq))
+                    .unwrap();
+            },
+            |terminal, _| {
+                terminal.clear_self_reported_agent(Instant::now()).unwrap();
+            },
+        ];
+        for sign_off in sign_offs {
+            let mut terminal = test_terminal();
+            let report = |terminal: &mut TerminalState, seq: u64| {
+                terminal
+                    .set_hook_authority_with_session_ref(
+                        "custom:bot".into(),
+                        "bot".into(),
+                        AgentState::Idle,
+                        None,
+                        crate::agent_resume::AgentSessionRef::id("sess-1"),
+                        Some(seq),
+                    )
+                    .unwrap();
+            };
+            report(&mut terminal, 1);
+            terminal.set_agent_name("helper".into());
+            terminal.arm_restart(crate::agent_resume::AgentResumePlan {
+                agent: "bot".into(),
+                argv: vec!["bot".into(), "--resume=sess-1".into()],
+                dedupe_key: "test".into(),
+            });
+            sign_off(&mut terminal, 2);
+            assert_eq!(terminal.agent_name.as_deref(), Some("helper"));
+
+            // The relaunched agent reports, which ends the restart: when it
+            // leaves later, the name is free.
+            terminal.pending_agent_resume_plan = None;
+            report(&mut terminal, 3);
+            assert_eq!(terminal.agent_name.as_deref(), Some("helper"));
+            sign_off(&mut terminal, 4);
+            assert!(terminal.agent_name.is_none());
+        }
     }
 
     /// A restart while `agent.start` is still inside its launch window. That window
