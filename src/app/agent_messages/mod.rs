@@ -14,6 +14,7 @@ mod mailbox_tests;
 mod tests;
 
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -39,6 +40,47 @@ pub(crate) fn status() -> Option<AgentMessagesStatus> {
 
 fn set_status(status: AgentMessagesStatus) {
     *STATUS.lock().unwrap_or_else(PoisonError::into_inner) = Some(status);
+}
+
+/// Whether an agent that starts now can write to others soon.
+pub(crate) fn work_soon() -> bool {
+    use AgentMessagesState::{On, Starting};
+    status().is_some_and(|now| matches!(now.status, On | Starting))
+}
+
+/// Before the agents of the last run come back, which is before gitmoot was
+/// asked: messages that worked then are expected to work again.
+pub(crate) fn expect(config: &crate::config::AgentMessagesConfig) {
+    if config.enabled && !cfg!(windows) && status().is_none() && worked_file().exists() {
+        set_status(AgentMessagesStatus {
+            status: AgentMessagesState::Starting,
+            reason: None,
+        });
+    }
+}
+
+fn worked_file() -> PathBuf {
+    crate::session::data_dir().join("agent-messages-worked")
+}
+
+/// What the worker found out. Only it calls this, so the file is no work for
+/// the server loop.
+fn worker_status(status: AgentMessagesStatus) {
+    remember(status.status, &worked_file());
+    set_status(status);
+}
+
+/// Keeps `file` while messages work, also through a failure that may pass.
+fn remember(status: AgentMessagesState, file: &Path) {
+    use AgentMessagesState::{Failing, Missing, Off, On, Starting, TooOld};
+    let noted = match status {
+        On if !file.exists() => std::fs::write(file, ""),
+        Off | Missing | TooOld if file.exists() => std::fs::remove_file(file),
+        On | Off | Missing | TooOld | Starting | Failing => Ok(()),
+    };
+    if let Err(error) = noted {
+        tracing::warn!(%error, file = %file.display(), "could not note whether agent messages work");
+    }
 }
 
 /// The agents, by mailbox id, that have a message waiting for them.
@@ -123,7 +165,7 @@ impl AgentMessages {
             self.seen = server.load_seen();
             let worker = Worker::new(
                 worker::find_program,
-                set_status,
+                worker_status,
                 Pace::default(),
                 server,
                 self.waiting.clone(),

@@ -551,6 +551,8 @@ impl App {
         let mut restored_terminals = std::collections::HashMap::new();
         let mut restored_terminal_runtimes = crate::terminal::TerminalRuntimeRegistry::new();
         crate::integration::set_agent_reply_hint_enabled(config.session.agent_reply_hint);
+        #[cfg(not(test))]
+        agent_messages::expect(&config.agent_messages);
         // Archived agents own no pane, so they bypass workspace restore.
         let mut restored_archived_agents: Vec<crate::persist::ArchivedAgentSnapshot> = Vec::new();
         let snapshot = policy.restore_session.then(crate::persist::load).flatten();

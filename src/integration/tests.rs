@@ -7683,8 +7683,6 @@ fn rendered_agent_messages_hint_assets_embed_single_source_without_placeholder()
 #[test]
 fn apply_pane_base_env_keeps_agent_messages_off_by_default_and_toggle_sets_it() {
     let _lock = integration_env_lock();
-    assert!(!env::agent_messages_enabled());
-
     let mut cmd_default = portable_pty::CommandBuilder::new("sh");
     cmd_default.env(env::HERDR_AGENT_MESSAGES_ENV_VAR, "1");
     apply_pane_base_env(&mut cmd_default);

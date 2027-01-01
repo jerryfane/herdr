@@ -23,13 +23,6 @@ pub(crate) fn agent_reply_hint_enabled() -> bool {
     AGENT_REPLY_HINT_ENABLED.load(Ordering::Relaxed)
 }
 
-/// Returns whether agent-to-agent messages are enabled for new panes.
-/// Stubbed to `false` until `[agent_messages] enabled` and runtime status from
-/// issue #1309 (`herdr-app/herdrup-connect`) are wired in.
-pub(crate) fn agent_messages_enabled() -> bool {
-    false
-}
-
 pub(crate) fn apply_pane_agent_messages_env(cmd: &mut CommandBuilder, enabled: bool) {
     if enabled {
         cmd.env(HERDR_AGENT_MESSAGES_ENV_VAR, "1");
@@ -62,7 +55,7 @@ pub(crate) fn apply_pane_base_env(cmd: &mut CommandBuilder) {
         HERDR_REPLY_HINT_ENV_VAR,
         if agent_reply_hint_enabled() { "1" } else { "0" },
     );
-    apply_pane_agent_messages_env(cmd, agent_messages_enabled());
+    apply_pane_agent_messages_env(cmd, crate::app::agent_messages::work_soon());
     if let Ok(executable) = crate::platform::launch_executable() {
         cmd.env("HERDR_BIN_PATH", executable);
     }

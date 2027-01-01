@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use super::mailboxes::{Mailbox, Presence};
 use super::worker::{first_program, Order, Pace, Server, Worker};
-use super::Waiting;
+use super::{remember, Waiting};
 use crate::api::schema::{AgentMessagesState, AgentMessagesStatus};
 
 const DEADLINE: Duration = Duration::from_secs(20);
@@ -329,4 +329,22 @@ fn a_gitmoot_that_was_away_gets_the_agents_again() {
     assert_eq!(fake.calls("mailbox sync"), 1);
     install(&fake.0);
     fake.wait_for_calls("answered", 2);
+}
+
+#[test]
+fn a_restart_expects_messages_to_work_until_gitmoot_is_gone() {
+    use AgentMessagesState::{Failing, Missing, On, Starting, TooOld};
+    let file =
+        std::env::temp_dir().join(format!("herdr-agent-messages-worked-{}", std::process::id()));
+    for (status, expected) in [
+        (Starting, false),
+        (Missing, false),
+        (On, true),
+        (Failing, true),
+        (Starting, true),
+        (TooOld, false),
+    ] {
+        remember(status, &file);
+        assert_eq!(file.exists(), expected, "{status:?}");
+    }
 }
