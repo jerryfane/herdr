@@ -42,6 +42,12 @@ const SUBMIT_WAIT: Duration = Duration::from_secs(10);
 const REPLACE_WAIT: Duration = Duration::from_secs(3);
 /// The login prints a few lines. More than this is not a login.
 const OUTPUT_LIMIT: usize = 256 * 1024;
+/// Google's lightweight models endpoint, used to reject a mistyped API key
+/// before omp stores it unverified.
+const GOOGLE_MODELS_URL: &str =
+    "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1";
+/// Upper bound on Google's response body plus the status line.
+const GOOGLE_RESPONSE_LIMIT: u64 = 64 * 1024;
 
 /// The choices to show first, and how they go.
 const SUGGESTED: &[(&str, AgentSigninKind)] = &[
@@ -541,15 +547,59 @@ impl Session {
     }
 
     fn submit(&self, value: &str) -> Result<AgentSignin, ErrorBody> {
+        self.submit_with(value, crate::noninteractive_process::curl_command)
+    }
+
+    fn submit_with(
+        &self,
+        value: &str,
+        curl: impl FnOnce() -> Command,
+    ) -> Result<AgentSignin, ErrorBody> {
         let value = value.trim();
         if value.chars().any(char::is_control) {
             return Err(error("invalid_request", "value must be one line of text"));
         }
+        let check_google = {
+            let progress = lock(&self.progress);
+            let asked = match (&progress.outcome, progress.stopped) {
+                (None, None) => progress.screen().input,
+                _ => None,
+            };
+            let Some(asked) = asked else {
+                return Err(error(
+                    "signin_input_not_expected",
+                    "the sign-in asks for nothing right now",
+                ));
+            };
+            if value.is_empty() && asked.kind != AgentSigninInputKind::Text {
+                return Err(error("invalid_request", "value must not be empty"));
+            }
+            self.provider == "google" && asked.kind == AgentSigninInputKind::Key
+        };
+        if check_google && google_key_refused(value, curl()) {
+            let stop = {
+                let mut progress = lock(&self.progress);
+                if progress.outcome.is_some() || progress.stopped.is_some() {
+                    false
+                } else {
+                    progress.stopped = Some(AgentSigninErrorCode::Rejected);
+                    true
+                }
+            };
+            if stop {
+                let _ = lock(&self.child).kill();
+                self.wait(Instant::now() + REPLACE_WAIT, |_| false);
+            }
+            return Ok(self.view());
+        }
         {
             let mut progress = lock(&self.progress);
-            let asked = match progress.outcome {
-                Some(_) => None,
-                None => progress.screen().input,
+            if check_google && (progress.outcome.is_some() || progress.stopped.is_some()) {
+                return Ok(self.view());
+            }
+            let asked = match (&progress.outcome, progress.stopped) {
+                (None, None) => progress.screen().input,
+                _ => None,
             };
             let Some(asked) = asked else {
                 return Err(error(
@@ -622,4 +672,98 @@ impl Progress {
             &String::from_utf8_lossy(&self.output[self.answered..]),
         )
     }
+}
+
+/// Asks Google once whether `api_key` is definitely refused. Passes the key on
+/// curl's stdin config only, never on argv or in a file.
+fn google_key_refused(api_key: &str, mut command: Command) -> bool {
+    let quote = |text: &str| {
+        let escaped = text.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("\"{escaped}\"")
+    };
+    let config = format!(
+        "url = {}\nheader = {}\n",
+        quote(GOOGLE_MODELS_URL),
+        quote(&format!("x-goog-api-key: {api_key}")),
+    );
+    let Ok(mut child) = command
+        .args([
+            "-s",
+            "--connect-timeout",
+            "3",
+            "--max-time",
+            "5",
+            "-w",
+            "\n%{http_code}",
+            "--config",
+            "-",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    {
+        let Some(mut stdin) = child.stdin.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return false;
+        };
+        if stdin.write_all(config.as_bytes()).is_err() {
+            drop(stdin);
+            let _ = child.kill();
+            let _ = child.wait();
+            return false;
+        }
+    }
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return false;
+    };
+    let mut bytes = Vec::new();
+    if stdout
+        .take(GOOGLE_RESPONSE_LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+        || bytes.len() as u64 > GOOGLE_RESPONSE_LIMIT
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+        return false;
+    }
+    let _ = child.wait();
+    let text = String::from_utf8_lossy(&bytes);
+    let trimmed = text.trim_end();
+    let (body, status) = match trimmed.rsplit_once('\n') {
+        Some((body, status)) => (body, status.trim()),
+        None => ("", trimmed),
+    };
+    let Ok(status) = status.parse::<u16>() else {
+        return false;
+    };
+    google_key_is_refused(status, body)
+}
+
+/// Only a definite refusal from Google counts as a wrong key.
+fn google_key_is_refused(status: u16, body: &str) -> bool {
+    if status == 401 {
+        return true;
+    }
+    if status != 400 {
+        return false;
+    }
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(body) else {
+        return false;
+    };
+    json.get("error")
+        .and_then(|err| err.get("details"))
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|details| {
+            details.iter().any(|detail| {
+                detail.get("reason").and_then(serde_json::Value::as_str) == Some("API_KEY_INVALID")
+            })
+        })
 }
