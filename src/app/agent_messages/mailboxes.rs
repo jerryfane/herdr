@@ -46,6 +46,11 @@ pub(super) struct Seen {
     /// Tells two runs apart while the conversation is unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     run: Option<String>,
+    /// The folder it was seen running in. An agent without a name is addressed
+    /// by it, also when it sleeps or is closed: what herdr knows of its folder
+    /// then can be another one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    folder: Option<String>,
     #[serde(default)]
     owner_ms: u64,
 }
@@ -70,6 +75,7 @@ impl Seen {
                 kind,
                 conversation,
                 run,
+                folder: None,
                 owner_ms: 0,
             };
         };
@@ -77,6 +83,7 @@ impl Seen {
             || before.kind == kind
                 && match (&before.conversation, &conversation) {
                     (Some(before), Some(now)) => before == now,
+                    (Some(_), None) if terminal.resumes_last_session() => true,
                     _ => before.run == run,
                 };
         Self {
@@ -84,6 +91,7 @@ impl Seen {
             kind,
             conversation: conversation.or_else(|| before.conversation.clone().filter(|_| same)),
             run,
+            folder: before.folder.clone().filter(|_| same),
             owner_ms: before.owner_ms,
         }
     }
@@ -94,6 +102,7 @@ impl Seen {
             kind: record.kind.clone(),
             conversation: Some(conversation_name(&record.agent_session.value)),
             run: None,
+            folder: None,
             owner_ms: 0,
         })
     }
@@ -191,11 +200,14 @@ impl App {
             };
             let wrote = wrote.get(agent.terminal_id.as_str()).copied();
             now.owner_ms = now.owner_ms.max(wrote.unwrap_or(0));
+            if now.folder.is_none() && self.runs_now(&agent.terminal_id) {
+                now.folder = folder_name(&agent).map(str::to_owned);
+            }
             mailboxes.push(Mailbox {
                 id: agent.terminal_id.clone(),
                 session: now.session.to_string(),
                 state: self.presence(&agent),
-                name: address_name(&agent),
+                name: address_name(&agent, now.folder.as_deref()),
                 kind: agent.agent.unwrap_or_else(|| now.kind.clone()),
                 pane: agent.pane_id,
                 owner_ms: now.owner_ms,
@@ -203,6 +215,17 @@ impl App {
             seen.insert(agent.terminal_id, now);
         }
         (mailboxes, seen)
+    }
+
+    /// Whether the agent itself is seen in its pane, so that the pane's folder
+    /// is the one it runs in. Before that, a shell may still change it.
+    fn runs_now(&self, terminal_id: &str) -> bool {
+        self.state
+            .terminals
+            .get(terminal_id)
+            .is_some_and(|terminal| {
+                terminal.hibernation.is_none() && terminal.effective_agent_label().is_some()
+            })
     }
 
     fn presence(&self, agent: &AgentInfo) -> Presence {
@@ -221,25 +244,34 @@ impl App {
 }
 
 /// The address gitmoot is asked for: the agent's own name, else its folder,
-/// else its pane. Never its title, which changes while it works: the address it
-/// leaves goes to another agent. Gitmoot refuses the whole list for one name
-/// with a control character, a space at an end or an `@` in front.
-fn address_name(agent: &AgentInfo) -> String {
-    let folder = agent
+/// else its pane, else its id, as a closed agent has no pane. Never its title,
+/// which changes while it works: the address it leaves goes to another agent.
+/// Gitmoot refuses the whole list for one name that is empty or has a control
+/// character, a space at an end or an `@` in front.
+fn address_name(agent: &AgentInfo, folder: Option<&str>) -> String {
+    [
+        agent.name.as_deref(),
+        folder.or_else(|| folder_name(agent)),
+        Some(&agent.pane_id),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|name| {
+        let name: String = name.chars().filter(|c| !c.is_control()).collect();
+        name.trim_start_matches(|c: char| c == '@' || c.is_whitespace())
+            .trim_end()
+            .to_owned()
+    })
+    .find(|name| !name.is_empty())
+    .unwrap_or_else(|| agent.terminal_id.clone())
+}
+
+fn folder_name(agent: &AgentInfo) -> Option<&str> {
+    agent
         .cwd
-        .as_deref()
-        .and_then(|cwd| cwd.rsplit(['/', '\\']).find(|part| !part.is_empty()));
-    [agent.name.as_deref(), folder]
-        .into_iter()
-        .flatten()
-        .map(|name| {
-            let name: String = name.chars().filter(|c| !c.is_control()).collect();
-            name.trim_start_matches(|c: char| c == '@' || c.is_whitespace())
-                .trim_end()
-                .to_owned()
-        })
-        .find(|name| !name.is_empty())
-        .unwrap_or_else(|| agent.pane_id.clone())
+        .as_deref()?
+        .rsplit(['/', '\\'])
+        .find(|part| !part.is_empty())
 }
 
 /// omp's normal input line: its status line, then the rounded corner the draft
