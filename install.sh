@@ -199,12 +199,51 @@ companion_metadata() {
     ' "$MANIFEST_FILE" > "$METADATA_FILE" || die "could not read its part of the manifest."
 }
 
+# True when the user's herdr config turns [agent_messages] enabled off.
+# Missing, unreadable or odd configs keep the default (on) and never fail.
+agent_messages_disabled() {
+    config_file=${HERDR_CONFIG_PATH:-${XDG_CONFIG_HOME:-$HOME/.config}/herdr/config.toml}
+    [ -f "$config_file" ] && [ -r "$config_file" ] || return 1
+    awk '
+        BEGIN { top_level = 1; in_section = 0; disabled = 0 }
+        {
+            line = $0
+            sub(/\r$/, "", line)
+            sub(/[[:space:]]*#.*/, "", line)
+            sub(/^[[:space:]]+/, "", line)
+            sub(/[[:space:]]+$/, "", line)
+            if (line == "") next
+            if (line ~ /^\[/) {
+                in_section = (line ~ /^\[[[:space:]]*agent_messages[[:space:]]*\]$/)
+                top_level = 0
+                next
+            }
+            if (in_section && line ~ /^enabled[[:space:]]*=[[:space:]]*/) {
+                val = line
+                sub(/^enabled[[:space:]]*=[[:space:]]*/, "", val)
+                if (val == "false") disabled = 1
+                else if (val == "true") disabled = 0
+            } else if (top_level && line ~ /^agent_messages[[:space:]]*\.[[:space:]]*enabled[[:space:]]*=[[:space:]]*/) {
+                val = line
+                sub(/^agent_messages[[:space:]]*\.[[:space:]]*enabled[[:space:]]*=[[:space:]]*/, "", val)
+                if (val == "false") disabled = 1
+                else if (val == "true") disabled = 0
+            }
+        }
+        END { exit !disabled }
+    ' "$config_file" 2>/dev/null
+}
+
 # Run in a subshell: whatever fails here leaves herdr installed.
 #
 # $state/gitmoot.sha256 holds the checksum of the gitmoot this installer or a
 # herdr update put in place. Only a file that still has it may be replaced.
 install_gitmoot() {
     die() { printf 'NOTE: Gitmoot was not installed: %s\n' "$*" >&2; exit 1; }
+
+    if agent_messages_disabled; then
+        return 0
+    fi
 
     companion_metadata gitmoot
     [ -s "$METADATA_FILE" ] || return 0

@@ -673,6 +673,50 @@ esac
         self._assert_herdr_installed(self._run())
         self.assertIn("integration install omp", self._command_log())
 
+    def _write_config(self, content: str, path: Path | None = None) -> Path:
+        config_path = path or (self.home / ".config" / "herdr" / "config.toml")
+        config_path.parent.mkdir(parents=True, exist_ok=True)
+        config_path.write_text(content, encoding="utf-8")
+        return config_path
+
+    def test_gitmoot_is_skipped_when_agent_messages_are_disabled(self) -> None:
+        self._publish_gitmoot()
+        self._write_config("[agent_messages]\nenabled = false # off\n")
+
+        result = self._run()
+
+        self._assert_herdr_installed(result)
+        self.assertFalse(self._gitmoot().exists())
+        self.assertFalse(self._marker().exists())
+        self.assertNotIn(GITMOOT_URL, self._command_log())
+
+    def test_our_old_gitmoot_is_not_updated_when_agent_messages_are_disabled(self) -> None:
+        self._publish_gitmoot()
+        self._install_old_gitmoot_of_ours()
+        self._write_config("[agent_messages]\nenabled = false\n")
+
+        result = self._run(include_install_dir_on_path=True)
+
+        self._assert_herdr_installed(result)
+        self.assertEqual(self._gitmoot().read_text(encoding="utf-8"), "old-gitmoot\n")
+        self.assertNotIn(GITMOOT_URL, self._command_log())
+
+    def test_agent_messages_disabled_respects_config_paths_and_tolerates_odd_configs(self) -> None:
+        self._publish_gitmoot()
+        custom_config = self.home / "custom-config.toml"
+        self._write_config("agent_messages.enabled = false\n", path=custom_config)
+
+        result = self._run(HERDR_CONFIG_PATH=str(custom_config))
+        self._assert_herdr_installed(result)
+        self.assertFalse(self._gitmoot().exists())
+        self.assertNotIn(GITMOOT_URL, self._command_log())
+
+        # Unrelated sections or malformed config never fail and keep default (on).
+        self._write_config("[other]\nenabled = false\nnot valid = [[\n", path=custom_config)
+        result = self._run(HERDR_CONFIG_PATH=str(custom_config))
+        self._assert_herdr_installed(result)
+        self.assertEqual(self._gitmoot().read_text(encoding="utf-8"), GITMOOT_CONTENT)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -25,6 +25,7 @@ case "$*" in
   if [ -e "$here/daemon" ]; then echo "daemon already running with pid 7" >&2; exit 1; fi
   touch "$here/daemon" ;;
 "plugin install omp")
+  printf '%s\n' "$PI_CODING_AGENT_DIR" >> "$here/omp-dirs"
   if [ -e "$here/changed" ]; then echo "contains local changes" >&2; exit 1; fi ;;
 "mailbox sync --json")
   cat > "$here/list"
@@ -386,4 +387,90 @@ fn an_add_on_gitmoot_will_not_replace_does_not_stop_the_messages() {
     std::fs::remove_file(fake.0.join("changed")).unwrap();
     let tries = fake.calls("plugin install omp");
     fake.wait_for_calls("plugin install omp", tries + 1);
+}
+
+struct EnvRestore(Vec<(&'static str, Option<std::ffi::OsString>)>);
+
+impl EnvRestore {
+    fn save(keys: &[&'static str]) -> Self {
+        Self(
+            keys.iter()
+                .map(|&key| (key, std::env::var_os(key)))
+                .collect(),
+        )
+    }
+}
+
+impl Drop for EnvRestore {
+    fn drop(&mut self) {
+        for (key, value) in &self.0 {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+    }
+}
+
+#[test]
+fn omp_add_on_uses_herdr_omp_config_dir() {
+    let _guard = crate::config::test_config_env_lock().lock().unwrap();
+    let _restore = EnvRestore::save(&["HOME", "PI_CODING_AGENT_DIR", "PI_CONFIG_DIR"]);
+    let fake = Fake::installed("add-on-piconfig");
+    fake.set("omp");
+    std::env::set_var("HOME", &fake.0);
+    std::env::remove_var("PI_CODING_AGENT_DIR");
+    std::env::set_var("PI_CONFIG_DIR", ".myomp");
+
+    let running = fake.worker(quick());
+    fake.wait_for_calls("plugin install omp", 1);
+    running.orders.send(Order::Enabled(false)).unwrap();
+    running.wait_for(AgentMessagesState::Off);
+
+    let recorded = std::fs::read_to_string(fake.0.join("omp-dirs")).unwrap();
+    assert_eq!(
+        recorded.trim(),
+        fake.0.join(".myomp/agent").display().to_string()
+    );
+}
+
+#[test]
+fn omp_installed_by_bun_is_found_with_short_path() {
+    let _guard = crate::config::test_config_env_lock().lock().unwrap();
+    let _restore = EnvRestore::save(&["HOME", "PATH"]);
+    let fake = Fake::new("bun-omp");
+    let bun_bin = fake.0.join(".bun/bin");
+    let empty_bin = fake.0.join("empty-bin");
+    std::fs::create_dir_all(&bun_bin).unwrap();
+    std::fs::create_dir_all(&empty_bin).unwrap();
+    let omp = bun_bin.join("omp");
+    std::fs::write(&omp, "#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(&omp, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    std::env::set_var("HOME", &fake.0);
+    std::env::set_var("PATH", &empty_bin);
+    assert!(super::worker::has_omp());
+}
+
+#[test]
+fn updated_gitmoot_installs_its_omp_add_on_on_the_next_look() {
+    let fake = Fake::installed("add-on-updated");
+    fake.set("omp");
+    let running = fake.worker(quick());
+    running.wait_for(AgentMessagesState::On);
+    fake.wait_for_calls("plugin install omp", 1);
+    let looks = fake.calls("daemon status");
+    fake.wait_for_calls("daemon status", looks + 3);
+    assert_eq!(fake.calls("plugin install omp"), 1);
+
+    // Replace gitmoot in place with a new binary (new inode and size).
+    let program = fake.0.join("gitmoot.v2");
+    std::fs::write(&program, format!("{FAKE}\n# v2\n")).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::rename(program, fake.0.join("gitmoot")).unwrap();
+
+    fake.wait_for_calls("plugin install omp", 2);
+    let looks = fake.calls("daemon status");
+    fake.wait_for_calls("daemon status", looks + 3);
+    assert_eq!(fake.calls("plugin install omp"), 2);
 }
