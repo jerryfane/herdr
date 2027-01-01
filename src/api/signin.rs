@@ -22,8 +22,8 @@ use std::time::{Duration, Instant};
 use self::output::Screen;
 use crate::api::schema::{
     AgentInfo, AgentSignin, AgentSigninError, AgentSigninErrorCode, AgentSigninInputKind,
-    AgentSigninKind, AgentSigninProvider, AgentSigninState, AgentTarget, ErrorBody, ErrorResponse, Method,
-    PaneProcessInfo, PaneProcessInfoParams, Request, ResponseResult, SuccessResponse,
+    AgentSigninKind, AgentSigninProvider, AgentSigninState, AgentTarget, ErrorBody, ErrorResponse,
+    Method, PaneProcessInfo, PaneProcessInfoParams, Request, ResponseResult, SuccessResponse,
 };
 use crate::api::server::{dispatch_to_app_outcome, DispatchOutcome, APP_RESPONSE_TIMEOUT};
 use crate::api::ApiRequestSender;
