@@ -4161,10 +4161,11 @@ mod tests {
 
     /// Swapped again before the agent of the first swap is gone: that agent still
     /// saves under its first account, so its last words come from there, and a swap
-    /// back must leave the transcript it writes to alone.
+    /// back must leave the transcript it writes to alone. The home of account
+    /// "around" holds the others' homes and still is another account.
     #[tokio::test]
     async fn a_second_swap_during_the_stop_keeps_what_the_agent_saves_last() {
-        for second in ["c", "a"] {
+        for second in ["c", "a", "around"] {
             let mut app = app_with_agent();
             let pane_id = app.state.workspaces[0].tabs[0].root_pane;
             let tid = crate::terminal::TerminalId::from_persisted(arm_resumable_claude(
@@ -4174,8 +4175,12 @@ mod tests {
             ));
             let cwd = app.state.terminals[&tid].cwd.to_string_lossy().into_owned();
             let root = swap_temp_root("restart-twice");
-            for id in ["a", "b", "c"] {
-                let home = root.join(id);
+            let home_of = |id: &str| match id {
+                "around" => root.clone(),
+                _ => root.join(id),
+            };
+            for id in ["a", "b", "c", "around"] {
+                let home = home_of(id);
                 std::fs::create_dir_all(&home).unwrap();
                 std::fs::write(home.join(".credentials.json"), "{\"token\":\"x\"}").unwrap();
                 std::fs::write(
@@ -4190,7 +4195,7 @@ mod tests {
                 app.loaded_accounts.push(swap_account(id, &home));
             }
             let transcript = |id: &str| {
-                root.join(id)
+                home_of(id)
                     .join("projects")
                     .join("-work")
                     .join("sess-123.jsonl")
