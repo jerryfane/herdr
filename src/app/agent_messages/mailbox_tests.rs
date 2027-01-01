@@ -113,8 +113,13 @@ impl Herdr {
         assert_eq!(named["id"], agent.id.as_str());
         assert_eq!(named["session"], agent.session.as_str());
         if agent.state != Presence::Closed {
+            // `agent.get` adds `ready`, which the list leaves out.
             let got = self.api("agent.get", json!({"target": pane}));
-            assert_eq!(&got["agent"]["mailbox"], named);
+            let got = &got["agent"]["mailbox"];
+            assert_eq!(
+                (&got["id"], &got["session"]),
+                (&named["id"], &named["session"])
+            );
         }
         agent
     }
@@ -313,8 +318,13 @@ fn ready(screen: &str, change: impl FnOnce(&mut TerminalState)) -> bool {
         TerminalRuntime::test_with_screen_bytes(80, 24, screen.as_bytes()),
     );
     let terminal = herdr.terminal(&id);
-    terminal.persisted_agent_session = None;
     terminal.set_detected_state(Some(Agent::Omp), AgentState::Idle);
+    // omp's state counts only once omp has named its session.
+    terminal.persisted_agent_session = Some(crate::agent_resume::PersistedAgentSession {
+        source: "herdr:omp".into(),
+        agent: "omp".into(),
+        session_ref: crate::agent_resume::AgentSessionRef::id("sess-omp").unwrap(),
+    });
     omp_reports(AgentState::Idle, 1)(terminal);
     change(terminal);
     let pane = herdr.app.state.workspaces[0].tabs[0].root_pane;
