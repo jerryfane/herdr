@@ -248,7 +248,10 @@ pub fn config_diagnostic_summary(diagnostics: &[String]) -> Option<String> {
         ""
     };
 
-    Some(format!("{target}{impact}; herdr config check"))
+    Some(format!(
+        "{target}{impact}; {} config check",
+        crate::brand::cli_name()
+    ))
 }
 
 pub fn load_live_config() -> Result<LoadedConfig, Vec<String>> {

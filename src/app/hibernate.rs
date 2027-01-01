@@ -1108,7 +1108,7 @@ impl App {
                         id,
                         "hibernate_refused",
                         format!(
-                            "herdr does not know yet whether a review or CI check of the agent still runs; try again when it does, or in {} min at the latest",
+                            "herdrup does not know yet whether a review or CI check of the agent still runs; try again when it does, or in {} min at the latest",
                             left.as_secs().div_ceil(60)
                         ),
                     );

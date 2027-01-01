@@ -2453,9 +2453,13 @@ impl App {
     fn handle_agent_kinds(&self, id: String) -> String {
         use crate::api::schema::{AgentKindInfo, ResponseResult};
 
-        let kinds = crate::detect::Agent::ALL
-            .iter()
-            .map(|&agent| AgentKindInfo {
+        let kinds = std::iter::once(crate::detect::Agent::Omp)
+            .chain(
+                crate::detect::Agent::ALL
+                    .into_iter()
+                    .filter(|&agent| agent != crate::detect::Agent::Omp),
+            )
+            .map(|agent| AgentKindInfo {
                 kind: crate::detect::agent_label(agent).to_string(),
                 installed: executable_on_path(crate::detect::interactive_agent_executable(agent)),
             })
@@ -4337,16 +4341,24 @@ mod tests {
         let kinds = value["result"]["kinds"].as_array().unwrap();
 
         // One entry per known agent kind, each with a non-empty label and a bool
-        // `installed` flag.
-        assert_eq!(kinds.len(), crate::detect::Agent::ALL.len());
+        // `installed` flag, with `omp` first and the rest in `Agent::ALL` order.
+        let expected_order: Vec<&str> = std::iter::once(crate::detect::Agent::Omp)
+            .chain(
+                crate::detect::Agent::ALL
+                    .into_iter()
+                    .filter(|&agent| agent != crate::detect::Agent::Omp),
+            )
+            .map(crate::detect::agent_label)
+            .collect();
+        let actual_order: Vec<&str> = kinds
+            .iter()
+            .map(|entry| entry["kind"].as_str().unwrap())
+            .collect();
+        assert_eq!(actual_order, expected_order);
         for entry in kinds {
             assert!(!entry["kind"].as_str().unwrap().is_empty());
             assert!(entry["installed"].is_boolean());
         }
-        // A representative known label is present.
-        assert!(kinds
-            .iter()
-            .any(|entry| entry["kind"].as_str() == Some("claude")));
     }
 
     #[test]

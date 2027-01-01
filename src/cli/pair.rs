@@ -92,11 +92,18 @@ pub(super) fn run_pair_command(args: &[String]) -> std::io::Result<i32> {
 
     if list || revoke.is_some() {
         if list && revoke.is_some() {
-            eprintln!("herdr pair: --list and --revoke are separate commands");
+            eprintln!(
+                "{} pair: --list and --revoke are separate commands",
+                crate::brand::cli_name()
+            );
             return Ok(2);
         }
         if cfg!(not(unix)) {
-            eprintln!("herdr pair: {}", pairing::PAIR_KEYS_UNSUPPORTED);
+            eprintln!(
+                "{} pair: {}",
+                crate::brand::cli_name(),
+                pairing::PAIR_KEYS_UNSUPPORTED
+            );
             return Ok(1);
         }
         let path = pairing::authorized_keys_path(&pairing::home_dir());
@@ -109,7 +116,7 @@ pub(super) fn run_pair_command(args: &[String]) -> std::io::Result<i32> {
                     0
                 }
                 Err(err) => {
-                    eprintln!("herdr pair: {err}");
+                    eprintln!("{} pair: {err}", crate::brand::cli_name());
                     1
                 }
             },
@@ -125,7 +132,11 @@ pub(super) fn run_pair_command(args: &[String]) -> std::io::Result<i32> {
                     0
                 }
                 Err(err) => {
-                    eprintln!("herdr pair: could not read {}: {err}", path.display());
+                    eprintln!(
+                        "{} pair: could not read {}: {err}",
+                        crate::brand::cli_name(),
+                        path.display()
+                    );
                     1
                 }
             },
@@ -139,7 +150,7 @@ pub(super) fn run_pair_command(args: &[String]) -> std::io::Result<i32> {
         match crate::platform::private_lan_ipv4() {
             Ok(address) => address,
             Err(err) => {
-                eprintln!("herdr pair: {err}");
+                eprintln!("{} pair: {err}", crate::brand::cli_name());
                 return Ok(1);
             }
         }
@@ -151,7 +162,8 @@ pub(super) fn run_pair_command(args: &[String]) -> std::io::Result<i32> {
         Ok(address) => Some(address),
         Err(pairing::TailscaleDetectionError::InvalidOutput) => {
             eprintln!(
-                "herdr pair: {}",
+                "{} pair: {}",
+                crate::brand::cli_name(),
                 pairing::TailscaleDetectionError::InvalidOutput
             );
             return Ok(1);
@@ -159,19 +171,20 @@ pub(super) fn run_pair_command(args: &[String]) -> std::io::Result<i32> {
         Err(_err) if lan && lan_addr.is_some() => None,
         Err(err) if lan => {
             eprintln!(
-                "herdr pair: no RFC1918 private LAN address was found. Tailscale was also unavailable: {err}"
+                "{} pair: no RFC1918 private LAN address was found. Tailscale was also unavailable: {err}",
+                crate::brand::cli_name()
             );
             return Ok(1);
         }
         Err(err) => {
-            eprintln!("herdr pair: {err}");
+            eprintln!("{} pair: {err}", crate::brand::cli_name());
             return Ok(1);
         }
     };
     let bind_ip = match pairing::choose_bind_address(tailscale, lan_addr) {
         Ok(addr) => addr,
         Err(refusal) => {
-            eprintln!("herdr pair: {refusal}");
+            eprintln!("{} pair: {refusal}", crate::brand::cli_name());
             return Ok(1);
         }
     };
@@ -183,14 +196,16 @@ pub(super) fn run_pair_command(args: &[String]) -> std::io::Result<i32> {
         Ok(fingerprint) => fingerprint,
         Err(SshReadinessError::NotListening { address, cause }) => {
             eprintln!(
-                "herdr pair: SSH is not accepting connections at {address}: {cause}. {}",
+                "{} pair: SSH is not accepting connections at {address}: {cause}. {}",
+                crate::brand::cli_name(),
                 crate::platform::ssh_pairing_setup_hint()
             );
             return Ok(1);
         }
         Err(SshReadinessError::MissingHostKey { address, failure }) => {
             eprintln!(
-                "herdr pair: SSH is reachable at {address}, but its host-key fingerprint could not be read ({failure}). Pairing stopped because Herdrup requires a pinned host identity. {}",
+                "{} pair: SSH is reachable at {address}, but its host-key fingerprint could not be read ({failure}). Pairing stopped because herdrup requires a pinned host identity. {}",
+                crate::brand::cli_name(),
                 crate::platform::ssh_pairing_setup_hint()
             );
             return Ok(1);
@@ -198,7 +213,8 @@ pub(super) fn run_pair_command(args: &[String]) -> std::io::Result<i32> {
     };
     let Some(user) = pair_user_from_env(cfg!(windows), |name| std::env::var_os(name)) else {
         eprintln!(
-            "herdr pair: could not tell which account the phone should sign in as: USER, LOGNAME, USERNAME, USERPROFILE and HOME are all unset. Set USERNAME to your Windows account name, then run `herdr pair` again."
+            "{cli} pair: could not tell which account the phone should sign in as: USER, LOGNAME, USERNAME, USERPROFILE and HOME are all unset. Set USERNAME to your Windows account name, then run `{cli} pair` again.",
+            cli = crate::brand::cli_name()
         );
         return Ok(1);
     };
@@ -206,7 +222,10 @@ pub(super) fn run_pair_command(args: &[String]) -> std::io::Result<i32> {
     let listener = match std::net::TcpListener::bind((bind_ip, port)) {
         Ok(listener) => listener,
         Err(err) => {
-            eprintln!("herdr pair: could not bind {bind_ip}: {err}");
+            eprintln!(
+                "{} pair: could not bind {bind_ip}: {err}",
+                crate::brand::cli_name()
+            );
             return Ok(1);
         }
     };
@@ -225,7 +244,7 @@ pub(super) fn run_pair_command(args: &[String]) -> std::io::Result<i32> {
     let qr = match pairing::render_qr_terminal(&payload.to_json()) {
         Ok(qr) => qr,
         Err(err) => {
-            eprintln!("herdr pair: {err}");
+            eprintln!("{} pair: {err}", crate::brand::cli_name());
             return Ok(1);
         }
     };
@@ -233,7 +252,7 @@ pub(super) fn run_pair_command(args: &[String]) -> std::io::Result<i32> {
         match pairing::render_qr_svg(&payload.to_json()) {
             Ok(svg) => Some(svg),
             Err(err) => {
-                eprintln!("herdr pair: {err}");
+                eprintln!("{} pair: {err}", crate::brand::cli_name());
                 return Ok(1);
             }
         }
@@ -244,7 +263,10 @@ pub(super) fn run_pair_command(args: &[String]) -> std::io::Result<i32> {
         Some(svg) => match PairingQrFile::create(svg, qr_file.as_deref()) {
             Ok(file) => Some(file),
             Err(err) => {
-                eprintln!("herdr pair: could not write the QR image: {err}");
+                eprintln!(
+                    "{} pair: could not write the QR image: {err}",
+                    crate::brand::cli_name()
+                );
                 return Ok(1);
             }
         },
@@ -322,12 +344,18 @@ pub(super) fn run_pair_command(args: &[String]) -> std::io::Result<i32> {
         }
         pairing::PairingOutcome::TimedOut => {
             println!();
-            println!("  Pairing window closed — nobody scanned it. Run herdr pair again.");
+            println!(
+                "  Pairing window closed — nobody scanned it. Run {} pair again.",
+                crate::brand::cli_name()
+            );
             Ok(1)
         }
         pairing::PairingOutcome::GaveUp => {
             println!();
-            println!("  Too many failed attempts; stopping. Run herdr pair again for a new code.");
+            println!(
+                "  Too many failed attempts; stopping. Run {} pair again for a new code.",
+                crate::brand::cli_name()
+            );
             Ok(1)
         }
     }

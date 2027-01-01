@@ -1405,7 +1405,7 @@ impl App {
                 "no_resumable_session",
                 self.missing_claude_integration_message(&terminal_id)
                     .unwrap_or_else(|| {
-                        "agent has no resumable session — not a herdr-launched agent, or no session was reported".to_string()
+                        "agent has no resumable session — not a herdrup-launched agent, or no session was reported".to_string()
                     }),
             ));
         };

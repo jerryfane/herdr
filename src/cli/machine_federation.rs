@@ -167,7 +167,7 @@ fn remote_machine_id(profile: &SavedSshEndpoint) -> Result<String, String> {
     } = response.result
     else {
         return Err(format!(
-            "{} did not report an install machine ID; upgrade its Herdr server before federating",
+            "{} did not report an install machine ID; upgrade its herdrup server before federating",
             profile.label
         ));
     };
@@ -320,7 +320,10 @@ fn reload_live() -> i32 {
             }
         },
         Err(error) => {
-            eprintln!("policy saved, but live reload failed: {error}; run `herdr server reload-config` after starting the daemon");
+            eprintln!(
+            "policy saved, but live reload failed: {error}; run `{} server reload-config` after starting the daemon",
+            crate::brand::cli_name()
+        );
             1
         }
     }
@@ -331,7 +334,10 @@ pub(super) fn federate(args: &[String]) -> io::Result<i32> {
         [selector] => (selector, false),
         [flag, selector] | [selector, flag] if flag == "--migrate-all-legacy" => (selector, true),
         _ => {
-            eprintln!("usage: herdr machine federate <label-or-id> [--migrate-all-legacy]");
+            eprintln!(
+                "usage: {} machine federate <label-or-id> [--migrate-all-legacy]",
+                crate::brand::cli_name()
+            );
             return Ok(2);
         }
     };
@@ -366,9 +372,10 @@ pub(super) fn federate(args: &[String]) -> io::Result<i32> {
         return Ok(1);
     }
     if !migrate_all && !legacy.is_empty() && (legacy.len() > 1 || selected_legacy.is_none()) {
-        return Err(io::Error::other(
-            "legacy SSH peers remain in config; use `herdr machine federate <label-or-id> --migrate-all-legacy` to migrate them together, or remove them before opting in a different saved machine",
-        ));
+        return Err(io::Error::other(format!(
+            "legacy SSH peers remain in config; use `{} machine federate <label-or-id> --migrate-all-legacy` to migrate them together, or remove them before opting in a different saved machine",
+            crate::brand::cli_name()
+        )));
     }
     let peers: Vec<_> = if migrate_all {
         legacy.iter().collect()
@@ -426,8 +433,10 @@ pub(super) fn federate(args: &[String]) -> io::Result<i32> {
     for (profile, expected_id) in &profiles {
         if !profile.enabled {
             return Err(io::Error::other(format!(
-                "{} is disabled; run `herdr machine enable {}` first",
-                profile.label, profile.id
+                "{} is disabled; run `{} machine enable {}` first",
+                profile.label,
+                crate::brand::cli_name(),
+                profile.id
             )));
         }
         let id = remote_machine_id(profile).map_err(io::Error::other)?;
@@ -473,7 +482,10 @@ pub(super) fn federate(args: &[String]) -> io::Result<i32> {
 
 pub(super) fn unfederate(args: &[String]) -> io::Result<i32> {
     let [selector] = args else {
-        eprintln!("usage: herdr machine unfederate <label-or-id>");
+        eprintln!(
+            "usage: {} machine unfederate <label-or-id>",
+            crate::brand::cli_name()
+        );
         return Ok(2);
     };
     let catalog = EndpointCatalog::load().map_err(io::Error::other)?;

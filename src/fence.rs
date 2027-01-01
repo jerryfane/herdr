@@ -390,7 +390,8 @@ fn current_policy() -> Policy {
 fn loaded_policy() -> io::Result<Arc<FenceConfig>> {
     current_policy().map_err(|err| {
         io::Error::other(format!(
-            "pane fence: {err}; not starting the pane. Fix [fence] in config.toml and run `herdr server reload-config`"
+            "pane fence: {err}; not starting the pane. Fix [fence] in config.toml and run `{} server reload-config`",
+            crate::brand::cli_name()
         ))
     })
 }
@@ -599,7 +600,7 @@ pub(crate) fn resolve_plan(
     .filter(|path| {
         if mandatory.iter().any(|m| covers(m, path)) {
             skipped.push(format!(
-                "allow {}: inside herdr's own config, which stays read-only",
+                "allow {}: inside herdrup's own config, which stays read-only",
                 path.display()
             ));
             return false;
@@ -1116,7 +1117,10 @@ struct ExecRequest {
 }
 
 fn parse_exec_args(args: &[OsString]) -> Result<ExecRequest, String> {
-    let usage = "usage: herdr fence-exec --argv0 ARGV0 -- PROGRAM [ARGS...]";
+    let usage = format!(
+        "usage: {} fence-exec --argv0 ARGV0 -- PROGRAM [ARGS...]",
+        crate::brand::cli_name()
+    );
     match args {
         [flag, argv0, separator, program, rest @ ..]
             if flag == OsStr::new("--argv0") && separator == OsStr::new("--") =>
@@ -1164,11 +1168,18 @@ pub(crate) fn run_fence_exec(args: &[OsString]) -> ! {
 }
 
 fn setup_notice(plan: &FencePlan) -> String {
-    let mut notice = format!("herdr: pane fenced ({} read-only paths", plan.deny_count());
+    let mut notice = format!(
+        "{}: pane fenced ({} read-only paths",
+        crate::brand::PRODUCT_NAME,
+        plan.deny_count()
+    );
     if !plan.skipped.is_empty() {
         notice.push_str(&format!(", {} entries not present", plan.skipped.len()));
     }
-    notice.push_str("); `herdr fence explain <pane> <path>` shows why a path is read-only");
+    notice.push_str(&format!(
+        "); `{} fence explain <pane> <path>` shows why a path is read-only",
+        crate::brand::cli_name()
+    ));
     notice
 }
 

@@ -1140,7 +1140,7 @@ impl App {
             },
             AgentArchiveError::NoResumableSession => crate::api::schema::ErrorBody {
                 code: "no_resumable_session".into(),
-                message: "agent has no resumable session to preserve — not a herdr-launched agent, or none reported".into(),
+                message: "agent has no resumable session to preserve — not a herdrup-launched agent, or none reported".into(),
             },
         }
     }
