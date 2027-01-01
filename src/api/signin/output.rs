@@ -18,7 +18,8 @@ pub(super) struct Screen {
 }
 
 impl Screen {
-    /// `before` is the output up to the last submitted input, `after` the rest.
+    /// `before` is the output up to the last submitted input, with the line
+    /// break that ended it, `after` the rest.
     pub(super) fn read(before: &str, after: &str) -> Self {
         let (url, user_code) = page(after);
         let page_is_next = url.is_some() || user_code.is_some();
@@ -32,7 +33,10 @@ impl Screen {
             user_code,
             page_is_next,
             input: input(after).map(|mut asked| {
-                asked.retry = input(before).is_some_and(|last| last.prompt == asked.prompt);
+                asked.retry = before
+                    .strip_suffix('\n')
+                    .and_then(input)
+                    .is_some_and(|last| last.prompt == asked.prompt);
                 asked
             }),
         }
@@ -69,11 +73,14 @@ fn input(text: &str) -> Option<AgentSigninInput> {
         .trim()
         .to_owned();
     let words = prompt.to_ascii_lowercase();
-    let kind = if words.starts_with("paste the address") {
-        AgentSigninInputKind::Code
-    } else if words.contains("key") || words.contains("token") {
+    // A question may name a key or code without asking for it ("Select …
+    // Token Plan region"), so only its beginning tells. Anything unclear is
+    // `Text`: there the user reads omp's own wording.
+    let asked = words.strip_prefix("optional: ").unwrap_or(&words);
+    let paste = asked.starts_with("paste ");
+    let kind = if paste && (asked.contains("key") || asked.contains("token")) {
         AgentSigninInputKind::Key
-    } else if words.contains("code") {
+    } else if paste || asked.starts_with("enter the code") {
         AgentSigninInputKind::Code
     } else {
         AgentSigninInputKind::Text

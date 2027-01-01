@@ -9,16 +9,28 @@ use crate::api::schema::AgentSigninInputKind;
 const OMP: &str = r#"#!/bin/sh
 case "$*" in
 "auth-broker list --json")
-  echo '[{"id":"deepseek","name":"DeepSeek"},{"id":"google","name":"Google"},{"id":"kimi-code","name":"Kimi"},{"id":"openai-codex-device","name":"ChatGPT"},{"id":"anthropic","name":"Anthropic"}]' ;;
+  echo '[{"id":"deepseek","name":"DeepSeek"},{"id":"google","name":"Google"},{"id":"snowflake","name":"Snowflake Cortex"},{"id":"new-service","name":"New"},{"id":"kimi-code","name":"Kimi"},{"id":"openai-codex-device","name":"ChatGPT"},{"id":"anthropic","name":"Anthropic"},{"id":"alibaba-token-plan","name":"QwenCloud Token Plan"}]' ;;
 "config get auth.broker.url --json")
   echo "{\"key\":\"auth.broker.url\",\"value\":\"$TEST_BROKER\"}" ;;
 "auth-broker login anthropic")
   printf '\nOpen this URL in your browser:\nhttps://ai.test/authorize?client_id=x&redirect_uri=http%%3A%%2F%%2Flocalhost%%3A54545%%2Fcallback&state=s\n\nWaiting for you to finish in the browser\nPaste the address from your browser (or the code it shows): '
   read -r value
-  printf 'Paste the address from your browser (or the code it shows): '
-  read -r value
+  while [ "$value" = "not an address" ]; do
+    printf 'Paste the address from your browser (or the code it shows): '
+    read -r value
+  done
   printf '111 |   throw new OAuthError(text);\n            ^\nOAuthError: token exchange failed: 400 {"code":"abcdefgh-1234","address":"%s"}\n       code: "invalid_grant"\n' "$value" >&2
   exit 1 ;;
+"auth-broker login alibaba-token-plan")
+  printf 'Select QwenCloud Token Plan region: 1=International (default), 2=China, 3=Custom — enter 1, 2, or 3 (1): '
+  read -r region
+  printf '\nOpen this URL in your browser:\nhttps://ai.test/plan\n\nPaste your QwenCloud Token Plan API key (sk-sp-...): '
+  read -r key
+  printf 'Optional quota reporting: reload the Token Plan page. Paste the complete Cookie value here, or press Enter to skip. (name=value; name=value; ...): '
+  read -r cookie
+  printf '%s|%s|%s' "$region" "$key" "$cookie" > "$TEST_DIR/received"
+  [ -n "$key" ] || { echo 'Login failed: API key is required' >&2; exit 1; }
+  printf '\nCredentials saved to %s\n' "$TEST_DIR/agent.db" ;;
 "auth-broker login deepseek" | "login deepseek")
   printf '\nOpen this URL in your browser:\nhttps://ai.test/keys\n\nPaste your DeepSeek Code API key (sk-...): '
   read -r value
@@ -109,7 +121,10 @@ fn the_usual_services_come_first_with_what_they_ask_for() {
             ),
             ("google".to_owned(), AgentSigninKind::Key, true),
             ("deepseek".to_owned(), AgentSigninKind::Key, false),
+            ("snowflake".to_owned(), AgentSigninKind::Browser, false),
+            ("new-service".to_owned(), AgentSigninKind::Key, false),
             ("kimi-code".to_owned(), AgentSigninKind::Code, false),
+            ("alibaba-token-plan".to_owned(), AgentSigninKind::Key, false),
         ]
     );
 }
@@ -130,8 +145,11 @@ fn a_refused_address_fails_without_repeating_it() {
         (54545, "/callback")
     );
 
-    let asked = session.submit("not an address").unwrap();
-    assert!(asked.input.unwrap().retry);
+    // omp asks again on the same line, however often.
+    for _ in 0..3 {
+        let asked = session.submit("not an address").unwrap();
+        assert!(asked.input.unwrap().retry);
+    }
 
     let ended = session
         .submit("http://localhost:54545/callback?code=abcdefgh-1234&state=s")
@@ -166,6 +184,70 @@ fn a_key_reaches_omp_and_nothing_else() {
             session.submit("again").unwrap_err().code,
             "signin_input_not_expected"
         );
+    }
+}
+
+#[test]
+fn an_empty_value_reaches_omp_whatever_it_asks_for() {
+    let _turn = lock(&TURN);
+    let (dir, login) = login("");
+    let received = || std::fs::read_to_string(dir.path().join("received")).unwrap();
+
+    let (signin, session) = begin(&login, "alibaba-token-plan");
+    assert_eq!(signin.input.unwrap().kind, AgentSigninInputKind::Text);
+    let key = session.submit("").unwrap().input.unwrap();
+    assert_eq!((key.kind, key.retry), (AgentSigninInputKind::Key, false));
+    let cookie = session.submit("sk-sp-0123456789").unwrap().input.unwrap();
+    assert_eq!(cookie.kind, AgentSigninInputKind::Text);
+    assert_eq!(session.submit("").unwrap().state, AgentSigninState::Done);
+    assert_eq!(received(), "|sk-sp-0123456789|");
+
+    // omp refuses a blank that it does not allow, on the question's own line.
+    let (_signin, session) = begin(&login, "alibaba-token-plan");
+    session.submit("2").unwrap();
+    session.submit("").unwrap();
+    let ended = session.submit("").unwrap();
+    assert_eq!(received(), "2||");
+    assert_eq!(
+        ended.error.unwrap().detail.as_deref(),
+        Some("API key is required")
+    );
+
+    let (_signin, session) = begin(&login, "google");
+    let ended = session
+        .submit_with("", || panic!("an empty key is not checked with Google"))
+        .unwrap();
+    assert_eq!(ended.state, AgentSigninState::Done);
+    assert_eq!(received(), "");
+}
+
+#[test]
+fn a_question_that_only_names_a_key_or_code_is_text() {
+    for (prompt, kind) in [
+        ("Paste your Modal proxy token", AgentSigninInputKind::Key),
+        (
+            "Optional: Paste LM Studio API key",
+            AgentSigninInputKind::Key,
+        ),
+        (
+            "Paste the authorization code (or full redirect URL):",
+            AgentSigninInputKind::Code,
+        ),
+        (
+            "Enter the code sent to your email",
+            AgentSigninInputKind::Code,
+        ),
+        (
+            "Enter custom Token Plan base URL",
+            AgentSigninInputKind::Text,
+        ),
+        (
+            "Perplexity email address for a login code (blank for browser SSO)",
+            AgentSigninInputKind::Text,
+        ),
+    ] {
+        let screen = Screen::read("", &format!("\n{prompt}: "));
+        assert_eq!(screen.input.map(|input| input.kind), Some(kind), "{prompt}");
     }
 }
 

@@ -457,6 +457,9 @@ pub struct TerminalState {
     /// The agent's screen shows its setup or a sign-in. No input line exists
     /// then, so the agent is blocked whatever its integration reports.
     pub(crate) screen_setup: Option<crate::detect::SetupReason>,
+    /// The agent is blocked by a setup or sign-in that came while it was not
+    /// working, and has not worked since: what ends then is no turn.
+    pub(crate) setup_outside_run: bool,
     pub(crate) composer_write: Option<super::ComposerWrite>,
     /// Raised by a delayed agent-prompt submission whose guard refused to write
     /// because the pane's occupant changed inside the submit delay. The prompt
@@ -637,6 +640,7 @@ impl TerminalState {
             input_pending: false,
             input_prompt_kind: None,
             screen_setup: None,
+            setup_outside_run: false,
             composer_write: None,
             prompt_submit_abandoned: None,
             displaced_submit_unknown: false,
@@ -744,6 +748,7 @@ impl TerminalState {
         self.agent_process_acquisition_pending = snapshot.acquisition_pending;
         self.reported_background_jobs = snapshot.background_jobs;
         self.reported_compacting = snapshot.compacting;
+        self.setup_outside_run = self.setup_required().is_some();
     }
 
     #[cfg(unix)]
@@ -3375,8 +3380,8 @@ impl TerminalState {
         true
     }
 
-    /// Takes over a detected prompt whose `setup_required` differs from the
-    /// current one, which also changes the effective state.
+    /// Takes over a detected prompt whose `setup_required` differs from
+    /// `screen_setup`, which can also change the effective state.
     pub(crate) fn set_setup_prompt_at(
         &mut self,
         prompt: Option<crate::detect::InputPrompt>,
@@ -3871,6 +3876,7 @@ impl TerminalState {
         self.input_pending = false;
         self.input_prompt_kind = None;
         self.screen_setup = None;
+        self.setup_outside_run = false;
         self.composer_write = None;
         self.last_agent_state_change_seq = None;
         self.agent_status_since_unix_ms = None;
@@ -4058,15 +4064,24 @@ impl TerminalState {
         previous_presentation: EffectivePresentation,
         now: Instant,
     ) -> Option<EffectiveStateChange> {
-        let state = if self.setup_required().is_some() || self.visible_blocker_overrides_hook() {
+        let reported = self
+            .hook_authority
+            .as_ref()
+            .filter(|authority| self.hook_authority_is_effective(authority))
+            .map_or(self.fallback_state, |authority| authority.state);
+        let needs_setup = self.setup_required().is_some();
+        let state = if needs_setup || self.visible_blocker_overrides_hook() {
             AgentState::Blocked
         } else {
-            self.hook_authority
-                .as_ref()
-                .filter(|authority| self.hook_authority_is_effective(authority))
-                .map(|authority| authority.state)
-                .unwrap_or(self.fallback_state)
+            reported
         };
+        self.setup_outside_run = state == AgentState::Blocked
+            && reported != AgentState::Working
+            && match previous_state {
+                AgentState::Blocked => self.setup_outside_run,
+                AgentState::Working => false,
+                AgentState::Idle | AgentState::Unknown => needs_setup,
+            };
         let agent_label = self.effective_agent_label().map(str::to_string);
         let known_agent = self.effective_known_agent();
 

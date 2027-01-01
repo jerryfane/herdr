@@ -1,1 +1,26 @@
-{}
+{
+  "gitmoot": {
+    "version": "v0.11.0",
+    "assets": {
+      "linux-x86_64": {
+        "sha256": "5c22eb9a3ea91acbe38d0ce360af4be7d3650e3dda65ef9813de5bf400c6eaa7",
+        "size": 27807906
+      },
+      "linux-aarch64": {
+        "sha256": "133f048adc79bfc1ed486cf06d226915b8e2ac44d5c3cbd9c887a39bcd1e11b2",
+        "size": 24969378
+      },
+      "macos-x86_64": {
+        "sha256": "76e9b725d92f0eef81adbe18efccb8e1be12e4565910db1fc557d88f7d26e7b0",
+        "size": 27966976
+      },
+      "macos-aarch64": {
+        "sha256": "ea820a9d8259956683a4189906e938d0dfb6c224eec3159fdb9dba1ce91cfdce",
+        "size": 25278482
+      }
+    }
+  },
+  "omp": {
+    "version": "v19.9.1"
+  }
+}

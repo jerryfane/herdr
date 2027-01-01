@@ -58,17 +58,25 @@ const SUGGESTED: &[(&str, AgentSigninKind)] = &[
     ("openrouter", AgentSigninKind::Browser),
     ("github-copilot", AgentSigninKind::Code),
 ];
-/// Every other service that does not ask for an API key.
+/// The services known to go another way than by an API key (omp 18.0 to 19.9).
+/// omp lists only their ids and names. Most new ones take a key, so that is
+/// the answer for any other; a running sign-in shows what it really needs.
 const OTHER_KINDS: &[(&str, AgentSigninKind)] = &[
     ("anthropic-long-lived", AgentSigninKind::Browser),
     ("antigravity-cli", AgentSigninKind::Browser),
     ("cursor", AgentSigninKind::Browser),
     ("devin", AgentSigninKind::Browser),
+    ("devin-cli", AgentSigninKind::Browser),
+    ("devin-windsurf", AgentSigninKind::Browser),
     ("fireworks-nexus", AgentSigninKind::Browser),
     ("gitlab-duo", AgentSigninKind::Browser),
     ("gitlab-duo-agent", AgentSigninKind::Browser),
     ("google-ai-ultra", AgentSigninKind::Browser),
+    ("google-antigravity", AgentSigninKind::Browser),
+    ("google-gemini-cli", AgentSigninKind::Browser),
     ("mistral", AgentSigninKind::Browser),
+    ("perplexity", AgentSigninKind::Browser),
+    ("snowflake", AgentSigninKind::Browser),
     ("stencil", AgentSigninKind::Browser),
     ("zai-coding-plan", AgentSigninKind::Browser),
     ("kilo", AgentSigninKind::Code),
@@ -571,10 +579,9 @@ impl Session {
                     "the sign-in asks for nothing right now",
                 ));
             };
-            if value.is_empty() && asked.kind != AgentSigninInputKind::Text {
-                return Err(error("invalid_request", "value must not be empty"));
-            }
-            self.provider == "google" && asked.kind == AgentSigninInputKind::Key
+            self.provider == "google"
+                && asked.kind == AgentSigninInputKind::Key
+                && !value.is_empty()
         };
         if check_google && google_key_refused(value, curl()) {
             let stop = {
@@ -597,21 +604,22 @@ impl Session {
             if check_google && (progress.outcome.is_some() || progress.stopped.is_some()) {
                 return Ok(self.view());
             }
-            let asked = match (&progress.outcome, progress.stopped) {
-                (None, None) => progress.screen().input,
-                _ => None,
-            };
-            let Some(asked) = asked else {
+            let is_asked = progress.outcome.is_none()
+                && progress.stopped.is_none()
+                && progress.screen().input.is_some();
+            if !is_asked {
                 return Err(error(
                     "signin_input_not_expected",
                     "the sign-in asks for nothing right now",
                 ));
-            };
+            }
+            // Whether the question has a default is omp's to say.
             if !value.is_empty() {
                 progress.submitted.push(value.to_owned());
-            } else if asked.kind != AgentSigninInputKind::Text {
-                return Err(error("invalid_request", "value must not be empty"));
             }
+            // A terminal shows the line break the user types; a pipe does not,
+            // and what omp prints next would continue the question's line.
+            progress.output.push(b'\n');
             progress.answered = progress.output.len();
             let written = progress
                 .stdin

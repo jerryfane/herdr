@@ -472,7 +472,8 @@ test("a lost session report is resent before the state that needs it", async () 
   }
 });
 
-test("a login that is missing, comes back or expires is reported, each after the run it ends", async () => {
+// omp before 18.17 has the second way only.
+test.each(["credentials.poll", "pollExternalChanges"])("a login that is missing, comes back or expires is reported, each after the run it ends (%s)", async (api) => {
   process.env.HERDR_OMP_LOGIN_CHECK_MS = "10";
   // What another omp process left in the credential store, and what omp serves.
   let stored: { provider: string; id: string; isProviderDefault?: boolean }[] = [];
@@ -480,6 +481,11 @@ test("a login that is missing, comes back or expires is reported, each after the
   // "acme" names its models only when asked; its server is away the first time.
   let asked = 0;
   let polled = stored;
+  const poll = async () => {
+    const changed = stored !== polled;
+    polled = stored;
+    return changed;
+  };
   const context = {
     ...agentContext(true),
     model: undefined as unknown,
@@ -492,16 +498,10 @@ test("a login that is missing, comes back or expires is reported, each after the
           available = stored;
         }
       },
-      authStorage: {
-        credentials: {
-          poll: async () => {
-            const changed = stored !== polled;
-            polled = stored;
-            return changed;
-          },
-          list: () => stored,
-        },
-      },
+      authStorage:
+        api === "credentials.poll"
+          ? { credentials: { poll, list: () => stored } }
+          : { pollExternalChanges: poll, list: () => stored.map(({ provider }) => provider) },
     },
   };
   const emit = await installExtension(async (model) => {
@@ -538,5 +538,33 @@ test("a login that is missing, comes back or expires is reported, each after the
     expect(taken[3].params.message).toBe("login expired");
   } finally {
     emit("session_shutdown", {}, context);
+  }
+});
+
+test("an omp that cannot tell about a login made elsewhere is not held for one", async () => {
+  process.env.HERDR_OMP_LOGIN_CHECK_MS = "10";
+  const failing = {
+    credentials: {
+      poll: async () => {
+        throw new Error("database is locked");
+      },
+      list: () => [],
+    },
+  };
+  for (const authStorage of [undefined, {}, failing]) {
+    taken.length = 0;
+    const context = {
+      ...agentContext(true),
+      modelRegistry: { getAvailable: () => [], authStorage },
+    };
+    const emit = await installExtension();
+    try {
+      emit("session_start", {}, context);
+      await waitFor(() => taken.at(-1)?.params.state === "idle");
+      await Bun.sleep(50);
+      expect(taken.at(-1)?.params.state).toBe("idle");
+    } finally {
+      emit("session_shutdown", {}, context);
+    }
   }
 });
