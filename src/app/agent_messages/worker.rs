@@ -140,13 +140,37 @@ impl From<std::io::Error> for Trouble {
     }
 }
 
+/// Cheap identity of a `gitmoot` binary so an in-place update while the server
+/// runs is noticed on the next look without starting an extra process.
+#[derive(Clone, PartialEq, Eq)]
+struct ProgramStamp {
+    path: PathBuf,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl ProgramStamp {
+    fn of(path: &Path) -> Option<Self> {
+        let meta = std::fs::metadata(path).ok()?;
+        Some(Self {
+            path: path.to_path_buf(),
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            #[cfg(unix)]
+            ino: std::os::unix::fs::MetadataExt::ino(&meta),
+        })
+    }
+}
+
 /// gitmoot's own add-on in omp: only through it does an omp agent get a message
 /// while it waits.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum AddOn {
     Unknown,
-    Refused,
-    Installed,
+    Refused(Option<ProgramStamp>),
+    Installed(Option<ProgramStamp>),
 }
 
 pub(super) struct Worker {
@@ -258,22 +282,41 @@ impl Worker {
         self.look_at = Instant::now() + pause;
     }
 
-    /// Once per gitmoot, and as soon as there is an omp. gitmoot leaves the
-    /// same add-on untouched and refuses to replace one that was changed.
+    /// Once per gitmoot binary, and as soon as there is an omp. gitmoot leaves
+    /// the same add-on untouched and refuses to replace one that was changed.
     fn install_omp_add_on(&mut self, program: &Path) {
         if self.ready.is_none() {
             self.omp_add_on = AddOn::Unknown;
         }
-        if self.omp_add_on == AddOn::Installed || !(self.has_omp)() {
+        let stamp = ProgramStamp::of(program);
+        if matches!(&self.omp_add_on, AddOn::Installed(installed) if installed.is_some() && *installed == stamp)
+            || !(self.has_omp)()
+        {
             return;
         }
-        match gitmoot(program, &["plugin", "install", "omp"]) {
-            Ok(_) => self.omp_add_on = AddOn::Installed,
+        // Gitmoot only reads `PI_CODING_AGENT_DIR`, so resolve omp's agent
+        // folder with herdr's own rules (which also honor `PI_CONFIG_DIR`).
+        let omp_dir = crate::config::default_config_dir("omp");
+        let env_pair = omp_dir
+            .as_deref()
+            .and_then(Path::to_str)
+            .map(|dir| [(crate::integration::PI_CODING_AGENT_DIR_ENV_VAR, dir)]);
+        let env = RunEnv {
+            set: env_pair.as_ref().map_or(&[][..], |pair| &pair[..]),
+            remove: PANE_ENV.remove,
+        };
+        match GitmootCli(program.to_path_buf()).call(
+            &["plugin", "install", "omp"],
+            CALL_TIMEOUT,
+            env,
+            None,
+        ) {
+            Ok(_) => self.omp_add_on = AddOn::Installed(stamp),
             Err(error) => {
-                if self.omp_add_on != AddOn::Refused {
+                if !matches!(&self.omp_add_on, AddOn::Refused(refused) if *refused == stamp) {
                     tracing::warn!(%error, "omp agents get messages only when their owner writes");
                 }
-                self.omp_add_on = AddOn::Refused;
+                self.omp_add_on = AddOn::Refused(stamp);
             }
         }
     }
@@ -450,7 +493,10 @@ pub(super) fn has_omp() -> bool {
     first_program("omp", program_dirs()).is_some()
 }
 
-/// The folder of the running herdr program, `PATH`, and `~/.local/bin`, which a
+/// User bin folders a server started as a service often lacks on its `PATH`.
+const EXTRA_HOME_BIN_DIRS: &[&str] = &[".local/bin", ".bun/bin"];
+
+/// The folder of the running herdr program, `PATH`, and user bin folders that a
 /// server started as a service does not have on its `PATH`.
 fn program_dirs() -> impl Iterator<Item = PathBuf> {
     let beside = crate::platform::launch_executable()
@@ -458,8 +504,16 @@ fn program_dirs() -> impl Iterator<Item = PathBuf> {
         .and_then(|herdr| Some(herdr.parent()?.to_path_buf()));
     let path = std::env::var_os("PATH").unwrap_or_default();
     let path: Vec<PathBuf> = std::env::split_paths(&path).collect();
-    let home = std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/bin"));
-    beside.into_iter().chain(path).chain(home)
+    let home_dirs: Vec<PathBuf> = std::env::var_os("HOME")
+        .map(|home| {
+            let home = PathBuf::from(home);
+            EXTRA_HOME_BIN_DIRS
+                .iter()
+                .map(|dir| home.join(dir))
+                .collect()
+        })
+        .unwrap_or_default();
+    beside.into_iter().chain(path).chain(home_dirs)
 }
 
 pub(super) fn first_program(name: &str, dirs: impl Iterator<Item = PathBuf>) -> Option<PathBuf> {
