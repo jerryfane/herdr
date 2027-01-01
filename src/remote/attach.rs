@@ -2864,12 +2864,35 @@ fn command_failed(context: &str, output: &Output) -> io::Error {
     }
 }
 
+/// What the connections of one bridge know about its machine.
+#[derive(Default)]
+struct BridgeHealth {
+    /// Set once the remote API sent anything over this bridge.
+    answered: AtomicBool,
+    /// Connections whose remote command is running.
+    connected: std::sync::atomic::AtomicUsize,
+}
+
+struct BridgeConnected<'a>(&'a BridgeHealth);
+
+impl<'a> BridgeConnected<'a> {
+    fn new(health: &'a BridgeHealth) -> Self {
+        health.connected.fetch_add(1, Ordering::AcqRel);
+        Self(health)
+    }
+}
+
+impl Drop for BridgeConnected<'_> {
+    fn drop(&mut self) {
+        self.0.connected.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 pub(super) struct SshStdioBridge {
     local_socket: PathBuf,
     socket_identity: crate::ipc::SocketFileIdentity,
     should_stop: Arc<AtomicBool>,
-    /// Set once the remote API sent anything over this bridge.
-    answered: Arc<AtomicBool>,
+    health: Arc<BridgeHealth>,
     failure_rx: mpsc::Receiver<io::Error>,
     thread: Option<JoinHandle<()>>,
 }
@@ -2925,8 +2948,8 @@ impl SshStdioBridge {
         }
 
         let thread_stop = Arc::clone(&should_stop);
-        let answered = Arc::new(AtomicBool::new(false));
-        let thread_answered = Arc::clone(&answered);
+        let health = Arc::new(BridgeHealth::default());
+        let thread_health = Arc::clone(&health);
         let thread_ssh_options = ssh_options.cloned();
         let (failure_tx, failure_rx) = mpsc::sync_channel(1);
         let thread = crate::thread_spawn::spawn(move || {
@@ -2948,7 +2971,7 @@ impl SshStdioBridge {
                         let worker_command = remote_command.clone();
                         let worker_options = thread_ssh_options.clone();
                         let worker_stop = Arc::clone(&thread_stop);
-                        let worker_answered = Arc::clone(&thread_answered);
+                        let worker_health = Arc::clone(&thread_health);
                         let worker_failure = failure_tx.clone();
                         workers.push(crate::thread_spawn::spawn(move || {
                             if let Err(err) = bridge_connection(
@@ -2958,7 +2981,7 @@ impl SshStdioBridge {
                                 worker_options.as_ref(),
                                 noninteractive,
                                 &worker_stop,
-                                &worker_answered,
+                                &worker_health,
                             ) {
                                 let _ = worker_failure
                                     .try_send(io::Error::new(err.kind(), err.to_string()));
@@ -2993,14 +3016,14 @@ impl SshStdioBridge {
             local_socket,
             socket_identity,
             should_stop,
-            answered,
+            health,
             failure_rx,
             thread: Some(thread),
         })
     }
 
     pub(super) fn answered(&self) -> bool {
-        self.answered.load(Ordering::Acquire)
+        self.health.answered.load(Ordering::Acquire)
     }
 
     pub(super) fn reported_failure(&self) -> Option<io::Error> {
@@ -3270,7 +3293,7 @@ fn bridge_connection(
     ssh_options: Option<&ManagedSshOptions>,
     noninteractive: bool,
     bridge_stop: &Arc<AtomicBool>,
-    answered: &Arc<AtomicBool>,
+    health: &Arc<BridgeHealth>,
 ) -> io::Result<()> {
     let mut command = ssh_exec_command(target, remote_command, ssh_options, noninteractive);
     command
@@ -3282,14 +3305,14 @@ fn bridge_connection(
             Stdio::inherit()
         });
 
-    bridge_child(stream, command, bridge_stop, answered)
+    bridge_child(stream, command, bridge_stop, health)
 }
 
 fn bridge_child(
     stream: crate::ipc::LocalStream,
     mut command: Command,
     bridge_stop: &Arc<AtomicBool>,
-    answered: &Arc<AtomicBool>,
+    health: &Arc<BridgeHealth>,
 ) -> io::Result<()> {
     let upload_stop = Arc::new(BridgeUploadStop::new()?);
     let started = Instant::now();
@@ -3325,6 +3348,9 @@ fn bridge_child(
         .transpose()?
         .map(|pipe| CancellablePipe::new(pipe, &pipe_control));
     let stream_to_child = stream.try_clone()?;
+    // Held only until ssh is through: another handle would keep the caller from
+    // seeing the end of the output.
+    let mut connecting_stream = Some(stream.try_clone()?);
     // Both directions poll their own reads; writes must also remain cancellable on Windows.
     stream.set_nonblocking(true)?;
     let stderr_reader =
@@ -3352,13 +3378,14 @@ fn bridge_child(
     // The remote command started, so ssh itself is through.
     let connected = Arc::new(AtomicBool::new(false));
     let download_connected = Arc::clone(&connected);
-    let download_answered = Arc::clone(answered);
+    let download_health = Arc::clone(health);
     let download = crate::thread_spawn::spawn(move || {
         let mut child_stdout = io::BufReader::new(child_stdout);
         let result = discard_remote_output_preamble(&mut child_stdout).and_then(|()| {
             download_connected.store(true, Ordering::Release);
+            let _connected = BridgeConnected::new(&download_health);
             if !io::BufRead::fill_buf(&mut child_stdout)?.is_empty() {
-                download_answered.store(true, Ordering::Release);
+                download_health.answered.store(true, Ordering::Release);
             }
             copy_reader_to_local_stream(
                 &mut child_stdout,
@@ -3394,6 +3421,15 @@ fn bridge_child(
             upload_stop.cancel();
             let _ = child.0.kill();
             break (child.0.wait(), false);
+        }
+        if connected.load(Ordering::Acquire) {
+            connecting_stream = None;
+        } else if connecting_stream
+            .as_ref()
+            .is_some_and(crate::platform::local_stream_hung_up)
+        {
+            // The upload does not see it while ssh takes no more of a large request.
+            client_closed.store(true, Ordering::Release);
         }
         let client_gone = client_closed.load(Ordering::Acquire);
         // A caller often gives up before ssh does. ssh finishes its attempt, so
@@ -3435,6 +3471,18 @@ fn bridge_child(
     let stopping = bridge_stop.load(Ordering::Acquire);
     let client_closed = client_closed.load(Ordering::Acquire);
     let connected = connected.load(Ordering::Acquire);
+    // A failure restarts the whole bridge and cuts its other connections. While one
+    // of them works, an attempt nobody waits for any more says too little for that.
+    let failed = !child_exited || !status.success();
+    if client_closed
+        && !connected
+        && !stopping
+        && failed
+        && health.connected.load(Ordering::Acquire) > 0
+    {
+        tracing::debug!(%status, "ignored an abandoned attempt on a working remote bridge");
+        return Ok(());
+    }
     if child_exited && !status.success() && !stopping && (!client_closed || !connected) {
         return Err(ssh_bridge_exit_error(status, &stderr));
     }
@@ -3737,7 +3785,7 @@ mod tests {
             local_socket,
             socket_identity,
             should_stop: Arc::new(AtomicBool::new(true)),
-            answered: Arc::new(AtomicBool::new(false)),
+            health: Arc::default(),
             failure_rx,
             thread: None,
         };
@@ -3815,12 +3863,7 @@ mod tests {
             let (done_tx, done_rx) = mpsc::channel();
             let worker = thread::spawn(move || {
                 done_tx
-                    .send(bridge_child(
-                        server,
-                        command,
-                        &worker_stop,
-                        &Arc::new(AtomicBool::new(false)),
-                    ))
+                    .send(bridge_child(server, command, &worker_stop, &Arc::default()))
                     .unwrap();
             });
             let descendant = fixture.ready();
@@ -3860,10 +3903,8 @@ mod tests {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let worker = thread::spawn(move || {
-            let (stop, answered) = (Arc::default(), Arc::default());
-            bridge_child(server, command, &stop, &answered)
-        });
+        let worker =
+            thread::spawn(move || bridge_child(server, command, &Arc::default(), &Arc::default()));
         let descendant = fixture.ready();
         let mut output = Vec::new();
         client.read_to_end(&mut output).unwrap();
@@ -3951,6 +3992,19 @@ mod tests {
         script: &str,
         caller: impl FnOnce(&mut crate::ipc::LocalStream),
     ) -> (io::Result<()>, bool) {
+        let health = Arc::new(BridgeHealth::default());
+        let result = bridge_shell_beside(&health, name, script, caller);
+        (result, health.answered.load(Ordering::Acquire))
+    }
+
+    /// The same as one more connection of the bridge `health` belongs to.
+    #[cfg(unix)]
+    fn bridge_shell_beside(
+        health: &Arc<BridgeHealth>,
+        name: &str,
+        script: &str,
+        caller: impl FnOnce(&mut crate::ipc::LocalStream),
+    ) -> io::Result<()> {
         let (mut client, server) = upload_test_streams(name);
         let mut command = Command::new("/bin/sh");
         command
@@ -3958,14 +4012,60 @@ mod tests {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let answered = Arc::new(AtomicBool::new(false));
-        let worker_answered = Arc::clone(&answered);
+        let worker_health = Arc::clone(health);
         let worker =
-            thread::spawn(move || bridge_child(server, command, &Arc::default(), &worker_answered));
+            thread::spawn(move || bridge_child(server, command, &Arc::default(), &worker_health));
         caller(&mut client);
         drop(client);
-        let result = worker.join().unwrap();
-        (result, answered.load(Ordering::Acquire))
+        worker.join().unwrap()
+    }
+
+    /// A failure replaces the whole bridge, so in a short network stall an attempt whose
+    /// caller left must not cut the streams that are still open.
+    #[cfg(unix)]
+    #[test]
+    fn bridge_with_an_open_connection_ignores_an_abandoned_attempt() {
+        let health = Arc::new(BridgeHealth::default());
+        let (mut client, server) = upload_test_streams("open");
+        let mut command = Command::new("/bin/sh");
+        command
+            .args([
+                "-c",
+                &format!("printf '{REMOTE_OUTPUT_READY_MARKER}\\n'; exec cat"),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let worker_health = Arc::clone(&health);
+        let open =
+            thread::spawn(move || bridge_child(server, command, &Arc::default(), &worker_health));
+        client.write_all(b"x").unwrap();
+        client.read_exact(&mut [0_u8; 1]).unwrap();
+
+        bridge_shell_beside(&health, "stalled", "exec sleep 30", |_| {}).unwrap();
+        bridge_shell_beside(&health, "refused", "sleep 1; exit 255", |_| {}).unwrap();
+
+        drop(client);
+        open.join().unwrap().unwrap();
+        bridge_shell_beside(&health, "alone", "sleep 1; exit 255", |_| {}).unwrap_err();
+    }
+
+    /// ssh takes nothing of a request while it connects, so one larger than its pipe
+    /// keeps the upload from noticing that the caller left.
+    #[cfg(unix)]
+    #[test]
+    fn bridge_ends_an_abandoned_attempt_whose_request_is_stuck() {
+        let started = Instant::now();
+        let (result, _) = bridge_shell("stuck", "exec sleep 30", |client| {
+            client.set_nonblocking(true).unwrap();
+            let full = Instant::now() + Duration::from_millis(300);
+            while Instant::now() < full {
+                let _ = client.write(&[b'x'; 16 * 1024]);
+                thread::sleep(Duration::from_millis(1));
+            }
+        });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(20));
     }
 
     #[cfg(unix)]

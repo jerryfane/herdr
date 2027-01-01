@@ -368,7 +368,6 @@ impl App {
         if runtime_epoch.is_some()
             && self.expected_pane_exit_epochs.get(&pane_id).copied() == runtime_epoch
         {
-            self.expected_pane_exit_epochs.remove(&pane_id);
             self.finish_relaunch_stop(pane_id);
         }
     }
@@ -661,25 +660,13 @@ impl App {
                 // a transfer failure. Arm source rollback before choosing the
                 // respawn action below.
                 self.session_transfer_process_exited(*pane_id);
-                if self.runtime_exit_action(*pane_id) == RuntimeExitAction::RespawnShell {
-                    let relaunched = if self.pane_has_pending_agent_resume(*pane_id) {
-                        // Only a declined resume falls back to a shell: a deferred one
-                        // is waiting for its saved directory and the scheduler retries it.
-                        match self.resume_pending_agent_for_pane(*pane_id) {
-                            crate::app::agent_resume::AgentResumeStart::Declined => {
-                                self.respawn_shell_for_launch_pane(*pane_id, true)
-                            }
-                            _ => true,
-                        }
-                    } else {
-                        self.respawn_shell_for_launch_pane(*pane_id, true)
-                    };
-                    if relaunched {
-                        self.overlay_panes.remove(pane_id);
-                        self.render_dirty.request_generic();
-                        self.render_notify.notify_one();
-                        return worktree_restore_updates;
-                    }
+                if self.runtime_exit_action(*pane_id) == RuntimeExitAction::RespawnShell
+                    && self.relaunch_agent_or_shell(*pane_id)
+                {
+                    self.overlay_panes.remove(pane_id);
+                    self.render_dirty.request_generic();
+                    self.render_notify.notify_one();
+                    return worktree_restore_updates;
                 }
             }
         }
@@ -1004,6 +991,16 @@ impl App {
                 self.state.shell_mode,
             ))
         }
+    }
+
+    /// Give a pane without a process its armed agent, or else a shell.
+    pub(crate) fn relaunch_agent_or_shell(&mut self, pane_id: crate::layout::PaneId) -> bool {
+        // Only a declined resume falls back to a shell: a deferred one is waiting for
+        // its saved directory and the scheduler retries it.
+        (self.pane_has_pending_agent_resume(pane_id)
+            && self.resume_pending_agent_for_pane(pane_id)
+                != crate::app::agent_resume::AgentResumeStart::Declined)
+            || self.respawn_shell_for_launch_pane(pane_id, true)
     }
 
     fn respawn_shell_for_launch_pane(

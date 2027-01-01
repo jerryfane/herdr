@@ -452,14 +452,7 @@ pub fn foreground_job(child_pid: u32) -> Option<ForegroundJob> {
     let fg_pgid = foreground_process_group_id(child_pid)?;
     let mut processes = Vec::new();
 
-    for pid in process_group_pids(fg_pgid) {
-        let Some(info) = process_bsdinfo(pid) else {
-            continue;
-        };
-        if info.pbi_pgid != fg_pgid {
-            continue;
-        }
-
+    for (pid, info) in process_group_members(fg_pgid) {
         let Some(name) = comm_from_bsdinfo(&info) else {
             continue;
         };
@@ -501,6 +494,18 @@ pub fn foreground_group_leader_job(process_group_id: u32) -> Option<ForegroundJo
             argv,
         }],
     })
+}
+
+/// The group's processes, oldest first. The system lists the newest first, and a
+/// child that has just been forked still looks exactly like the agent it came from.
+fn process_group_members(process_group_id: u32) -> Vec<(u32, libc::proc_bsdinfo)> {
+    let mut members: Vec<_> = process_group_pids(process_group_id)
+        .into_iter()
+        .filter_map(|pid| Some((pid, process_bsdinfo(pid)?)))
+        .filter(|(_, info)| info.pbi_pgid == process_group_id)
+        .collect();
+    members.sort_by_key(|(_, info)| (info.pbi_start_tvsec, info.pbi_start_tvusec));
+    members
 }
 
 fn process_group_pids(process_group_id: u32) -> Vec<u32> {
@@ -1375,6 +1380,34 @@ pub fn process_exists(pid: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A child looks like the process that forked it until it runs its own program,
+    /// so a stop that took the first match could ask the child instead of the agent.
+    #[test]
+    fn a_process_comes_before_the_children_it_forked() {
+        use std::io::BufRead as _;
+        use std::os::unix::process::CommandExt as _;
+        let mut leader = std::process::Command::new("/bin/sh")
+            .args(["-c", "sleep 30 & sleep 30 & echo started; wait"])
+            .process_group(0)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(leader.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let group = leader.id();
+        let pids: Vec<u32> = process_group_members(group)
+            .into_iter()
+            .map(|(pid, _)| pid)
+            .collect();
+        unsafe { libc::killpg(group as libc::pid_t, libc::SIGKILL) };
+        leader.wait().unwrap();
+
+        assert_eq!(pids.len(), 3, "{pids:?}");
+        assert_eq!(pids[0], group, "{pids:?}");
+    }
 
     #[test]
     fn tailscale_search_order_covers_path_cli_integration_and_app_store() {

@@ -2524,8 +2524,12 @@ const AGENT_KILL_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The longest a graceful stop takes once its grace is over: the kill wait, then the
 /// three steps of [`shutdown_pane_processes`].
-pub(crate) const STOP_AFTER_GRACE: std::time::Duration =
-    std::time::Duration::from_millis(AGENT_KILL_WAIT.as_millis() as u64 + 3 * 250);
+pub(crate) const STOP_AFTER_GRACE: std::time::Duration = std::time::Duration::from_millis(
+    (AGENT_KILL_WAIT.as_millis() + 3 * STOP_STEP.as_millis()) as u64,
+);
+
+/// How long each step of [`shutdown_pane_processes`] waits.
+const STOP_STEP: std::time::Duration = std::time::Duration::from_millis(250);
 
 fn process_alive_for_shutdown(
     pid: u32,
@@ -2578,22 +2582,13 @@ fn shutdown_pane_processes(
     pids.sort_unstable();
     pids.dedup();
 
-    for (signal, grace) in [
-        (
-            crate::platform::Signal::Hangup,
-            std::time::Duration::from_millis(250),
-        ),
-        (
-            crate::platform::Signal::Terminate,
-            std::time::Duration::from_millis(250),
-        ),
-        (
-            crate::platform::Signal::Kill,
-            std::time::Duration::from_millis(250),
-        ),
+    for signal in [
+        crate::platform::Signal::Hangup,
+        crate::platform::Signal::Terminate,
+        crate::platform::Signal::Kill,
     ] {
         crate::platform::signal_processes(&pids, signal);
-        if wait_for_processes_to_exit(&pids, child_pid, child_wait_completed, grace) {
+        if wait_for_processes_to_exit(&pids, child_pid, child_wait_completed, STOP_STEP) {
             info!(
                 pane = pane_id.raw(),
                 pid = child_pid,
@@ -3078,14 +3073,12 @@ impl PaneRuntime {
         }
 
         let child_pid = self.child_pid.load(Ordering::Acquire);
-        // The pane's processes may only be found through its shell, which can end with
-        // the terminal, so they are listed before it closes.
-        let session = (!ask_by_signal).then(|| crate::platform::hold_session(child_pid));
-        if ask_by_signal {
+        let closed = if ask_by_signal {
             crate::platform::signal_processes(agent_pids, crate::platform::Signal::Terminate);
+            None
         } else {
-            self.io.shutdown();
-        }
+            Some(self.close_terminal())
+        };
         let wait_for_agent = |timeout| {
             wait_for_processes_to_exit(
                 agent_pids,
@@ -3106,12 +3099,12 @@ impl PaneRuntime {
             // A killed agent with a large memory takes a while to disappear.
             wait_for_agent(AGENT_KILL_WAIT);
         }
-        let Some((pids, _hold)) = session else {
+        let Some(session) = closed else {
             self.shutdown();
             return;
         };
         self.compression.abort();
-        if child_pid != 0 {
+        if let Some((pids, _hold)) = session {
             shutdown_pane_processes(
                 self.pane_id,
                 child_pid,
@@ -3132,21 +3125,32 @@ impl PaneRuntime {
     }
 
     fn close_terminal_and_processes(&self) {
+        if let Some((pids, _hold)) = self.close_terminal() {
+            shutdown_pane_processes(
+                self.pane_id,
+                self.child_pid.load(Ordering::Acquire),
+                pids,
+                self.child_wait_completed.as_deref(),
+            );
+        }
+    }
+
+    /// Close the terminal. Returns the pane's processes, if it has any that can still
+    /// be told apart from others.
+    fn close_terminal(&self) -> Option<(Vec<u32>, crate::platform::ProcessHold)> {
         let child_pid = self.child_pid.load(Ordering::Acquire);
         if child_pid == 0 {
             self.io.shutdown();
-            return;
+            return None;
         }
         let child_wait_completed = self.child_wait_completed.as_deref();
         // Closing the terminal can end the shell at once, and the pane's processes may
         // only be found through it, so they are listed first.
-        let (pids, _hold) = crate::platform::hold_session(child_pid);
+        let session = crate::platform::hold_session(child_pid);
         let shell_unknown = !crate::platform::SESSION_OUTLIVES_SHELL
             && child_wait_completed.is_some_and(|flag| flag.load(Ordering::Acquire));
         self.io.shutdown();
-        if !shell_unknown {
-            shutdown_pane_processes(self.pane_id, child_pid, pids, child_wait_completed);
-        }
+        (!shell_unknown).then_some(session)
     }
 
     #[cfg(unix)]

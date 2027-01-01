@@ -1496,7 +1496,11 @@ impl App {
         // exactly as it is — never arm the resume / kill the runtime into a broken swap.
         // What the agent still saves while it stops is copied once it is gone.
         let mut session_copy = None;
-        if params.account.is_some() {
+        // Swapped back before the agent is gone, its transcript is where it was.
+        let still_there =
+            resolve_config_home(&self.loaded_accounts, selected_account.as_deref(), &agent)
+                .is_some_and(|home| self.stopping_agent_saves_under(&terminal_id, &home));
+        if params.account.is_some() && !still_there {
             match migrate_session_for_account_swap(
                 &self.loaded_accounts,
                 &agent,
@@ -4153,6 +4157,80 @@ mod tests {
         std::fs::remove_dir_all(&home).ok();
         std::fs::remove_dir_all(&source).ok();
         super::super::test_support::shutdown_test_runtimes(&mut app);
+    }
+
+    /// Swapped again before the agent of the first swap is gone: that agent still
+    /// saves under its first account, so its last words come from there, and a swap
+    /// back must leave the transcript it writes to alone.
+    #[tokio::test]
+    async fn a_second_swap_during_the_stop_keeps_what_the_agent_saves_last() {
+        for second in ["c", "a"] {
+            let mut app = app_with_agent();
+            let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+            let tid = crate::terminal::TerminalId::from_persisted(arm_resumable_claude(
+                &mut app,
+                "reviewer",
+                AgentState::Idle,
+            ));
+            let cwd = app.state.terminals[&tid].cwd.to_string_lossy().into_owned();
+            let root = swap_temp_root("restart-twice");
+            for id in ["a", "b", "c"] {
+                let home = root.join(id);
+                std::fs::create_dir_all(&home).unwrap();
+                std::fs::write(home.join(".credentials.json"), "{\"token\":\"x\"}").unwrap();
+                std::fs::write(
+                    home.join(".claude.json"),
+                    serde_json::json!({
+                        "hasCompletedOnboarding": true,
+                        "projects": { cwd.clone(): { "hasTrustDialogAccepted": true } }
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+                app.loaded_accounts.push(swap_account(id, &home));
+            }
+            let transcript = |id: &str| {
+                root.join(id)
+                    .join("projects")
+                    .join("-work")
+                    .join("sess-123.jsonl")
+            };
+            write_session(&root.join("a"), "-work", "sess-123", "line1\n");
+            write_session(&root.join("b"), "-work", "sess-123", "line1\n");
+            // The swap from a to b, with its agent still saving.
+            app.state.terminals.get_mut(&tid).unwrap().agent_account = Some("b".into());
+            app.relaunch_stops.insert(
+                pane_id,
+                crate::app::runtime::RelaunchStop {
+                    until: std::time::Instant::now() + std::time::Duration::from_secs(30),
+                    agent_pid: 0,
+                    session_copy: Some(crate::app::runtime::SessionCopy {
+                        source: transcript("a"),
+                        target: transcript("b"),
+                    }),
+                },
+            );
+
+            let response = app.handle_agent_restart(
+                "req".into(),
+                crate::api::schema::AgentRestartParams {
+                    target: "reviewer".into(),
+                    account: Some(second.into()),
+                },
+            );
+            assert!(response.contains("\"agent_info\""), "{response}");
+            let kept = std::fs::read_dir(transcript("a").parent().unwrap())
+                .unwrap()
+                .count();
+            assert_eq!(kept, 1, "the transcript in use was not moved away");
+            std::fs::write(transcript("a"), "line1\nfinal\n").unwrap();
+            app.finish_relaunch_stop(pane_id);
+
+            let relaunched_on = std::fs::read_to_string(transcript(second)).unwrap();
+            assert_eq!(relaunched_on, "line1\nfinal\n", "second swap to {second}");
+            super::super::test_support::shutdown_test_runtimes(&mut app);
+            std::fs::remove_dir_all(&root).ok();
+        }
     }
 
     /// THE ASSERTION THE INCIDENT LACKED: on a failed preflight the OLD SEAT KEEPS RUNNING.    /// THE ASSERTION THE INCIDENT LACKED: on a failed preflight the OLD SEAT KEEPS RUNNING.
@@ -8383,6 +8461,10 @@ How is Antigravity doing this session? (optional)
             .terminals
             .values()
             .any(|terminal| terminal.account_resume_blocked.is_some()));
+        // Refused, the agent leaves a shell behind instead of an empty pane.
+        let terminal_id = app.state.terminals.keys().next().unwrap().clone();
+        assert!(app.terminal_runtimes.get(&terminal_id).is_some());
+        super::super::test_support::shutdown_test_runtimes(&mut app);
     }
 
     /// Arms an agent holding `session` of `source`/`agent` with the reported

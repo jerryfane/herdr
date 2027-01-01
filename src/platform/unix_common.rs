@@ -260,6 +260,20 @@ fn copy_flush<R: std::io::Read, W: std::io::Write>(
     }
 }
 
+/// Whether the peer closed `stream`, without reading what it sent before that.
+pub(crate) fn local_stream_hung_up(stream: &crate::ipc::LocalStream) -> bool {
+    use std::os::fd::{AsFd as _, AsRawFd as _};
+    let crate::ipc::LocalStream::UdSocket(stream) = stream;
+    let mut descriptor = libc::pollfd {
+        fd: stream.as_fd().as_raw_fd(),
+        // Always reported on Linux; macOS watches the socket only when asked.
+        events: libc::POLLHUP,
+        revents: 0,
+    };
+    // SAFETY: one valid descriptor, and no wait.
+    unsafe { libc::poll(&mut descriptor, 1, 0) > 0 }
+}
+
 pub(crate) struct RemoteBridgeWake {
     reader: std::os::unix::net::UnixStream,
     writer: std::os::unix::net::UnixStream,
