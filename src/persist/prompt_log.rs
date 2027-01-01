@@ -292,7 +292,6 @@ impl PromptLog {
         self.generation
     }
 
-    #[cfg(test)]
     pub fn entries(&self) -> &[PromptLogEntry] {
         &self.entries
     }

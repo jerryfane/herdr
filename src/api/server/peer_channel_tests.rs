@@ -485,6 +485,7 @@ impl ScratchState {
                 protocol: crate::protocol::PROTOCOL_VERSION,
                 capabilities: default_capabilities(),
                 boot_id: Some(self.boot.lock().unwrap().clone()),
+                agent_messages: None,
             }),
             Method::AgentList(_) => success(ResponseResult::AgentList {
                 agents: Vec::new(),

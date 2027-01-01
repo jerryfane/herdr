@@ -726,6 +726,11 @@ pub struct AgentInfo {
     /// older clients that ignore the field see a normal (active) agent list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived: Option<AgentArchivedInfo>,
+    /// The agent's place among messages between agents; only in `agent.get` and
+    /// `agent.list`, only for agents of this computer, and absent while
+    /// `[agent_messages]` is off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mailbox: Option<AgentMailbox>,
     /// Opaque open-work list carried on an archived agent, returned verbatim.
     /// Absent (empty) for active agents.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -828,6 +833,20 @@ impl AgentBackgroundWork {
             .saturating_add(self.reviews)
             .saturating_add(self.ci_checks)
     }
+}
+
+/// Names an agent to gitmoot, which keeps its messages.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct AgentMailbox {
+    /// Stays the same for the agent's life, also across rename, sleep and
+    /// restart.
+    pub id: String,
+    /// Changes when another program or a new conversation takes the place.
+    pub session: String,
+    /// Only in `agent.get`: the pane runs omp, which is idle at its normal input
+    /// line, so a message reaches it now. `false` whenever that is not certain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready: Option<bool>,
 }
 
 /// The `archived { at, by, reason }` provenance surfaced on an archived

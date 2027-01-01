@@ -2,7 +2,7 @@
 # managed by herdr; reinstalling or updating the integration overwrites this file.
 # add custom hooks beside this file instead of editing it.
 # HERDR_INTEGRATION_ID=antigravity_cli
-# HERDR_INTEGRATION_VERSION=7
+# HERDR_INTEGRATION_VERSION=8
 
 # Session-only: `PreInvocation` reports the Antigravity conversation and the
 # command that resumes it so Herdr can resume the pane; `SessionStart` injects
@@ -201,16 +201,32 @@ function ConvertTo-AsciiJson([string]$Json) {
 }
 
 if ($Action -eq "session_start") {
-    if ($env:HERDR_REPLY_HINT -ne "0" -and -not (Test-HeadlessAgy)) {
-        $herdrReplyHint = @'
+    $wantReplyHint = $env:HERDR_REPLY_HINT -ne "0"
+    $wantMessagesHint = $env:HERDR_AGENT_MESSAGES -eq "1" -and [string]::IsNullOrWhiteSpace($env:GITMOOT_ORG_ROLE)
+    if (($wantReplyHint -or $wantMessagesHint) -and -not (Test-HeadlessAgy)) {
+        $hints = New-Object System.Collections.Generic.List[string]
+        if ($wantReplyHint) {
+            $herdrReplyHint = @'
 "__HERDR_REPLY_HINT_JSON__"
 '@ | ConvertFrom-Json
-        if (-not [string]::IsNullOrWhiteSpace($herdrReplyHint) -and $herdrReplyHint -cne ("__HERDR_REPLY_HINT_" + "JSON__")) {
+            if (-not [string]::IsNullOrWhiteSpace($herdrReplyHint) -and $herdrReplyHint -cne ("__HERDR_REPLY_HINT_" + "JSON__")) {
+                $hints.Add($herdrReplyHint)
+            }
+        }
+        if ($wantMessagesHint) {
+            $herdrMessagesHint = @'
+"__HERDR_AGENT_MESSAGES_HINT_JSON__"
+'@ | ConvertFrom-Json
+            if (-not [string]::IsNullOrWhiteSpace($herdrMessagesHint) -and $herdrMessagesHint -cne ("__HERDR_AGENT_MESSAGES_HINT_" + "JSON__")) {
+                $hints.Add($herdrMessagesHint)
+            }
+        }
+        if ($hints.Count -gt 0) {
             $json = [pscustomobject]@{
                 injectSteps = @(
                     [pscustomobject]@{
                         systemMessage = [pscustomobject]@{
-                            systemMessage = $herdrReplyHint
+                            systemMessage = ($hints -join "`n`n")
                         }
                     }
                 )

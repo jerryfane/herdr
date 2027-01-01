@@ -3,7 +3,7 @@
 # managed by herdr; reinstalling or updating the integration overwrites this file.
 # add custom hooks beside this file instead of editing it.
 # HERDR_INTEGRATION_ID=antigravity_cli
-# HERDR_INTEGRATION_VERSION=7
+# HERDR_INTEGRATION_VERSION=8
 
 # Session-only: `PreInvocation` reports the Antigravity conversation and the
 # command that resumes it so Herdr can resume the pane; `SessionStart` injects
@@ -201,14 +201,30 @@ if root_id is not None and root_id != session_id:
 
 if os.environ.get("HERDR_ACTION") == "session_start":
     reply_hint = "__HERDR_REPLY_HINT_JSON__"
-    if os.environ.get("HERDR_REPLY_HINT") != "0" and not is_headless_agy():
-        if reply_hint and reply_hint != "__HERDR_REPLY_HINT_" + "JSON__":
-            print(json.dumps({
-                "injectSteps": [
-                    {"systemMessage": {"systemMessage": reply_hint}},
-                ],
-            }))
-            raise SystemExit(0)
+    agent_messages_hint = "__HERDR_AGENT_MESSAGES_HINT_JSON__"
+    want_reply_hint = (
+        os.environ.get("HERDR_REPLY_HINT") != "0"
+        and bool(reply_hint)
+        and reply_hint != "__HERDR_REPLY_HINT_" + "JSON__"
+    )
+    want_messages_hint = (
+        os.environ.get("HERDR_AGENT_MESSAGES") == "1"
+        and not os.environ.get("GITMOOT_ORG_ROLE")
+        and bool(agent_messages_hint)
+        and agent_messages_hint != "__HERDR_AGENT_MESSAGES_HINT_" + "JSON__"
+    )
+    if (want_reply_hint or want_messages_hint) and not is_headless_agy():
+        hints = []
+        if want_reply_hint:
+            hints.append(reply_hint)
+        if want_messages_hint:
+            hints.append(agent_messages_hint)
+        print(json.dumps({
+            "injectSteps": [
+                {"systemMessage": {"systemMessage": "\n\n".join(hints)}},
+            ],
+        }))
+        raise SystemExit(0)
     noop()
 
 seq = time.time_ns()

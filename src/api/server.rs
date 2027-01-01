@@ -1431,12 +1431,14 @@ fn unknown_transcript_as_unsupported(alias: &str, line: String) -> String {
     }
 }
 
-/// Peers' background work counts are not federated (refs #824): a routed reply
-/// carrying a peer agent (`result.agent` or `result.agents`) drops its
-/// `background_work`, so `agent.get` and the merged `agent.list` agree. Other
-/// fields, including ones this build does not know, pass through untouched.
-fn strip_routed_background_work(line: String) -> String {
-    if !line.contains("\"background_work\"") {
+/// Drops `fields` from the agents a reply carries (`result.agent` or
+/// `result.agents`). Other fields, including ones this build does not know,
+/// pass through untouched.
+fn strip_agent_fields(line: String, fields: &[&str]) -> String {
+    if !fields
+        .iter()
+        .any(|field| line.contains(&format!("\"{field}\"")))
+    {
         return line;
     }
     let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&line) else {
@@ -1449,22 +1451,21 @@ fn strip_routed_background_work(line: String) -> String {
         return line;
     };
     let mut stripped = false;
-    if let Some(agent) = result
-        .get_mut("agent")
-        .and_then(serde_json::Value::as_object_mut)
-    {
-        stripped |= agent.remove("background_work").is_some();
+    let mut strip = |agent: &mut serde_json::Value| {
+        if let Some(agent) = agent.as_object_mut() {
+            for field in fields {
+                stripped |= agent.remove(*field).is_some();
+            }
+        }
+    };
+    if let Some(agent) = result.get_mut("agent") {
+        strip(agent);
     }
     if let Some(agents) = result
         .get_mut("agents")
         .and_then(serde_json::Value::as_array_mut)
     {
-        for agent in agents
-            .iter_mut()
-            .filter_map(serde_json::Value::as_object_mut)
-        {
-            stripped |= agent.remove("background_work").is_some();
-        }
+        agents.iter_mut().for_each(strip);
     }
     if !stripped {
         return line;
@@ -2470,6 +2471,11 @@ fn handle_principal_connection_with_input(
                 Some(response_write_rx),
                 direct_input,
             );
+            let response = if federation.is_some() {
+                strip_agent_fields(response, &["mailbox"])
+            } else {
+                response
+            };
             let result = write_text_line_allow_disconnect(&mut stream, &response);
             let _ = response_write_tx.send(());
             match &result {
@@ -2968,7 +2974,10 @@ fn maybe_route_to_peer(
     } else if method == "agent.transcript" {
         unknown_transcript_as_unsupported(&alias, response)
     } else {
-        strip_routed_background_work(response)
+        // Peers' background work counts are not federated (refs #824), and only
+        // an agent's own computer knows its mailbox: `agent.get` and the merged
+        // `agent.list` agree.
+        strip_agent_fields(response, &["background_work", "mailbox"])
     };
     let result = match peer_target.with_current(&stamp, || {
         write_text_line_allow_disconnect(stream, &response)
@@ -3412,6 +3421,7 @@ fn handle_request_with_input_guarded(
                 protocol: crate::protocol::PROTOCOL_VERSION,
                 capabilities,
                 boot_id: Some(crate::api::server_boot_id().to_owned()),
+                agent_messages: crate::app::agent_messages::status(),
             },
         })
         .unwrap_or_else(|_| {
@@ -7082,6 +7092,41 @@ mod federation_tests {
             .collect()
     }
 
+    fn test_mailbox() -> crate::api::schema::AgentMailbox {
+        crate::api::schema::AgentMailbox {
+            id: "term-1".into(),
+            session: "1".into(),
+            ready: Some(true),
+        }
+    }
+
+    #[test]
+    fn a_peer_does_not_get_the_mailboxes_of_our_agents() {
+        let mut fed = start_federation(one_peer("obs", CapabilityTier::Observe));
+        let mut reader = raw_hello(fed.addr, "obs");
+        send_request(
+            &mut reader,
+            "list",
+            Method::AgentList(crate::api::schema::AgentListParams::default()),
+        );
+        let message = recv_dispatched(&mut fed.api_rx);
+        let mut agent = peer_agent("w1:p1", AgentStatus::Idle);
+        agent.mailbox = Some(test_mailbox());
+        message
+            .respond_to
+            .send(
+                serde_json::json!({
+                    "id": "list",
+                    "result": { "type": "agent_list", "agents": [agent] },
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let agents = read_json_line(&reader)["result"]["agents"].clone();
+        assert_eq!(agents[0]["pane_id"], "w1:p1");
+        assert!(agents[0].get("mailbox").is_none(), "{agents}");
+    }
+
     #[test]
     fn observe_peer_allows_reads_and_denies_writes() {
         let mut fed = start_federation(one_peer("obs", CapabilityTier::Observe));
@@ -9539,6 +9584,7 @@ mod federation_tests {
                     protocol: 1,
                     capabilities: None,
                     boot_id: None,
+                    agent_messages: None,
                 },
             })
             .unwrap();
@@ -11671,7 +11717,7 @@ mod federation_tests {
     }
 
     #[test]
-    fn routed_agent_reads_drop_the_peers_background_work() {
+    fn routed_agent_reads_drop_the_peers_background_work_and_mailbox() {
         let peer = start_proxy_peer(|request, mut sock| {
             let parsed: serde_json::Value =
                 serde_json::from_str(request).expect("peer request is json");
@@ -11682,6 +11728,7 @@ mod federation_tests {
                 reviews: 1,
                 ci_checks: 0,
             });
+            agent.mailbox = Some(test_mailbox());
             let line = serde_json::to_string(&SuccessResponse {
                 id: parsed["id"].as_str().expect("request id").into(),
                 result: ResponseResult::AgentInfo { agent },
@@ -11709,6 +11756,7 @@ mod federation_tests {
             agent.get("background_work").is_none(),
             "a routed agent.get must not report the peer's background work: {agent}"
         );
+        assert!(agent.get("mailbox").is_none(), "{agent}");
         assert_eq!(peer.seen.lock().unwrap().len(), 1);
     }
 
@@ -12500,6 +12548,7 @@ mod federation_tests {
         };
         let mut busy = peer_agent("w1:p1", AgentStatus::Idle);
         busy.background_work = Some(work);
+        busy.mailbox = Some(test_mailbox());
         let state = streaming_state(vec![busy], "boot-1", true);
         let peer = StreamingPeer::spawn(Arc::clone(&state));
         let relay = start_relay(peer.addr);
@@ -12550,6 +12599,7 @@ mod federation_tests {
             .find(|agent| agent.pane_id == "box/w1:p1")
             .expect("remote agent listed");
         assert_eq!(remote.background_work, None);
+        assert_eq!(remote.mailbox, None);
         assert!(
             !relay.hub.events_after(0).iter().any(|(_, event)| matches!(
                 event.data,
