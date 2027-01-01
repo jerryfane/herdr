@@ -4,7 +4,6 @@
 //! the list of agents. A running daemon is used as it is: it is never stopped,
 //! restarted or reconfigured.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
@@ -57,6 +56,8 @@ impl Default for Pace {
 }
 
 pub(super) enum Order {
+    /// Whether herdr also installs gitmoot's add-on and starts its daemon.
+    Manage(bool),
     /// Use gitmoot (and look at it now), or leave it alone.
     Enabled(bool),
     /// The agents there are now; only the newest list matters.
@@ -122,10 +123,6 @@ struct SyncedMailbox {
     id: String,
     #[serde(default)]
     waiting: u64,
-    /// "unregistered" for an omp without gitmoot's add-on. Older gitmoots do
-    /// not say, and it may be so for a moment while an omp starts.
-    #[serde(default)]
-    inbox: Option<String>,
 }
 
 /// Why messages do not work right now.
@@ -178,15 +175,13 @@ enum AddOn {
     Installed(Option<ProgramStamp>),
 }
 
-/// The omps that run without the add-on, by mailbox id; `None` when it was just
-/// installed for the first time, so that all that run are.
-type LateOmpIds = Option<Vec<String>>;
-
 pub(super) struct Worker {
     find: Box<dyn Fn() -> Option<PathBuf> + Send>,
     has_omp: Box<dyn Fn() -> bool + Send>,
     report: Box<dyn Fn(AgentMessagesStatus) + Send>,
-    late_omps: Box<dyn Fn(LateOmpIds) + Send>,
+    /// Hears when the add-on was installed for the first time.
+    add_on_is_new: Box<dyn Fn() + Send>,
+    manage: bool,
     pace: Pace,
     server: Server,
     waiting: Waiting,
@@ -199,8 +194,6 @@ pub(super) struct Worker {
     agents: Option<Vec<Mailbox>>,
     /// gitmoot does not have `agents` yet.
     unsent: bool,
-    /// The omps without the add-on, and since when.
-    unregistered: HashMap<String, Instant>,
 }
 
 impl Worker {
@@ -208,7 +201,7 @@ impl Worker {
         find: impl Fn() -> Option<PathBuf> + Send + 'static,
         has_omp: impl Fn() -> bool + Send + 'static,
         report: impl Fn(AgentMessagesStatus) + Send + 'static,
-        late_omps: impl Fn(LateOmpIds) + Send + 'static,
+        add_on_is_new: impl Fn() + Send + 'static,
         pace: Pace,
         server: Server,
         waiting: Waiting,
@@ -217,7 +210,8 @@ impl Worker {
             find: Box::new(find),
             has_omp: Box::new(has_omp),
             report: Box::new(report),
-            late_omps: Box::new(late_omps),
+            add_on_is_new: Box::new(add_on_is_new),
+            manage: false,
             pace,
             server,
             waiting,
@@ -228,7 +222,6 @@ impl Worker {
             look_at: Instant::now(),
             agents: None,
             unsent: false,
-            unregistered: HashMap::new(),
         }
     }
 
@@ -261,6 +254,7 @@ impl Worker {
 
     fn take(&mut self, order: Order) {
         match order {
+            Order::Manage(manage) => self.manage = manage,
             Order::Enabled(enabled) => {
                 self.enabled = enabled;
                 self.ready = None;
@@ -288,8 +282,7 @@ impl Worker {
         let pause = match self.make_ready() {
             Ok(program) => {
                 // A gitmoot that was away gets the whole list again.
-                self.unsent |= self.agents.is_some()
-                    && (self.ready.is_none() || !self.unregistered.is_empty());
+                self.unsent |= self.ready.is_none() && self.agents.is_some();
                 self.ready = Some(program);
                 if !self.unsent {
                     self.works();
@@ -304,6 +297,9 @@ impl Worker {
     /// Once per gitmoot binary, and as soon as there is an omp. gitmoot leaves
     /// the same add-on untouched and refuses to replace one that was changed.
     fn install_omp_add_on(&mut self, program: &Path) {
+        if !self.manage {
+            return;
+        }
         if self.ready.is_none() {
             self.omp_add_on = AddOn::Unknown;
         }
@@ -335,7 +331,7 @@ impl Worker {
             Ok(_) => {
                 self.omp_add_on = AddOn::Installed(stamp);
                 if is_new {
-                    (self.late_omps)(None);
+                    (self.add_on_is_new)();
                 }
             }
             Err(error) => {
@@ -367,21 +363,8 @@ impl Worker {
         match send_agents(program, &self.server, agents) {
             Ok(mailboxes) => {
                 self.unsent = false;
-                let now = Instant::now();
-                let before = std::mem::take(&mut self.unregistered);
-                let mut late = Vec::new();
                 for mailbox in mailboxes {
                     self.waiting.note(&mailbox.id, mailbox.waiting > 0);
-                    if mailbox.inbox.as_deref() == Some("unregistered") {
-                        let since = before.get(&mailbox.id).copied().unwrap_or(now);
-                        if now.duration_since(since) >= self.pace.look {
-                            late.push(mailbox.id.clone());
-                        }
-                        self.unregistered.insert(mailbox.id, since);
-                    }
-                }
-                if !late.is_empty() && matches!(self.omp_add_on, AddOn::Installed(_)) {
-                    (self.late_omps)(Some(late));
                 }
                 self.works();
             }
@@ -433,6 +416,11 @@ impl Worker {
         has_mailboxes(&program)?;
         self.install_omp_add_on(&program);
         if !daemon_runs(&program)? {
+            if !self.manage {
+                return Err(Trouble::Failing(
+                    "the gitmoot daemon does not run, and herdr is set not to start it".to_owned(),
+                ));
+            }
             self.tell(AgentMessagesState::Starting);
             start_daemon(&program)?;
         }

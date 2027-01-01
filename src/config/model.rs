@@ -355,14 +355,21 @@ pub struct Config {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct AgentMessagesConfig {
-    /// Get gitmoot ready for messages and start its daemon when none runs.
-    /// Default: true. Always off on Windows.
+    /// Use gitmoot for messages between agents. Default: true. Always off on
+    /// Windows.
     pub enabled: bool,
+    /// Also install gitmoot's add-on for omp and start its daemon when none
+    /// runs. Turn it off where something else looks after gitmoot. Default:
+    /// true.
+    pub manage_gitmoot: bool,
 }
 
 impl Default for AgentMessagesConfig {
     fn default() -> Self {
-        Self { enabled: true }
+        Self {
+            enabled: true,
+            manage_gitmoot: true,
+        }
     }
 }
 

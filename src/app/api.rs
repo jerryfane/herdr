@@ -116,8 +116,8 @@ impl App {
                 // Only the saved snapshot changes; nothing on screen does.
                 false
             }
-            AppEvent::OmpsLackAddOn { terminal_ids } => {
-                self.omps_lack_add_on(terminal_ids, std::time::Instant::now());
+            AppEvent::OmpAddOnInstalled => {
+                self.omp_add_on_installed(std::time::Instant::now());
                 false
             }
             AppEvent::OmpReloadEnded {
@@ -560,8 +560,8 @@ impl App {
             return Vec::new();
         }
 
-        if let AppEvent::OmpsLackAddOn { terminal_ids } = ev {
-            self.omps_lack_add_on(terminal_ids, std::time::Instant::now());
+        if matches!(ev, AppEvent::OmpAddOnInstalled) {
+            self.omp_add_on_installed(std::time::Instant::now());
             return Vec::new();
         }
 

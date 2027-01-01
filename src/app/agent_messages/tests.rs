@@ -34,10 +34,7 @@ case "$*" in
   cat > "$here/list"
   if [ -p "$here/gate" ]; then read -r _ < "$here/gate"; rm "$here/gate"; fi
   if [ -e "$here/full" ]; then echo "disk full" >&2; exit 1; fi
-  if [ -e "$here/unregistered" ]; then
-    echo '{"v":1,"mailboxes":[{"id":"term_a","waiting":0,"inbox":"unregistered"}]}'; exit
-  fi
-  echo '{"v":1,"mailboxes":[{"id":"term_a","waiting":2},{"id":"term_b","waiting":0}]}'
+  echo '{"v":1,"mailboxes":[{"id":"term_a","waiting":2,"inbox":"unregistered"},{"id":"term_b","waiting":0}]}'
   echo answered >> "$here/calls" ;;
 *) exit 9 ;;
 esac
@@ -86,11 +83,15 @@ impl Fake {
     }
 
     fn worker(&self, pace: Pace) -> Running {
+        self.worker_that(true, pace)
+    }
+
+    fn worker_that(&self, manage: bool, pace: Pace) -> Running {
         let dir = self.0.clone();
         let omp = self.0.join("omp");
         let (orders, inbox) = channel();
         let (report, statuses) = channel();
-        let (late, late_omps) = channel();
+        let (new, new_add_ons) = channel();
         let waiting = Waiting::default();
         let worker = Worker::new(
             move || first_program("gitmoot", [dir.clone()].into_iter()),
@@ -98,8 +99,8 @@ impl Fake {
             move |status| {
                 let _ = report.send(status);
             },
-            move |ids| {
-                let _ = late.send(ids);
+            move || {
+                let _ = new.send(());
             },
             pace,
             Server {
@@ -110,11 +111,12 @@ impl Fake {
             waiting.clone(),
         );
         std::thread::spawn(move || worker.run(inbox));
+        orders.send(Order::Manage(manage)).unwrap();
         orders.send(Order::Enabled(true)).unwrap();
         Running {
             orders,
             statuses,
-            late_omps,
+            new_add_ons,
             waiting,
         }
     }
@@ -130,7 +132,7 @@ fn install(dir: &Path) {
 struct Running {
     orders: Sender<Order>,
     statuses: Receiver<AgentMessagesStatus>,
-    late_omps: Receiver<Option<Vec<String>>>,
+    new_add_ons: Receiver<()>,
     waiting: Waiting,
 }
 
@@ -429,36 +431,36 @@ fn only_the_first_add_on_is_news_for_the_omps_that_run() {
     let running = fake.worker(patient());
     running.wait_for(AgentMessagesState::On);
     running.list_kind("builder", "omp");
-    assert_eq!(running.late_omps.recv_timeout(DEADLINE).unwrap(), None);
+    running.new_add_ons.recv_timeout(DEADLINE).unwrap();
 
     std::fs::remove_file(fake.0.join("calls")).unwrap();
     fake.set("omp");
     let again = fake.worker(quick());
     again.wait_for(AgentMessagesState::On);
     assert_eq!(fake.calls("plugin install omp"), 1);
-    assert!(again.late_omps.try_recv().is_err());
+    assert!(again.new_add_ons.try_recv().is_err());
 }
 
 #[test]
-fn an_omp_that_stays_without_the_add_on_is_late() {
-    let fake = Fake::installed("unregistered");
+fn a_gitmoot_someone_else_looks_after_is_used_but_never_changed() {
+    let fake = Fake::installed("unmanaged");
     fake.set("omp");
-    fake.set("add-on.ts");
-    fake.set("unregistered");
-    let running = fake.worker(quick());
+    let running = fake.worker_that(false, quick());
     running.list_kind("builder", "omp");
-    let late = running.late_omps.recv_timeout(DEADLINE).unwrap();
-    assert_eq!(late, Some(vec!["term_a".to_owned()]));
-    // Once is not enough: an omp that starts is without it for a moment.
-    assert!(fake.calls("mailbox sync") > 1);
+    running.wait_for(AgentMessagesState::Failing);
 
-    // Nothing more is asked once all have it.
-    std::fs::remove_file(fake.0.join("unregistered")).unwrap();
+    fake.set("daemon");
+    running.wait_for(AgentMessagesState::On);
     fake.wait_for_calls("answered", 1);
-    let asked = fake.calls("mailbox sync");
-    let looks = fake.calls("daemon status");
-    fake.wait_for_calls("daemon status", looks + 2);
-    assert_eq!(fake.calls("mailbox sync"), asked);
+
+    // Its owner replaces it: herdr waits until it is back.
+    std::fs::remove_file(fake.0.join("daemon")).unwrap();
+    install(&fake.0);
+    running.wait_for(AgentMessagesState::Failing);
+    fake.set("daemon");
+    running.wait_for(AgentMessagesState::On);
+    assert_eq!(fake.calls("daemon start"), 0);
+    assert_eq!(fake.calls("plugin"), 0);
 }
 
 struct EnvRestore(Vec<(&'static str, Option<std::ffi::OsString>)>);

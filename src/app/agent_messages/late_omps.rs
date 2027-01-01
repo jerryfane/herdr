@@ -100,18 +100,13 @@ impl App {
 }
 
 impl App {
-    /// `ids` lack gitmoot's add-on; `None` when it was just installed for the
-    /// first time, so that every omp that runs does.
-    pub(crate) fn omps_lack_add_on(&mut self, ids: Option<Vec<String>>, now: Instant) {
+    /// gitmoot's add-on was installed for the first time, so every omp that
+    /// runs lacks it.
+    pub(crate) fn omp_add_on_installed(&mut self, now: Instant) {
         let late = &mut self.agent_messages.late_omps;
-        if ids.is_none() {
-            late.appear_until = Some(now + START_TIME);
-        }
+        late.appear_until = Some(now + START_TIME);
         for terminal in self.state.terminals.values().filter(|it| runs_omp(it)) {
-            let id = terminal.id.as_str();
-            if ids.as_ref().is_none_or(|ids| ids.iter().any(|it| it == id)) {
-                late.add(terminal, now);
-            }
+            late.add(terminal, now);
         }
     }
 

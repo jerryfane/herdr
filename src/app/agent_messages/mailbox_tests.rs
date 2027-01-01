@@ -652,7 +652,7 @@ async fn without_agent_messages_the_api_names_no_mailbox() {
 
 #[tokio::test]
 async fn an_omp_that_started_before_the_add_on_reads_it_once_while_it_waits() {
-    use crate::events::AppEvent::{OmpReloadEnded, OmpsLackAddOn};
+    use crate::events::AppEvent::{OmpAddOnInstalled, OmpReloadEnded};
     let mut herdr = Herdr::with_agents(6);
     let ended = |herdr: &mut Herdr, terminal_id: String, try_again: bool| {
         herdr.app.handle_internal_event(OmpReloadEnded {
@@ -671,9 +671,7 @@ async fn an_omp_that_started_before_the_add_on_reads_it_once_while_it_waits() {
 
     // One at a time. The one that works, the one that asks and the one that is
     // no omp are left alone.
-    herdr
-        .app
-        .handle_internal_event(OmpsLackAddOn { terminal_ids: None });
+    herdr.app.handle_internal_event(OmpAddOnInstalled);
     assert_eq!(herdr.reloads(soon()).as_ref(), Some(&ids[0]));
     assert_eq!(herdr.reloads(soon()), None);
     ended(&mut herdr, ids[0].clone(), false);
@@ -698,22 +696,8 @@ async fn an_omp_that_started_before_the_add_on_reads_it_once_while_it_waits() {
     assert_eq!(herdr.reloads(soon()).as_ref(), Some(&ids[4]));
     ended(&mut herdr, ids[4].clone(), false);
 
-    // It is told once, also when gitmoot goes on saying that it lacks the
-    // add-on, as it does of an omp that is too old. A new run is told again.
-    let lacks = |herdr: &mut Herdr| {
-        herdr.app.handle_internal_event(OmpsLackAddOn {
-            terminal_ids: Some(vec![ids[0].clone(), ids[5].clone()]),
-        });
-    };
-    lacks(&mut herdr);
-    assert_eq!(herdr.reloads(soon()), None);
-    herdr.app.agent_messages.late_omps.end_start_time();
-    herdr.terminal(&ids[0]).agent_incarnation += 1;
-    lacks(&mut herdr);
-    assert_eq!(herdr.reloads(soon()).as_ref(), Some(&ids[0]));
-    ended(&mut herdr, ids[0].clone(), false);
-
     // Another run has read the add-on when it started.
+    herdr.app.agent_messages.late_omps.end_start_time();
     herdr.runs_omp(3, OMP_INPUT);
     herdr.terminal(&ids[3]).agent_incarnation += 1;
     assert_eq!(

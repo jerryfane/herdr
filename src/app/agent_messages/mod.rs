@@ -112,6 +112,7 @@ impl Waiting {
 #[derive(Default)]
 pub(crate) struct AgentMessages {
     enabled: bool,
+    manage_gitmoot: bool,
     /// The worker, once it was needed.
     orders: Option<Sender<Order>>,
     /// The setting still has to reach the worker.
@@ -137,6 +138,7 @@ impl AgentMessages {
     pub(crate) fn configure(&mut self, config: &crate::config::AgentMessagesConfig) {
         // gitmoot has no daemon on Windows yet.
         self.enabled = config.enabled && !cfg!(windows);
+        self.manage_gitmoot = config.manage_gitmoot;
         self.unsaid = true;
     }
 
@@ -173,9 +175,8 @@ impl AgentMessages {
                 worker::find_program,
                 worker::has_omp,
                 worker_status,
-                move |terminal_ids| {
-                    let late = AppEvent::OmpsLackAddOn { terminal_ids };
-                    if events.blocking_send(late).is_err() {
+                move || {
+                    if events.blocking_send(AppEvent::OmpAddOnInstalled).is_err() {
                         tracing::debug!("app event channel closed before omp got its add-on");
                     }
                 },
@@ -197,6 +198,7 @@ impl AgentMessages {
         }
         match &self.orders {
             Some(orders) => {
+                let _ = orders.send(Order::Manage(self.manage_gitmoot));
                 let _ = orders.send(Order::Enabled(self.enabled));
             }
             None => set_status(AgentMessagesStatus {

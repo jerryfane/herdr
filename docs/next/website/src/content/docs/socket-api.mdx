@@ -776,6 +776,10 @@ once, as soon as the agent is idle and its input line is empty. That loads the
 add-on and keeps the conversation. An omp before 19.8.15 loads it only after
 `/restart`.
 
+Where something else looks after gitmoot, set `manage_gitmoot = false` under
+`[agent_messages]`. Herdr then neither installs the add-on nor starts the
+daemon, and messages work whenever that gitmoot runs.
+
 `pane.stream` keeps up with a slow reader instead of ending under a burst of
 terminal output. Servers that do this report `capabilities.pane_stream_resync:
 true` from `ping`:

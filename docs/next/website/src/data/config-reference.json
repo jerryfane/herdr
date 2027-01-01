@@ -1783,6 +1783,12 @@
           "type": "boolean",
           "default": "true",
           "description": "Let the agents on this computer write to each other through gitmoot. Herdr looks for the `gitmoot` program (`HERDR_GITMOOT_BIN`, next to the herdr program, on `PATH`, then `~/.local/bin`) and starts its daemon when none runs; a daemon that already runs is never stopped or changed. Without gitmoot nothing else changes. While off, an update does not bring gitmoot along. `herdr status` shows whether messages work. Always off on Windows. Applies on `herdr server reload-config`."
+        },
+        {
+          "key": "agent_messages.manage_gitmoot",
+          "type": "boolean",
+          "default": "true",
+          "description": "Let Herdr install gitmoot's add-on for omp and start the gitmoot daemon when none runs. Turn it off where something else looks after gitmoot: Herdr then only uses a gitmoot that runs, and waits while it is down. Applies on `herdr server reload-config`."
         }
       ]
     },
