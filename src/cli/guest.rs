@@ -3,19 +3,22 @@ use crate::api::schema::{
     GuestRevokeParams, GuestUpdateParams, Method, Request,
 };
 
-const HELP: &str = "Usage:
-  herdr guest invite <agent> --name <name> [--owner-name NAME] [--machine-label LABEL] [--ttl SECS] [--share-gram] [--share-sites] [--machine ALIAS]
-  herdr guest invite --folder <id-or-name> --name <name> [--owner-name NAME] [--machine-label LABEL] [--ttl SECS] [--share-gram] [--share-sites] [--machine ALIAS]
-  herdr guest list [--machine ALIAS]
-  herdr guest share-gram <guest-id> on|off [--machine ALIAS]
-  herdr guest relabel <label> [--guest ID | --invite ID] [--machine ALIAS]
-  herdr guest revoke <guest-or-invite-id> [--machine ALIAS]
-  herdr guest revoke --person <person> [--machine ALIAS]
-  herdr guest remove-device <guest-id> <fingerprint> [--machine ALIAS]
-  herdr guest log [<guest-id>] [--limit N] [--machine ALIAS]
+fn help_text() -> String {
+    let cli = crate::brand::cli_name();
+    format!(
+        "Usage:
+  {cli} guest invite <agent> --name <name> [--owner-name NAME] [--machine-label LABEL] [--ttl SECS] [--share-gram] [--share-sites] [--machine ALIAS]
+  {cli} guest invite --folder <id-or-name> --name <name> [--owner-name NAME] [--machine-label LABEL] [--ttl SECS] [--share-gram] [--share-sites] [--machine ALIAS]
+  {cli} guest list [--machine ALIAS]
+  {cli} guest share-gram <guest-id> on|off [--machine ALIAS]
+  {cli} guest relabel <label> [--guest ID | --invite ID] [--machine ALIAS]
+  {cli} guest revoke <guest-or-invite-id> [--machine ALIAS]
+  {cli} guest revoke --person <person> [--machine ALIAS]
+  {cli} guest remove-device <guest-id> <fingerprint> [--machine ALIAS]
+  {cli} guest log [<guest-id>] [--limit N] [--machine ALIAS]
 
 Share one named, running agent — or dynamically share an owner folder
-(--folder) — with one outside person through the HerdrUp guest relay. For a
+(--folder) — with one outside person through the herdrup guest relay. For a
 folder share, live folder membership decides which agents the guest may use:
 adding an agent grants access automatically and removing one or deleting the
 folder revokes it immediately. The guest can prompt shared agents (labeled
@@ -23,13 +26,15 @@ folder revokes it immediately. The guest can prompt shared agents (labeled
 terminal or reach any unshared pane. With --share-gram (or share-gram on later)
 the guest also sees every Gram shared agents send from the moment the guest
 accepted, with their files. Invites work once and expire after 24 hours by
-default. A guest may bind the share to their HerdrUp account to use it from
+default. A guest may bind the share to their herdrup account to use it from
 each of their devices ([guest] accounts): revoke --person (the person from
 guest list) revokes all of a person's shares at once, and remove-device drops
 one of their devices. relabel renames this machine for every existing guest and
 pending invite (or the one given); guests see the new label when they next
 connect, and a pending invite keeps showing the old name until it is accepted.
---machine runs the command on that saved SSH machine.";
+--machine runs the command on that saved SSH machine."
+    )
+}
 
 /// Options that take no value.
 const FLAGS: &[&str] = &["share-gram", "share-sites"];
@@ -44,7 +49,7 @@ pub(super) fn run_guest_command(args: &[String]) -> std::io::Result<i32> {
         Some("remove-device") => remove_device(&args[1..]),
         Some("log") => log(&args[1..]),
         Some("help" | "--help" | "-h") => {
-            println!("{HELP}");
+            println!("{}", help_text());
             return Ok(0);
         }
         _ => Err(String::new()),
@@ -55,7 +60,7 @@ pub(super) fn run_guest_command(args: &[String]) -> std::io::Result<i32> {
             if !message.is_empty() {
                 eprintln!("{message}");
             }
-            eprintln!("{HELP}");
+            eprintln!("{}", help_text());
             Ok(2)
         }
     }
@@ -346,7 +351,7 @@ fn default_machine_label() -> String {
             }
         }
     }
-    std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Herdr".into())
+    std::env::var("COMPUTERNAME").unwrap_or_else(|_| crate::brand::PRODUCT_NAME.into())
 }
 
 #[cfg(test)]

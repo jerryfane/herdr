@@ -1479,7 +1479,7 @@ fn prepare_discovered_remote_herdr(
 
     if !remote_binary_supports_endpoint_requirement(ssh, &remote_herdr, require_surface_interest)? {
         return Err(io::Error::other(format!(
-            "installed remote herdr at {}, but it does not support saved SSH endpoint federation",
+            "installed remote herdrup at {}, but it does not support saved SSH endpoint federation",
             remote_herdr.executable.display()
         )));
     }
@@ -1506,8 +1506,9 @@ pub(super) fn find_installed_remote_herdr(ssh: &RemoteSsh) -> io::Result<RemoteH
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         format!(
-            "matching Herdr is not ready on {}; run `herdr --remote {}` interactively to install or update it",
+            "matching herdrup is not ready on {}; run `{} --remote {}` interactively to install or update it",
             ssh.target(),
+            crate::brand::cli_name(),
             ssh.target()
         ),
     ))
@@ -1572,7 +1573,7 @@ fn prepare_windows_remote_herdr(
     let remote_herdr = install_result?;
     if !remote_binary_supports_endpoint_requirement(ssh, &remote_herdr, require_surface_interest)? {
         return Err(io::Error::other(format!(
-            "installed remote herdr at {}, but it does not support the required remote hosting capabilities",
+            "installed remote herdrup at {}, but it does not support the required remote hosting capabilities",
             remote_herdr.executable.display()
         )));
     }
@@ -2172,7 +2173,7 @@ fn confirm_remote_install_with_running_server(
             if answer != "y" && answer != "yes" {
                 return Err(io::Error::new(
                     io::ErrorKind::Interrupted,
-                    "remote herdr install cancelled",
+                    "remote herdrup install cancelled",
                 ));
             }
             return Ok(false);
@@ -2216,7 +2217,7 @@ fn confirm_remote_install_with_running_server(
             RemoteInstallRunningServerPlan::LiveHandoff => return Ok(false),
             RemoteInstallRunningServerPlan::StopRequired(_) => {
                 return Err(io::Error::other(format!(
-                    "remote herdr server on {target} is running v{}; run from an interactive terminal to approve stopping it for the update",
+                    "remote herdrup server on {target} is running v{}; run from an interactive terminal to approve stopping it for the update",
                     version_label(version.as_deref())
                 )));
             }
@@ -2225,7 +2226,7 @@ fn confirm_remote_install_with_running_server(
     }
 
     if plan == RemoteInstallRunningServerPlan::LiveHandoff {
-        eprintln!("remote herdr server on {target} is currently running:");
+        eprintln!("remote herdrup server on {target} is currently running:");
         eprintln!("  server: v{}", version_label(version.as_deref()));
         eprintln!(
             "Herdr will install {} and hand off live pane processes to the prepared server.",
@@ -2234,7 +2235,7 @@ fn confirm_remote_install_with_running_server(
         return Ok(false);
     }
 
-    eprintln!("remote herdr server on {target} is currently running:");
+    eprintln!("remote herdrup server on {target} is currently running:");
     eprintln!("  server: v{}", version_label(version.as_deref()));
     eprintln!(
         "To complete the remote update, Herdr must stop the running remote server after installing."
@@ -2253,7 +2254,7 @@ fn confirm_remote_install_with_running_server(
     if answer != "y" && answer != "yes" {
         return Err(io::Error::new(
             io::ErrorKind::Interrupted,
-            "remote herdr install cancelled",
+            "remote herdrup install cancelled",
         ));
     }
 
@@ -2439,19 +2440,19 @@ fn confirm_remote_server_stop(
     if !io::stdin().is_terminal() {
         if required_upgrade {
             return Err(io::Error::other(format!(
-                "remote herdr server on {target} needs one final update before this client can attach; run from an interactive terminal to approve updating it"
+                "remote herdrup server on {target} needs one final update before this client can attach; run from an interactive terminal to approve updating it"
             )));
         }
 
         eprintln!(
-            "remote herdr server on {target} is still running v{}; it will use {} after it restarts.",
+            "remote herdrup server on {target} is still running v{}; it will use {} after it restarts.",
             version_label(version),
             current_version()
         );
         return Ok(false);
     }
 
-    eprintln!("remote herdr server on {target} is currently running:");
+    eprintln!("remote herdrup server on {target} is currently running:");
     eprintln!("  server: v{}", version_label(version));
     eprintln!("  prepared binary: {}", current_version());
     eprintln!();
@@ -2472,7 +2473,7 @@ fn confirm_remote_server_stop(
         }
         RemoteServerRestartReason::DaemonDetach => {
             eprintln!(
-                "the remote server was started by a herdr build that may not survive SSH connection loss. restart it so network drops disconnect only this client."
+                "the remote server was started by a herdrup build that may not survive SSH connection loss. restart it so network drops disconnect only this client."
             );
         }
     }
@@ -2492,7 +2493,7 @@ fn confirm_remote_server_stop(
     if required_upgrade {
         return Err(io::Error::new(
             io::ErrorKind::Interrupted,
-            "remote herdr server stop cancelled",
+            "remote herdrup server stop cancelled",
         ));
     }
 
@@ -2501,15 +2502,15 @@ fn confirm_remote_server_stop(
 
 fn live_handoff_remote_server(ssh: &RemoteSsh, remote_herdr: &RemoteHerdr) -> io::Result<()> {
     let status = remote_client_status(ssh, remote_herdr)?.ok_or_else(|| {
-        io::Error::other("could not inspect the prepared remote herdr binary before live handoff")
+        io::Error::other("could not inspect the prepared remote herdrup binary before live handoff")
     })?;
     let protocol = status.protocol.ok_or_else(|| {
-        io::Error::other("prepared remote herdr did not report its private protocol")
+        io::Error::other("prepared remote herdrup did not report its private protocol")
     })?;
     let version = status
         .version
         .filter(|version| !version.is_empty())
-        .ok_or_else(|| io::Error::other("prepared remote herdr did not report its version"))?;
+        .ok_or_else(|| io::Error::other("prepared remote herdrup did not report its version"))?;
     let command =
         remote_herdr
             .executable
@@ -2520,7 +2521,7 @@ fn live_handoff_remote_server(ssh: &RemoteSsh, remote_herdr: &RemoteHerdr) -> io
     }
 
     eprintln!(
-        "handed off the remote herdr server on {}; reconnecting to the prepared server.",
+        "handed off the remote herdrup server on {}; reconnecting to the prepared server.",
         ssh.target()
     );
     Ok(())
@@ -2537,7 +2538,7 @@ fn stop_remote_server(ssh: &RemoteSsh, remote_herdr: &RemoteHerdr) -> io::Result
 
     wait_for_remote_server_shutdown(ssh, remote_herdr)?;
     eprintln!(
-        "stopped the remote herdr server on {}; it will restart when the remote client bridge attaches.",
+        "stopped the remote herdrup server on {}; it will restart when the remote client bridge attaches.",
         ssh.target()
     );
     Ok(())
@@ -2553,7 +2554,7 @@ fn wait_for_remote_server_shutdown(ssh: &RemoteSsh, remote_herdr: &RemoteHerdr) 
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 format!(
-                    "shutdown was requested, but the old remote herdr server on {target} is still responding after {} seconds",
+                    "shutdown was requested, but the old remote herdrup server on {target} is still responding after {} seconds",
                     REMOTE_SERVER_SHUTDOWN_CONFIRM_TIMEOUT.as_secs(),
                     target = ssh.target()
                 ),
@@ -2576,7 +2577,8 @@ fn warn_if_remote_bin_not_on_path(ssh: &RemoteSsh) -> io::Result<()> {
     }
 
     eprintln!(
-        "herdr: installed remote binary to ~/.local/bin/herdr, but the remote shell does not resolve `herdr` to that path"
+        "{}: installed remote binary to ~/.local/bin/herdr, but the remote shell does not resolve `herdr` to that path",
+        crate::brand::cli_name()
     );
     Ok(())
 }
@@ -2644,15 +2646,16 @@ fn download_verified_asset(asset: &ReleaseAsset, path: &Path) -> io::Result<()> 
 fn remote_release_asset(asset_key: &str) -> io::Result<ReleaseAsset> {
     if !crate::build_info::is_preview() {
         return Err(io::Error::other(format!(
-            "HerdrUp publishes no stable release of herdr {} for {asset_key}, and upstream's would replace HerdrUp on the remote; set {REMOTE_BINARY_ENV_VAR} to a HerdrUp binary for {asset_key}, or install HerdrUp on the remote with `{}`",
+            "herdrup publishes no stable release of herdrup {} for {asset_key}, and upstream's would replace herdrup on the remote; set {REMOTE_BINARY_ENV_VAR} to a herdrup binary for {asset_key}, or install herdrup on the remote with `{}`",
             current_version(),
             crate::update::FORK_INSTALL_COMMAND
         )));
     }
     crate::update::verify::remote_seed_asset(asset_key, CURRENT_PROTOCOL).map_err(|err| {
         io::Error::other(format!(
-            "can't install this build's {asset_key} binary on the remote: {err}; run `herdr update` locally, set {REMOTE_BINARY_ENV_VAR} to a HerdrUp binary for {asset_key}, or install HerdrUp on the remote with `{}`",
-            crate::update::FORK_INSTALL_COMMAND
+            "can't install this build's {asset_key} binary on the remote: {err}; run `{cli} update` locally, set {REMOTE_BINARY_ENV_VAR} to a herdrup binary for {asset_key}, or install herdrup on the remote with `{}`",
+            crate::update::FORK_INSTALL_COMMAND,
+            cli = crate::brand::cli_name()
         ))
     })
 }
@@ -2705,14 +2708,14 @@ fn confirm_remote_install(
 ) -> io::Result<()> {
     if !io::stdin().is_terminal() {
         return Err(io::Error::other(format!(
-            "matching remote herdr {} is not installed at {}; run from an interactive terminal to approve installation",
+            "matching remote herdrup {} is not installed at {}; run from an interactive terminal to approve installation",
             current_version(),
             remote_herdr.executable.display()
         )));
     }
 
     eprintln!(
-        "matching herdr {} is not installed on {target} for {}.",
+        "matching herdrup {} is not installed on {target} for {}.",
         current_version(),
         remote_herdr.platform.asset_key()
     );
@@ -2726,7 +2729,7 @@ fn confirm_remote_install(
     if !read_remote_confirmation(&mut io::stdin().lock(), true)? {
         return Err(io::Error::new(
             io::ErrorKind::Interrupted,
-            "remote herdr installation cancelled",
+            "remote herdrup installation cancelled",
         ));
     }
 
@@ -2988,7 +2991,7 @@ impl SshStdioBridge {
                                 if noninteractive {
                                     tracing::warn!(error = %err, "saved SSH endpoint bridge failed");
                                 } else {
-                                    eprintln!("herdr: remote bridge failed: {err}");
+                                    eprintln!("{}: remote bridge failed: {err}", crate::brand::cli_name());
                                 }
                             }
                         }));
@@ -3001,7 +3004,10 @@ impl SshStdioBridge {
                         if noninteractive {
                             tracing::warn!(error = %err, "saved SSH endpoint listener failed");
                         } else {
-                            eprintln!("herdr: remote bridge listener failed: {err}");
+                            eprintln!(
+                                "{}: remote bridge listener failed: {err}",
+                                crate::brand::cli_name()
+                            );
                         }
                         break;
                     }

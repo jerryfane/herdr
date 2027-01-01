@@ -76,7 +76,7 @@ pub(crate) fn run_remote_api_bridge(args: &[String]) -> std::io::Result<()> {
                 std::io::Error::new(
                     error.kind(),
                     format!(
-                        "failed to connect to remote Herdr API socket {}: {error}",
+                        "failed to connect to remote herdrup API socket {}: {error}",
                         path.display()
                     ),
                 )
@@ -89,7 +89,10 @@ pub(crate) fn run_remote_api_bridge(args: &[String]) -> std::io::Result<()> {
         }
         _ => Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            "usage: herdr remote-api-bridge [--check]",
+            format!(
+                "usage: {} remote-api-bridge [--check]",
+                crate::brand::cli_name()
+            ),
         )),
     }
 }
@@ -111,7 +114,8 @@ pub(crate) fn print_remote_error_hint(err: &std::io::Error, target: &str) {
             ssh_check_command(target)
         );
         eprintln!(
-            "hint: if your SSH key has a passphrase, load it into ssh-agent with `ssh-add` before running `herdr --remote`."
+            "hint: if your SSH key has a passphrase, load it into ssh-agent with `ssh-add` before running `{} --remote`.",
+        crate::brand::cli_name()
         );
     }
 }

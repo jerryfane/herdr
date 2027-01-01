@@ -18,8 +18,12 @@ pub(crate) fn command() -> clap::Command {
 }
 
 const PLUGIN_BUILD_OUTPUT_MAX_BYTES: usize = 64 * 1024;
-const PLUGIN_INSTALL_USAGE: &str =
-    "usage: herdr plugin install [--ref REF] [--yes|-y] <owner>/<repo>[/subdir...]";
+fn plugin_install_usage() -> String {
+    format!(
+        "usage: {} plugin install [--ref REF] [--yes|-y] <owner>/<repo>[/subdir...]",
+        crate::brand::cli_name()
+    )
+}
 
 pub(super) fn run_plugin_command(args: &[String]) -> std::io::Result<i32> {
     match args.first().map(String::as_str) {
@@ -30,7 +34,7 @@ pub(super) fn run_plugin_command(args: &[String]) -> std::io::Result<i32> {
         _ => {}
     }
     let (method, json) = match projection::parse(
-        command().bin_name("herdr plugin"),
+        command().bin_name(format!("{} plugin", crate::brand::cli_name())),
         args,
         bindings::from_matches,
     ) {
@@ -63,11 +67,17 @@ fn plugin_link(params: PluginLinkParams) -> std::io::Result<i32> {
 
 fn plugin_config_dir_command(args: &[String]) -> std::io::Result<i32> {
     let Some(plugin_id) = args.first() else {
-        eprintln!("usage: herdr plugin config-dir <plugin_id>");
+        eprintln!(
+            "usage: {} plugin config-dir <plugin_id>",
+            crate::brand::cli_name()
+        );
         return Ok(2);
     };
     if args.len() != 1 {
-        eprintln!("usage: herdr plugin config-dir <plugin_id>");
+        eprintln!(
+            "usage: {} plugin config-dir <plugin_id>",
+            crate::brand::cli_name()
+        );
         return Ok(2);
     }
     let path = crate::plugin_paths::plugin_config_dir(plugin_id);
@@ -123,7 +133,7 @@ fn parse_plugin_install_args(args: &[String]) -> Result<PluginInstallArgs, Strin
             }
         }
     }
-    let source = GithubPluginSource::parse(source_arg.ok_or(PLUGIN_INSTALL_USAGE)?)?;
+    let source = GithubPluginSource::parse(source_arg.ok_or_else(plugin_install_usage)?)?;
     Ok(PluginInstallArgs {
         source,
         requested_ref,
@@ -388,11 +398,17 @@ fn install_github_plugin(
 
 fn plugin_uninstall(args: &[String]) -> std::io::Result<i32> {
     let Some(target) = args.first() else {
-        eprintln!("usage: herdr plugin uninstall <plugin_id|owner/repo[/subdir...]>");
+        eprintln!(
+            "usage: {} plugin uninstall <plugin_id|owner/repo[/subdir...]>",
+            crate::brand::cli_name()
+        );
         return Ok(2);
     };
     if args.len() != 1 {
-        eprintln!("usage: herdr plugin uninstall <plugin_id|owner/repo[/subdir...]>");
+        eprintln!(
+            "usage: {} plugin uninstall <plugin_id|owner/repo[/subdir...]>",
+            crate::brand::cli_name()
+        );
         return Ok(2);
     }
 
@@ -490,7 +506,7 @@ impl GithubPluginSource {
         }
         let parts = value.split('/').collect::<Vec<_>>();
         if parts.len() < 2 {
-            return Err(PLUGIN_INSTALL_USAGE.into());
+            return Err(plugin_install_usage());
         }
         let owner = parts[0];
         let repo = parts[1];
@@ -1472,15 +1488,24 @@ mod tests {
     #[test]
     fn plugin_install_args_reject_invalid_syntax() {
         for (args, expected_error) in [
-            (vec![], PLUGIN_INSTALL_USAGE),
-            (vec!["--yes"], PLUGIN_INSTALL_USAGE),
+            (
+                vec![],
+                "usage: herdr plugin install [--ref REF] [--yes|-y] <owner>/<repo>[/subdir...]",
+            ),
+            (
+                vec!["--yes"],
+                "usage: herdr plugin install [--ref REF] [--yes|-y] <owner>/<repo>[/subdir...]",
+            ),
             (vec!["owner/repo", "--ref"], "missing value for --ref"),
             (vec!["--unknown", "owner/repo"], "unknown option: --unknown"),
             (
                 vec!["owner/repo", "extra/repo"],
                 "unknown option: extra/repo",
             ),
-            (vec!["owner"], PLUGIN_INSTALL_USAGE),
+            (
+                vec!["owner"],
+                "usage: herdr plugin install [--ref REF] [--yes|-y] <owner>/<repo>[/subdir...]",
+            ),
         ] {
             let args = args.into_iter().map(String::from).collect::<Vec<_>>();
             assert_eq!(

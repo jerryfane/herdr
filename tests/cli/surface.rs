@@ -441,7 +441,7 @@ fn api_schema_default_output_is_a_short_summary() {
 
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("Herdr API schema"), "stdout: {stdout}");
+    assert!(stdout.contains("herdrup API schema"), "stdout: {stdout}");
     assert!(
         stdout.contains("Use `herdr api schema --json`"),
         "stdout: {stdout}"
@@ -566,7 +566,7 @@ fn explicit_client_command_respects_nested_guard() {
     assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("nested herdr is disabled by default"),
+        stderr.contains("nested herdrup is disabled by default"),
         "client should fail at the nested guard before connecting: {stderr}"
     );
 }
@@ -586,7 +586,104 @@ fn removed_show_changelog_flag_fails_before_nested_guard() {
         "stderr: {stderr}"
     );
     assert!(
-        !stderr.contains("nested herdr"),
+        !stderr.contains("nested herdrup"),
         "unknown flag should be rejected before nested guard: {stderr}"
     );
+}
+
+#[test]
+fn brand_name_follows_invocation_as_herdr_and_herdrup() {
+    let base = unique_test_dir();
+    fs::create_dir_all(&base).unwrap();
+
+    let herdr_bin = std::path::Path::new(env!("CARGO_BIN_EXE_herdr"));
+    let link_name = if cfg!(windows) {
+        "herdrup.exe"
+    } else {
+        "herdrup"
+    };
+    let herdrup_link = base.join(link_name);
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(herdr_bin, &herdrup_link).unwrap();
+    #[cfg(windows)]
+    std::fs::hard_link(herdr_bin, &herdrup_link)
+        .or_else(|_| std::fs::copy(herdr_bin, &herdrup_link).map(|_| ()))
+        .unwrap();
+
+    let herdr_ver = Command::new(herdr_bin).arg("--version").output().unwrap();
+    let herdrup_ver = Command::new(&herdrup_link)
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(herdr_ver.status.success());
+    assert!(herdrup_ver.status.success());
+
+    let herdr_ver_out = String::from_utf8_lossy(&herdr_ver.stdout);
+    let herdrup_ver_out = String::from_utf8_lossy(&herdrup_ver.stdout);
+    let herdr_rest = herdr_ver_out
+        .trim()
+        .strip_prefix("herdr ")
+        .expect("herdr --version must start with 'herdr '");
+    let herdrup_rest = herdrup_ver_out
+        .trim()
+        .strip_prefix("herdrup ")
+        .expect("herdrup --version must start with 'herdrup '");
+    assert_eq!(herdr_rest, herdrup_rest);
+
+    let herdr_help = Command::new(herdr_bin).arg("--help").output().unwrap();
+    let herdrup_help = Command::new(&herdrup_link).arg("--help").output().unwrap();
+    assert!(herdr_help.status.success());
+    assert!(herdrup_help.status.success());
+
+    let herdr_help_out = String::from_utf8_lossy(&herdr_help.stdout);
+    let herdrup_help_out = String::from_utf8_lossy(&herdrup_help.stdout);
+
+    for help in [&herdr_help_out, &herdrup_help_out] {
+        assert!(
+            help.starts_with("herdrup — terminal workspace manager for AI coding agents"),
+            "help header must use lowercase herdrup: {help}"
+        );
+        assert!(
+            help.contains("herdrup is based on Herdr (Apache-2.0)"),
+            "help footer must credit upstream Herdr: {help}"
+        );
+    }
+
+    assert!(
+        herdr_help_out.contains("Usage: herdr [options]"),
+        "herdr --help should show herdr usage: {herdr_help_out}"
+    );
+    assert!(
+        herdr_help_out.contains("herdr --skill"),
+        "herdr --help should show herdr --skill: {herdr_help_out}"
+    );
+    assert!(
+        herdrup_help_out.contains("Usage: herdrup [options]"),
+        "herdrup --help should show herdrup usage: {herdrup_help_out}"
+    );
+    assert!(
+        herdrup_help_out.contains("herdrup --skill"),
+        "herdrup --help should show herdrup --skill: {herdrup_help_out}"
+    );
+    assert!(
+        !herdrup_help_out.contains("Usage: herdr "),
+        "herdrup --help must not show herdr usage: {herdrup_help_out}"
+    );
+
+    let herdrup_agent_help = Command::new(&herdrup_link)
+        .args(["agent", "--help"])
+        .output()
+        .unwrap();
+    assert!(herdrup_agent_help.status.success());
+    let herdrup_agent_out = String::from_utf8_lossy(&herdrup_agent_help.stdout);
+    assert!(
+        herdrup_agent_out.contains("herdrup agent"),
+        "subcommand help should follow herdrup argv[0]: {herdrup_agent_out}"
+    );
+    assert!(
+        herdrup_agent_out.contains("herdrup --skill"),
+        "subcommand footer should follow herdrup argv[0]: {herdrup_agent_out}"
+    );
+
+    cleanup_test_base(&base);
 }

@@ -610,7 +610,7 @@ impl App {
             if kind == HarnessKind::Omp && omp_named_profile_is_active() {
                 return Err(ErrorBody {
                     code: "omp_profile_unsupported".into(),
-                    message: "OMP named profiles are not supported by agent session transfer yet; use the default profile or a Herdr OMP account".into(),
+                    message: "OMP named profiles are not supported by agent session transfer yet; use the default profile or a herdrup OMP account".into(),
                 });
             }
             let config_home =

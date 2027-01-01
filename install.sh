@@ -4,13 +4,18 @@
 # herdr.dev/install.sh installs upstream Herdr, which does not have this fork's
 # saved-machine coordination and federation features. This installer selects the
 # latest published preview asset, verifies its SHA-256 digest, and
-# installs only one binary under the invoking user's home directory.
+# installs it under the invoking user's home directory. When the manifest names
+# a Gitmoot version, that one is installed beside it, unless the user has his own.
+# When it names an omp version and there is no omp yet, omp's own installer
+# brings it (HERDRUP_NO_OMP=1 skips that).
 set -eu
 set -f
 umask 077
 
 DEFAULT_MANIFEST_URL="https://raw.githubusercontent.com/jerryfane/herdr/master/distribution/preview.json"
 EXPECTED_RELEASE_ROOT="https://github.com/jerryfane/herdr/releases/download"
+GITMOOT_RELEASE_ROOT="https://github.com/gitmoot/gitmoot/releases/download"
+OMP_INSTALLER_URL="https://omp.sh/install"
 
 MANIFEST_URL="${HERDR_MANIFEST_URL:-$DEFAULT_MANIFEST_URL}"
 BIN_DIR_REQUESTED="${HERDR_BIN_DIR:-$HOME/.local/bin}"
@@ -23,6 +28,10 @@ usage() {
     say ""
     say "Installs the latest herdr build for the herdrup app as ~/.local/bin/herdr and"
     say "replaces the herdr that is already there. It takes no arguments except --help."
+    say "It also adds the name herdrup for it and, when the build comes with one, the"
+    say "matching Gitmoot. A gitmoot you installed yourself is never replaced."
+    say "If you have no omp (a coding agent), it runs omp's own installer, about 390 MB."
+    say "Set HERDRUP_NO_OMP=1 to leave omp out. An omp you have is never replaced."
     say ""
     say "Set HERDR_BIN_DIR to install into another directory below your home."
 }
@@ -146,6 +155,222 @@ manifest_value() {
             print value
         }
     ' "$METADATA_FILE"
+}
+
+file_sha256() {
+    case "$SHA256_TOOL" in
+        sha256sum) sha256sum < "$1" | awk '{ print $1 }' ;;
+        shasum) shasum -a 256 < "$1" | awk '{ print $1 }' ;;
+        openssl) openssl dgst -sha256 < "$1" | awk '{ print $NF }' ;;
+    esac
+}
+
+# Everything after herdr itself is installed goes through these functions.
+# src/update/companion.rs follows the same rules after an update.
+
+# 'herdrup' starts the same binary, unless something else has that name.
+link_herdrup() {
+    link_path=$BIN_DIR/herdrup
+    if [ -L "$link_path" ] || [ -e "$link_path" ]; then
+        return 0
+    fi
+    ln -s herdr "$link_path" 2>/dev/null || say "NOTE: could not add the name herdrup in $BIN_DIR."
+}
+
+# What the manifest says under companions.$1, in METADATA_FILE: nothing when it
+# has no such part.
+companion_metadata() {
+    METADATA_FILE=$RUN_DIR/$1.env
+    awk -v wanted_name="$1" -v wanted_target="$TARGET" '
+        {
+            line = $0
+            sub(/^[[:space:]]*/, "", line)
+            indent = length($0) - length(line)
+            split(line, parts, "\"")
+            key = parts[2]
+            value = parts[4]
+        }
+        indent == 2 { in_companions = (key == "companions"); in_companion = 0 }
+        indent == 4 { in_companion = (in_companions && key == wanted_name); in_assets = 0 }
+        indent == 6 { in_assets = (in_companion && key == "assets"); in_target = 0 }
+        indent == 8 { in_target = (in_assets && key == wanted_target) }
+        in_companion && indent == 6 && key == "version" { print "version=" value }
+        in_target && indent == 10 && (key == "url" || key == "sha256") { print key "=" value }
+    ' "$MANIFEST_FILE" > "$METADATA_FILE" || die "could not read its part of the manifest."
+}
+
+# Run in a subshell: whatever fails here leaves herdr installed.
+#
+# $state/gitmoot.sha256 holds the checksum of the gitmoot this installer or a
+# herdr update put in place. Only a file that still has it may be replaced.
+install_gitmoot() {
+    die() { printf 'NOTE: Gitmoot was not installed: %s\n' "$*" >&2; exit 1; }
+
+    companion_metadata gitmoot
+    [ -s "$METADATA_FILE" ] || return 0
+
+    gitmoot_version=$(manifest_value version) || die "the manifest names no version."
+    gitmoot_url=$(manifest_value url) || die "the manifest has no binary for $TARGET."
+    gitmoot_sha256=$(manifest_value sha256) || die "the manifest has no checksum for $TARGET."
+    case "$gitmoot_version" in
+        *[!A-Za-z0-9._-]*) die "the manifest contains an invalid version." ;;
+        v[0-9]*) ;;
+        *) die "the manifest contains an invalid version." ;;
+    esac
+    case "$TARGET" in
+        linux-x86_64) gitmoot_asset=gitmoot_linux_amd64 ;;
+        linux-aarch64) gitmoot_asset=gitmoot_linux_arm64 ;;
+        macos-x86_64) gitmoot_asset=gitmoot_darwin_amd64 ;;
+        macos-aarch64) gitmoot_asset=gitmoot_darwin_arm64 ;;
+    esac
+    [ "$gitmoot_url" = "$GITMOOT_RELEASE_ROOT/$gitmoot_version/$gitmoot_asset" ] || \
+        die "its URL does not resolve to gitmoot/gitmoot: $gitmoot_url"
+    case "$gitmoot_sha256" in
+        *[!0-9A-Fa-f]*) die "its checksum is not hexadecimal." ;;
+    esac
+    [ "${#gitmoot_sha256}" -eq 64 ] || die "its checksum is not a SHA-256 digest."
+    gitmoot_sha256=$(printf '%s\n' "$gitmoot_sha256" | awk '{ print tolower($0) }')
+
+    gitmoot=$BIN_DIR/gitmoot
+    state_requested=${XDG_STATE_HOME:-$HOME/.local/state}/herdr
+    marker=$state_requested/gitmoot.sha256
+    old_sha256=
+    if [ -L "$gitmoot" ] || [ -e "$gitmoot" ]; then
+        if [ -f "$gitmoot" ] && [ ! -L "$gitmoot" ] && [ -f "$marker" ] && [ ! -L "$marker" ]; then
+            old_sha256=$(file_sha256 "$gitmoot") || die "could not read $gitmoot."
+        fi
+        if [ -z "$old_sha256" ] || \
+            ! awk -v wanted="$old_sha256" '$0 == wanted { found = 1 } END { exit !found }' "$marker"; then
+            say "Using your own Gitmoot at $gitmoot; it was not changed."
+            return 0
+        fi
+        [ "$old_sha256" != "$gitmoot_sha256" ] || return 0
+    else
+        own_gitmoot=$(command -v gitmoot 2>/dev/null || :)
+        if [ -n "$own_gitmoot" ]; then
+            say "Using your own Gitmoot at $own_gitmoot; it was not changed."
+            return 0
+        fi
+    fi
+
+    prepare_home_directory "$state_requested"
+
+    gitmoot_download=$RUN_DIR/gitmoot
+    curl -q --proto '=https' --tlsv1.2 -fsSL --retry 3 --connect-timeout 10 --max-time 180 \
+        --max-filesize 104857600 \
+        "$gitmoot_url" -o "$gitmoot_download" || die "could not download $gitmoot_asset $gitmoot_version."
+    [ -s "$gitmoot_download" ] && [ ! -L "$gitmoot_download" ] || die "the download is empty or unsafe."
+    [ "$(file_sha256 "$gitmoot_download")" = "$gitmoot_sha256" ] || die "the downloaded checksum did not match."
+
+    gitmoot_temp=
+    marker_temp=
+    trap 'rm -f "$gitmoot_temp" "$marker_temp"' 0
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    gitmoot_temp=$(mktemp "$BIN_DIR/.gitmoot-install.XXXXXX") || die "could not create a staging file in $BIN_DIR."
+    marker_temp=$(mktemp "$state_requested/.gitmoot.sha256.XXXXXX") || die "could not write to $state_requested."
+    cp "$gitmoot_download" "$gitmoot_temp" || die "could not stage it in $BIN_DIR."
+    chmod 0755 "$gitmoot_temp" || die "could not make it executable."
+    # Both checksums count until the file is in place, so that a stop in between
+    # never turns our own file into one that looks like the user's.
+    printf '%s\n' "$gitmoot_sha256" $old_sha256 > "$marker_temp" || die "could not write to $state_requested."
+    mv -f "$marker_temp" "$marker" || die "could not write $marker."
+    if ! mv -f "$gitmoot_temp" "$gitmoot"; then
+        [ -n "$old_sha256" ] || rm -f "$marker"
+        die "could not activate it in $BIN_DIR."
+    fi
+    say "Installed $gitmoot $gitmoot_version"
+    [ -z "$old_sha256" ] || printf '%s\n' "$gitmoot_sha256" > "$marker" || :
+}
+
+# The last line a failed command wrote to $1.
+last_line() {
+    awk 'NF { line = $0 } END { print line }' "$1"
+}
+
+# Run in a subshell, like install_gitmoot. Only a first install brings omp: it
+# updates itself, so an omp that is there is never replaced.
+install_omp() {
+    die() { printf 'NOTE: omp was not installed: %s\n' "$*" >&2; exit 1; }
+
+    [ "${HERDRUP_NO_OMP:-}" != 1 ] || return 0
+    companion_metadata omp
+    [ -s "$METADATA_FILE" ] || return 0
+    omp_version=$(manifest_value version) || die "the manifest names no version."
+    case "$omp_version" in
+        *[!A-Za-z0-9.-]*) die "the manifest contains an invalid version." ;;
+        v[0-9]*) ;;
+        *) die "the manifest contains an invalid version." ;;
+    esac
+
+    omp_found=$(command -v omp 2>/dev/null || :)
+    for omp_path in "$BIN_DIR/omp" "$HOME/.bun/bin/omp" "$HOME/.local/bin/omp"; do
+        if [ -L "$omp_path" ] || [ -e "$omp_path" ]; then
+            omp_found=$omp_path
+        fi
+    done
+    if [ -z "$omp_found" ]; then
+        omp_log=$RUN_DIR/omp.log
+        curl -q --proto '=https' --tlsv1.2 -fsSL --retry 3 --connect-timeout 10 --max-time 30 \
+            --max-filesize 1048576 \
+            "$OMP_INSTALLER_URL" -o "$RUN_DIR/omp-install.sh" || die "could not download its installer."
+        say "Installing omp $omp_version, about 390 MB; this can take a few minutes..."
+        # It checks omp's signed release itself and writes only $BIN_DIR/omp.
+        if ! PI_INSTALL_DIR=$BIN_DIR sh "$RUN_DIR/omp-install.sh" --binary --ref "$omp_version" \
+            < /dev/null > "$omp_log" 2>&1; then
+            # Nothing was there before; do not leave an omp that cannot start.
+            rm -f "$BIN_DIR/omp"
+            die "$(last_line "$omp_log")"
+        fi
+        say "Installed $BIN_DIR/omp $omp_version"
+    fi
+    connect_omp
+}
+
+# Give omp the add-ons of herdr and Gitmoot. Both commands write one file of
+# their own in omp's extension folder; running them again changes nothing.
+connect_omp() {
+    die() { printf 'NOTE: omp was not connected: %s\n' "$*" >&2; exit 1; }
+
+    # omp makes its folder only when it first runs.
+    case "${PI_CODING_AGENT_DIR:-}" in
+        "")
+            case "${PI_CONFIG_DIR:-}" in
+                /*) omp_agent_dir=$PI_CONFIG_DIR/agent ;;
+                *) omp_agent_dir=$HOME/${PI_CONFIG_DIR:-.omp}/agent ;;
+            esac
+            ;;
+        "~" | "~/"*) omp_agent_dir=$HOME${PI_CODING_AGENT_DIR#"~"} ;;
+        *) omp_agent_dir=$PI_CODING_AGENT_DIR ;;
+    esac
+    mkdir -p "$omp_agent_dir" || die "could not create $omp_agent_dir."
+
+    add_on herdr-omp-agent-state.ts HERDR_INTEGRATION_ID=omp "$destination" integration install omp
+    gitmoot=$BIN_DIR/gitmoot
+    [ -x "$gitmoot" ] || gitmoot=$(command -v gitmoot 2>/dev/null) || return 0
+    # Gitmoot knows only this variable. herdr must not get it: there it also
+    # names Pi's folder, and herdr refuses one folder for both.
+    PI_CODING_AGENT_DIR=$omp_agent_dir
+    export PI_CODING_AGENT_DIR
+    add_on 00-gitmoot-inbox.ts GITMOOT_OMP_ADDON_VERSION= "$gitmoot" plugin install omp
+}
+
+# add_on FILE MARK COMMAND...: run COMMAND, which writes FILE, unless the user
+# has a FILE of his own there: a link, or one without the add-on's MARK.
+add_on() {
+    add_on_path=$omp_agent_dir/extensions/$1
+    add_on_mark=$2
+    shift 2
+    if [ -L "$add_on_path" ] || [ -e "$add_on_path" ]; then
+        if [ -L "$add_on_path" ] || [ ! -f "$add_on_path" ] || \
+            ! awk -v mark="$add_on_mark" 'index($0, mark) { found = 1 } END { exit !found }' "$add_on_path"; then
+            say "Kept your own $add_on_path."
+            return 0
+        fi
+    fi
+    "$@" < /dev/null > "$RUN_DIR/add-on.log" 2>&1 || \
+        printf 'NOTE: omp was not connected: %s\n' "$(last_line "$RUN_DIR/add-on.log")" >&2
 }
 
 case "$HOME" in
@@ -313,11 +538,7 @@ curl -q --proto '=https' --tlsv1.2 -fsSL --retry 3 --connect-timeout 10 --max-ti
     "$URL" -o "$DOWNLOADED_BINARY" || die "could not download $ASSET_NAME; the installed binary was not changed."
 [ -s "$DOWNLOADED_BINARY" ] && [ ! -L "$DOWNLOADED_BINARY" ] || die "the downloaded Herdr binary is empty or unsafe."
 
-case "$SHA256_TOOL" in
-    sha256sum) ACTUAL_SHA256=$(sha256sum < "$DOWNLOADED_BINARY" | awk '{ print $1 }') ;;
-    shasum) ACTUAL_SHA256=$(shasum -a 256 < "$DOWNLOADED_BINARY" | awk '{ print $1 }') ;;
-    openssl) ACTUAL_SHA256=$(openssl dgst -sha256 < "$DOWNLOADED_BINARY" | awk '{ print $NF }') ;;
-esac
+ACTUAL_SHA256=$(file_sha256 "$DOWNLOADED_BINARY")
 [ "$ACTUAL_SHA256" = "$SHA256" ] || die "downloaded Herdr checksum did not match; the installed binary was not changed."
 
 prepare_home_directory "$BIN_DIR_REQUESTED"
@@ -337,6 +558,10 @@ TEMP_BINARY=
 say "Installed $destination from $TAG"
 
 hash -r 2>/dev/null || :
+link_herdrup
+( install_gitmoot ) || :
+( install_omp ) || :
+
 resolved_herdr=$(command -v herdr 2>/dev/null || :)
 if [ "$resolved_herdr" != "$destination" ]; then
     say ""

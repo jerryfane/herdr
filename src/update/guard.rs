@@ -15,6 +15,9 @@
 //! `restart_later` stops after the smoke test and installs the build on disk
 //! right away. The running server keeps its own inode, so it is untouched and
 //! the next restart runs the new build.
+//!
+//! After a successful update it adds what belongs beside herdr (`companion`);
+//! that no longer changes the recorded outcome.
 
 use std::collections::BTreeSet;
 use std::io::{self, Read as _, Write as _};
@@ -30,6 +33,7 @@ use crate::api::schema::{
 };
 
 use super::apply::{MANIFEST_FILE, SIGNATURE_FILE};
+use super::companion;
 use super::state::{AttemptLock, AttemptRecord, UpdateDirs, BINARY_NAME, PREVIOUS_DIR};
 use super::verify;
 use crate::platform::process_alive;
@@ -81,20 +85,37 @@ pub(crate) fn run(args: &[String]) -> io::Result<i32> {
         eprintln!("update attempt {attempt_id} is not the current attempt");
         return Ok(2);
     };
-    let mut guard = Guard { dirs, record };
+    let mut guard = Guard {
+        dirs,
+        record,
+        companions: serde_json::Value::Null,
+    };
     let (outcome, message) = guard.carry_out();
     guard.finish(outcome, message);
+    if matches!(
+        outcome,
+        UpdateOutcome::Updated | UpdateOutcome::DownloadedRestartRequired
+    ) {
+        let companions = std::mem::take(&mut guard.companions);
+        let herdr = guard.record.install_path.clone();
+        companion::complete(&companions, &herdr, |line| guard.say(line));
+    }
     Ok(0)
 }
 
 fn usage() -> i32 {
-    eprintln!("usage: herdr server update-guard --attempt <id> --lock-fd <fd>");
+    eprintln!(
+        "usage: {} server update-guard --attempt <id> --lock-fd <fd>",
+        crate::brand::cli_name()
+    );
     2
 }
 
 struct Guard {
     dirs: UpdateDirs,
     record: AttemptRecord,
+    /// From the verified manifest; empty until `prepare` has read it.
+    companions: serde_json::Value,
 }
 
 impl Guard {
@@ -162,6 +183,7 @@ impl Guard {
         if manifest.build_id != self.record.public.build_id {
             return Err("the saved manifest names a different build".into());
         }
+        self.companions = manifest.companions.clone();
         let asset = verify::platform_asset(&manifest)
             .map_err(|err| err.to_string())?
             .ok_or("the manifest publishes no binary for this platform")?;
@@ -204,7 +226,7 @@ impl Guard {
             Ok(()) => (
                 UpdateOutcome::DownloadedRestartRequired,
                 format!(
-                    "{} is installed at {}; it takes over when herdr restarts",
+                    "{} is installed at {}; it takes over when herdrup restarts",
                     self.record.public.to,
                     install.display()
                 ),
@@ -369,11 +391,14 @@ fn smoke_test(exe: &Path, manifest_commit: &str) -> Result<String, String> {
     parse_version_line(&output, manifest_commit)
 }
 
-/// `herdr <v> (<c>)`, where `c` is a prefix of the manifest's commit.
+/// `herdr <v> (<c>)` or `herdrup <v> (<c>)`, where `c` is a prefix of the manifest's commit.
 fn parse_version_line(output: &str, manifest_commit: &str) -> Result<String, String> {
     let line = output.trim();
-    let refuse = || format!("the new build reports `{line}`, not `herdr <version> (<commit>)`");
-    let rest = line.strip_prefix("herdr ").ok_or_else(refuse)?;
+    let refuse = || format!("the new build reports `{line}`, not `herdrup <version> (<commit>)`");
+    let rest = line
+        .strip_prefix("herdr ")
+        .or_else(|| line.strip_prefix("herdrup "))
+        .ok_or_else(refuse)?;
     let (version, commit) = rest.split_once(" (").ok_or_else(refuse)?;
     let commit = commit.strip_suffix(')').ok_or_else(refuse)?;
     if version.is_empty() || version.contains(char::is_whitespace) || commit.len() < 7 {

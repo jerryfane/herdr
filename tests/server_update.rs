@@ -363,6 +363,11 @@ impl Fixture {
     /// Publish a signed manifest for a copy of the test binary and return it.
     /// `protocol` is the one the manifest promises; the handoff checks it.
     fn publish_build(&self, protocol: u64) -> Build {
+        self.publish_build_with(protocol, serde_json::Value::Null)
+    }
+
+    /// `publish_build` with the manifest's `companions` part.
+    fn publish_build_with(&self, protocol: u64, companions: serde_json::Value) -> Build {
         let version_line = run_version(&self.install);
         let commit = version_line
             .trim()
@@ -391,7 +396,8 @@ impl Fixture {
             "protocol": protocol,
             "endpoint_generation": support::CURRENT_ENDPOINT_PROTOCOL_GENERATION,
             "notes": "Test build",
-            "assets": {}
+            "assets": {},
+            "companions": companions
         });
         manifest["assets"][&key] = serde_json::json!({
             "url": format!("{RELEASE_ROOT}preview-{build_id}/herdr-{key}"),
@@ -684,9 +690,27 @@ fn install_identity(path: &Path) -> InstallIdentity {
 #[test]
 fn update_apply_switches_live_and_installs_only_after_the_guard_passes() {
     let mut fixture = Fixture::new();
-    fixture.start_server(&[]);
+    // An older Gitmoot that herdr installed; the new build comes with another.
+    let state_home = fixture.base.join("state");
+    let gitmoot = fixture.install.with_file_name("gitmoot");
+    let marker = state_home.join("herdr-dev/gitmoot.sha256");
+    fs::create_dir_all(marker.parent().unwrap()).unwrap();
+    fs::write(&gitmoot, b"old gitmoot").unwrap();
+    fs::write(&marker, format!("{}\n", file_sha256(&gitmoot))).unwrap();
+    fixture.start_server(&[("XDG_STATE_HOME", state_home.to_str().unwrap())]);
     let (pane_id, shell_pid) = open_pane(&fixture);
-    let build = fixture.publish_build(protocol(&fixture));
+    let new_gitmoot = b"new gitmoot".to_vec();
+    let mut companions = serde_json::json!({"gitmoot": {"version": "v9.9.9", "assets": {}}});
+    companions["gitmoot"]["assets"][format!("linux-{}", std::env::consts::ARCH)] = serde_json::json!({
+        "url": "https://github.com/gitmoot/gitmoot/releases/download/v9.9.9/gitmoot_linux",
+        "sha256": hex(&sha2::Sha256::digest(&new_gitmoot)),
+        "size": new_gitmoot.len()
+    });
+    fixture.origin.publish(
+        "/gitmoot/releases/download/v9.9.9/gitmoot_linux",
+        new_gitmoot.clone(),
+    );
+    let build = fixture.publish_build_with(protocol(&fixture), companions);
     let old_pid = serving_pid(&fixture.api_socket);
     let before = install_identity(&fixture.install);
 
@@ -727,6 +751,16 @@ fn update_apply_switches_live_and_installs_only_after_the_guard_passes() {
         "the installed binary is not the new build"
     );
     assert_ne!(after.inode, before.inode);
+    assert_eq!(
+        fs::read(&gitmoot).unwrap(),
+        new_gitmoot,
+        "{}",
+        fixture.guard_log()
+    );
+    assert_eq!(
+        fs::read_link(fixture.install.with_file_name("herdrup")).unwrap(),
+        Path::new("herdr")
+    );
     assert!(fixture
         .updates()
         .join(&build.build_id)
