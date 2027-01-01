@@ -108,11 +108,12 @@ impl Herdr {
         assert_eq!(list.len(), 1, "{list:?}");
         let agent = list.remove(0);
         let all = self.api("agent.list", json!({}));
+        let pane = &all["agents"][0]["pane_id"];
         let named = &all["agents"][0]["mailbox"];
         assert_eq!(named["id"], agent.id.as_str());
         assert_eq!(named["session"], agent.session.as_str());
         if agent.state != Presence::Closed {
-            let got = self.api("agent.get", json!({"target": agent.id}));
+            let got = self.api("agent.get", json!({"target": pane}));
             assert_eq!(&got["agent"]["mailbox"], named);
         }
         agent
@@ -316,7 +317,9 @@ fn ready(screen: &str, change: impl FnOnce(&mut TerminalState)) -> bool {
     terminal.set_detected_state(Some(Agent::Omp), AgentState::Idle);
     omp_reports(AgentState::Idle, 1)(terminal);
     change(terminal);
-    let agent = herdr.api("agent.get", json!({"target": id}))["agent"].clone();
+    let pane = herdr.app.state.workspaces[0].tabs[0].root_pane;
+    let target = herdr.app.public_pane_id(0, pane);
+    let agent = herdr.api("agent.get", json!({"target": target}))["agent"].clone();
     agent["mailbox"]["ready"].as_bool().unwrap()
 }
 
