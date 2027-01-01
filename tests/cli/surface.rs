@@ -666,7 +666,7 @@ fn brand_name_follows_invocation_as_herdr_and_herdrup() {
         "herdrup --help should show herdrup --skill: {herdrup_help_out}"
     );
     assert!(
-        !herdrup_help_out.contains("Usage: herdr"),
+        !herdrup_help_out.contains("Usage: herdr "),
         "herdrup --help must not show herdr usage: {herdrup_help_out}"
     );
 
