@@ -2516,6 +2516,9 @@ impl Drop for PaneRuntime {
     }
 }
 
+/// How long an agent killed after its stop grace may take to disappear.
+const AGENT_KILL_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 fn process_alive_for_shutdown(
     pid: u32,
     child_pid: u32,
@@ -3034,27 +3037,38 @@ fn publish_reported_cwd(
 }
 
 impl PaneRuntime {
-    /// Ask `agent_pids` to exit with SIGTERM and give them up to `grace` before the
-    /// normal session shutdown (HUP, TERM, KILL). Blocks for up to `grace` plus the
-    /// shutdown's own escalation, so callers run it off the event loop.
+    /// Ask `agent_pids` to exit with SIGTERM and give them up to `grace`, then kill
+    /// the ones still running, before the normal session shutdown (HUP, TERM, KILL).
+    /// The pane's exit is reported by that shutdown, so it follows the agent's own:
+    /// whoever relaunches the agent on it finds the session released. Blocks for up
+    /// to `grace` plus the kill and the shutdown's own escalation, so callers run it
+    /// off the event loop.
     pub fn shutdown_after_grace(mut self, agent_pids: &[u32], grace: std::time::Duration) {
         if let Some(handle) = self.detect_handle.take() {
             handle.abort();
         }
         if !agent_pids.is_empty() && !grace.is_zero() {
             crate::platform::signal_processes(agent_pids, crate::platform::Signal::Terminate);
-            let exited = wait_for_processes_to_exit(
-                agent_pids,
-                self.child_pid.load(Ordering::Acquire),
-                self.child_wait_completed.as_deref(),
-                grace,
-            );
+            let wait_for_agent = |timeout| {
+                wait_for_processes_to_exit(
+                    agent_pids,
+                    self.child_pid.load(Ordering::Acquire),
+                    self.child_wait_completed.as_deref(),
+                    timeout,
+                )
+            };
+            let exited = wait_for_agent(grace);
             info!(
                 pane = self.pane_id.raw(),
                 pids = ?agent_pids,
                 exited,
                 "agent stop grace period ended"
             );
+            if !exited {
+                crate::platform::signal_processes(agent_pids, crate::platform::Signal::Kill);
+                // A killed agent with a large memory takes a while to disappear.
+                wait_for_agent(AGENT_KILL_WAIT);
+            }
         }
         self.shutdown();
     }
