@@ -1,0 +1,40 @@
+
+                                                     ████████████
+                                                        ██  ██
+                                                        ██  ██
+                                                        ▒▒  ██
+                                                            ██
+                                                          omp
+                                                   Setup step 3 of 6
+
+    Choose glyph mode
+    Pick the row that renders cleanly in your terminal.
+
+    If a row shows boxes, tofu, or misaligned icons, pick another.
+
+      1 Nerd Font                        󰉋  ╭─╮ ├─ ◆ ✓ ✗
+    ❯ 2 Unicode                       ✔️ ✖️ 📁 ⬢ ╭─╮ ├─ • ⠋ →
+      3 ASCII                         [+] [-] > + [D] +-+ |- * ->
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+                             Up/Down select · Enter confirm · Esc skip · Ctrl+C exit setup

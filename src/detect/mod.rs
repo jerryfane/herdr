@@ -20,6 +20,38 @@ pub enum InputPromptKind {
     Unknown,
 }
 
+/// What an agent still needs before it can take a message.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum SetupReason {
+    /// A sign-in with a model provider.
+    SignIn,
+    /// Another step of the agent's first-run setup.
+    Setup,
+    /// A step this version does not know yet.
+    #[serde(other)]
+    Unknown,
+}
+
+/// The input prompt a detector read from a screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InputPrompt {
+    pub kind: InputPromptKind,
+    /// Set when the prompt belongs to the agent's setup or sign-in.
+    pub setup_required: Option<SetupReason>,
+}
+
+impl From<InputPromptKind> for InputPrompt {
+    fn from(kind: InputPromptKind) -> Self {
+        Self {
+            kind,
+            setup_required: None,
+        }
+    }
+}
+
 /// The detected state of a terminal pane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum AgentState {
@@ -109,8 +141,9 @@ impl Agent {
         Self::Muse,
     ];
 
-    pub const SCREEN_MANIFEST_AGENTS: [Self; 22] = [
+    pub const SCREEN_MANIFEST_AGENTS: [Self; 23] = [
         Self::Pi,
+        Self::Omp,
         Self::Claude,
         Self::Codex,
         Self::Gemini,

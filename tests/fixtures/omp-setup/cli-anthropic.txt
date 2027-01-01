@@ -1,0 +1,12 @@
+
+Open this URL in your browser:
+https://claude.ai/oauth/authorize?client_id=example&response_type=code&redirect_uri=http%3
+A%2F%2Flocalhost%3A54545%2Fcallback&scope=org%3Acreate_api_key+user%3Aprofile+user%3Ainference+user%3Asessions%3Aclaude
+_code+user%3Amcp_servers+user%3Afile_upload&code_challenge=example&code_challenge_m
+ethod=S256&state=example&code=true
+Local shortcut (this machine only): http://localhost:54545/launch
+Complete login in your browser. If the browser cannot reach this machine, paste the final redirect URL or authorization
+ code when prompted.
+
+Waiting for you to finish in the browser…
+Paste the address from your browser (or the code it shows):

@@ -1026,6 +1026,7 @@ pub fn agent_status_event(agent: &AgentInfo) -> PaneAgentStatusChangedEvent {
         stop_reason: agent.stop_reason,
         provider_wait: agent.provider_wait,
         provider_reset_unix_ms: agent.provider_reset_unix_ms,
+        setup_required: agent.setup_required,
         agent: agent.agent.clone(),
         title: agent.title.clone(),
         display_agent: agent.display_agent.clone(),
@@ -1046,6 +1047,7 @@ fn apply_status_event(agent: &mut AgentInfo, event: &PaneAgentStatusChangedEvent
     agent.stop_reason = event.stop_reason;
     agent.provider_wait = event.provider_wait;
     agent.provider_reset_unix_ms = event.provider_reset_unix_ms;
+    agent.setup_required = event.setup_required;
     agent.agent.clone_from(&event.agent);
     agent.title.clone_from(&event.title);
     agent.display_agent.clone_from(&event.display_agent);

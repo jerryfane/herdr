@@ -113,6 +113,18 @@
           ],
           "type": "string"
         },
+        "AgentSetupRequired": {
+          "description": "The agent needs a sign-in or a step of its setup before it can take a message.",
+          "properties": {
+            "reason": {
+              "$ref": "#/schemas/event/$defs/SetupReason"
+            }
+          },
+          "required": [
+            "reason"
+          ],
+          "type": "object"
+        },
         "AgentStatus": {
           "enum": [
             "idle",
@@ -948,6 +960,16 @@
                     }
                   ]
                 },
+                "setup_required": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/schemas/event/$defs/AgentSetupRequired"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
                 "state_labels": {
                   "additionalProperties": {
                     "type": "string"
@@ -1608,6 +1630,17 @@
                 }
               ]
             },
+            "setup_required": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/event/$defs/AgentSetupRequired"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "What the agent still needs from a person before it can take a message: its\nscreen shows it, or its integration reports it. Absent otherwise; `agent_status` is `blocked` while it is set."
+            },
             "state_labels": {
               "additionalProperties": {
                 "type": "string"
@@ -1870,6 +1903,26 @@
             {
               "const": "unreachable",
               "description": "At least [`UNREACHABLE_MISS_THRESHOLD`] consecutive polls have failed; the\npeer is treated as offline and its agents are stamped `unknown`.",
+              "type": "string"
+            }
+          ]
+        },
+        "SetupReason": {
+          "description": "What an agent still needs before it can take a message.",
+          "oneOf": [
+            {
+              "const": "sign_in",
+              "description": "A sign-in with a model provider.",
+              "type": "string"
+            },
+            {
+              "const": "setup",
+              "description": "Another step of the agent's first-run setup.",
+              "type": "string"
+            },
+            {
+              "const": "unknown",
+              "description": "A step this version does not know yet.",
               "type": "string"
             }
           ]
@@ -2777,6 +2830,71 @@
             "omp"
           ],
           "type": "string"
+        },
+        "AgentSetupRequired": {
+          "description": "The agent needs a sign-in or a step of its setup before it can take a message.",
+          "properties": {
+            "reason": {
+              "$ref": "#/schemas/request/$defs/SetupReason"
+            }
+          },
+          "required": [
+            "reason"
+          ],
+          "type": "object"
+        },
+        "AgentSigninCancelParams": {
+          "properties": {
+            "signin_id": {
+              "description": "The `id` of the running sign-in.",
+              "type": "string"
+            },
+            "target": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "target",
+            "signin_id"
+          ],
+          "type": "object"
+        },
+        "AgentSigninStartParams": {
+          "properties": {
+            "provider": {
+              "description": "An `id` from `agent.signin.options`.",
+              "type": "string"
+            },
+            "target": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "target",
+            "provider"
+          ],
+          "type": "object"
+        },
+        "AgentSigninSubmitParams": {
+          "properties": {
+            "signin_id": {
+              "description": "The `id` of the running sign-in.",
+              "type": "string"
+            },
+            "target": {
+              "type": "string"
+            },
+            "value": {
+              "$ref": "#/schemas/request/$defs/SigninSecret",
+              "description": "What `input` asks for. Herdr passes it to the agent's own login and\nneither stores, logs nor returns it."
+            }
+          },
+          "required": [
+            "target",
+            "signin_id",
+            "value"
+          ],
+          "type": "object"
         },
         "AgentStartParams": {
           "properties": {
@@ -6316,6 +6434,17 @@
                 "null"
               ]
             },
+            "setup_required": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/request/$defs/AgentSetupRequired"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The sign-in or setup the agent needs before it can take a message. A\nlater report without it clears it."
+            },
             "source": {
               "type": "string"
             },
@@ -7644,6 +7773,30 @@
             "build_id"
           ],
           "type": "object"
+        },
+        "SetupReason": {
+          "description": "What an agent still needs before it can take a message.",
+          "oneOf": [
+            {
+              "const": "sign_in",
+              "description": "A sign-in with a model provider.",
+              "type": "string"
+            },
+            {
+              "const": "setup",
+              "description": "Another step of the agent's first-run setup.",
+              "type": "string"
+            },
+            {
+              "const": "unknown",
+              "description": "A step this version does not know yet.",
+              "type": "string"
+            }
+          ]
+        },
+        "SigninSecret": {
+          "description": "A code, address or key typed by the user. Its `Debug` form hides the value.",
+          "type": "string"
         },
         "SiteCloseParams": {
           "description": "`site.close`: terminate active HTTP/WebSocket tunnels for `site_id` (and\nrevoke an `owner_port` entry if applicable).",
@@ -10352,6 +10505,86 @@
         {
           "properties": {
             "method": {
+              "const": "agent.signin.options",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/AgentTarget"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "agent.signin.start",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/AgentSigninStartParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "agent.signin.submit",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/AgentSigninSubmitParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "agent.signin.status",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/AgentTarget"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "agent.signin.cancel",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/AgentSigninCancelParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
               "const": "accounts.list",
               "type": "string"
             },
@@ -11967,6 +12200,18 @@
           ],
           "type": "string"
         },
+        "AgentSetupRequired": {
+          "description": "The agent needs a sign-in or a step of its setup before it can take a message.",
+          "properties": {
+            "reason": {
+              "$ref": "#/schemas/subscription_event/$defs/SetupReason"
+            }
+          },
+          "required": [
+            "reason"
+          ],
+          "type": "object"
+        },
         "AgentStatus": {
           "enum": [
             "idle",
@@ -12217,6 +12462,16 @@
                 }
               ]
             },
+            "setup_required": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/subscription_event/$defs/AgentSetupRequired"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "state_labels": {
               "additionalProperties": {
                 "type": "string"
@@ -12413,6 +12668,17 @@
                   "type": "null"
                 }
               ]
+            },
+            "setup_required": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/subscription_event/$defs/AgentSetupRequired"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "What the agent still needs from a person before it can take a message: its\nscreen shows it, or its integration reports it. Absent otherwise; `agent_status` is `blocked` while it is set."
             },
             "state_labels": {
               "additionalProperties": {
@@ -12699,6 +12965,26 @@
           ],
           "type": "string"
         },
+        "SetupReason": {
+          "description": "What an agent still needs before it can take a message.",
+          "oneOf": [
+            {
+              "const": "sign_in",
+              "description": "A sign-in with a model provider.",
+              "type": "string"
+            },
+            {
+              "const": "setup",
+              "description": "Another step of the agent's first-run setup.",
+              "type": "string"
+            },
+            {
+              "const": "unknown",
+              "description": "A step this version does not know yet.",
+              "type": "string"
+            }
+          ]
+        },
         "SubscriptionEventData": {
           "anyOf": [
             {
@@ -12838,6 +13124,18 @@
             "path"
           ],
           "type": "string"
+        },
+        "AgentSetupRequired": {
+          "description": "The agent needs a sign-in or a step of its setup before it can take a message.",
+          "properties": {
+            "reason": {
+              "$ref": "#/schemas/subscription_stream_event/$defs/SetupReason"
+            }
+          },
+          "required": [
+            "reason"
+          ],
+          "type": "object"
         },
         "AgentStatus": {
           "enum": [
@@ -13674,6 +13972,16 @@
                     }
                   ]
                 },
+                "setup_required": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/schemas/subscription_stream_event/$defs/AgentSetupRequired"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
                 "state_labels": {
                   "additionalProperties": {
                     "type": "string"
@@ -14254,6 +14562,16 @@
                 }
               ]
             },
+            "setup_required": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/subscription_stream_event/$defs/AgentSetupRequired"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "state_labels": {
               "additionalProperties": {
                 "type": "string"
@@ -14450,6 +14768,17 @@
                   "type": "null"
                 }
               ]
+            },
+            "setup_required": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/subscription_stream_event/$defs/AgentSetupRequired"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "What the agent still needs from a person before it can take a message: its\nscreen shows it, or its integration reports it. Absent otherwise; `agent_status` is `blocked` while it is set."
             },
             "state_labels": {
               "additionalProperties": {
@@ -14885,6 +15214,26 @@
             "detection"
           ],
           "type": "string"
+        },
+        "SetupReason": {
+          "description": "What an agent still needs before it can take a message.",
+          "oneOf": [
+            {
+              "const": "sign_in",
+              "description": "A sign-in with a model provider.",
+              "type": "string"
+            },
+            {
+              "const": "setup",
+              "description": "Another step of the agent's first-run setup.",
+              "type": "string"
+            },
+            {
+              "const": "unknown",
+              "description": "A step this version does not know yet.",
+              "type": "string"
+            }
+          ]
         },
         "SplitDirection": {
           "enum": [
@@ -15866,6 +16215,17 @@
               ],
               "description": "Present while an agent session is being moved between Claude Code and\nCodex, and retained with the final completed/rolled-back outcome until a\nlater transfer replaces it."
             },
+            "setup_required": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/AgentSetupRequired"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "What the agent still needs from a person before it can take a\nmessage. Absent otherwise; `agent_status` is `blocked` while it is set."
+            },
             "state_change_seq": {
               "default": 0,
               "format": "uint64",
@@ -16338,6 +16698,246 @@
             "failed"
           ],
           "type": "string"
+        },
+        "AgentSetupRequired": {
+          "description": "The agent needs a sign-in or a step of its setup before it can take a message.",
+          "properties": {
+            "reason": {
+              "$ref": "#/schemas/success_response/$defs/SetupReason"
+            }
+          },
+          "required": [
+            "reason"
+          ],
+          "type": "object"
+        },
+        "AgentSignin": {
+          "properties": {
+            "callback": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/AgentSigninCallback"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "error": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/AgentSigninError"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "id": {
+              "type": "string"
+            },
+            "input": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/AgentSigninInput"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "provider": {
+              "type": "string"
+            },
+            "state": {
+              "$ref": "#/schemas/success_response/$defs/AgentSigninState"
+            },
+            "url": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "user_code": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "provider",
+            "state"
+          ],
+          "type": "object"
+        },
+        "AgentSigninCallback": {
+          "description": "The local address the web page opens at the end of the sign-in. The login\nlistens there on the server only. An app on another device can listen on the\nsame port and submit the full address it receives.",
+          "properties": {
+            "path": {
+              "type": "string"
+            },
+            "port": {
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "port",
+            "path"
+          ],
+          "type": "object"
+        },
+        "AgentSigninError": {
+          "properties": {
+            "code": {
+              "$ref": "#/schemas/success_response/$defs/AgentSigninErrorCode"
+            },
+            "detail": {
+              "description": "The login's own English wording, without what the user submitted.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "code"
+          ],
+          "type": "object"
+        },
+        "AgentSigninErrorCode": {
+          "oneOf": [
+            {
+              "const": "rejected",
+              "description": "The sign-in failed after the user submitted something.",
+              "type": "string"
+            },
+            {
+              "const": "failed",
+              "description": "The sign-in failed before the user submitted anything.",
+              "type": "string"
+            },
+            {
+              "const": "cancelled",
+              "description": "Cancelled, or replaced by a newer sign-in.",
+              "type": "string"
+            },
+            {
+              "const": "expired",
+              "description": "Nobody finished it in time.",
+              "type": "string"
+            }
+          ]
+        },
+        "AgentSigninInput": {
+          "properties": {
+            "kind": {
+              "$ref": "#/schemas/success_response/$defs/AgentSigninInputKind"
+            },
+            "prompt": {
+              "description": "The login's own English wording.",
+              "type": "string"
+            },
+            "retry": {
+              "description": "The last value did not fit, so the login asks for the same again.",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "kind",
+            "prompt"
+          ],
+          "type": "object"
+        },
+        "AgentSigninInputKind": {
+          "oneOf": [
+            {
+              "const": "code",
+              "description": "The address the browser ended on, or the code the page shows.",
+              "type": "string"
+            },
+            {
+              "const": "key",
+              "description": "An API key. Hide it while it is typed.",
+              "type": "string"
+            },
+            {
+              "const": "text",
+              "description": "Anything else; show `prompt`.",
+              "type": "string"
+            }
+          ]
+        },
+        "AgentSigninKind": {
+          "description": "How a sign-in usually goes. It says what to show in a list; `AgentSignin`\nsays what a running sign-in really needs.",
+          "oneOf": [
+            {
+              "const": "browser",
+              "description": "Sign in on a web page that then opens an address on the server itself.",
+              "type": "string"
+            },
+            {
+              "const": "code",
+              "description": "Type a short code on a web page, from any device.",
+              "type": "string"
+            },
+            {
+              "const": "key",
+              "description": "Paste an API key.",
+              "type": "string"
+            }
+          ]
+        },
+        "AgentSigninProvider": {
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "$ref": "#/schemas/success_response/$defs/AgentSigninKind"
+            },
+            "name": {
+              "type": "string"
+            },
+            "suggested": {
+              "description": "One of the few choices to show first.",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "id",
+            "name",
+            "kind"
+          ],
+          "type": "object"
+        },
+        "AgentSigninState": {
+          "oneOf": [
+            {
+              "const": "waiting",
+              "description": "The user has to do something: open `url`, type `user_code` there, or\nsubmit what `input` asks for.",
+              "type": "string"
+            },
+            {
+              "const": "working",
+              "description": "Nothing to do for the user right now.",
+              "type": "string"
+            },
+            {
+              "const": "done",
+              "description": "The login is stored. The agent picks it up by itself.",
+              "type": "string"
+            },
+            {
+              "const": "failed",
+              "description": "It is over; `error` says why. Start again for another try.",
+              "type": "string"
+            }
+          ]
         },
         "AgentStatus": {
           "enum": [
@@ -17767,6 +18367,16 @@
                   "anyOf": [
                     {
                       "$ref": "#/schemas/success_response/$defs/AgentProviderWait"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "setup_required": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/schemas/success_response/$defs/AgentSetupRequired"
                     },
                     {
                       "type": "null"
@@ -20107,6 +20717,17 @@
                 }
               ]
             },
+            "setup_required": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/AgentSetupRequired"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "What the agent still needs from a person before it can take a message: its\nscreen shows it, or its integration reports it. Absent otherwise; `agent_status` is `blocked` while it is set."
+            },
             "state_labels": {
               "additionalProperties": {
                 "type": "string"
@@ -22084,6 +22705,49 @@
               "required": [
                 "type",
                 "status"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "`agent.signin.options`: the AI services the agent can sign in to, the\nusual choices first.",
+              "properties": {
+                "providers": {
+                  "items": {
+                    "$ref": "#/schemas/success_response/$defs/AgentSigninProvider"
+                  },
+                  "type": "array"
+                },
+                "type": {
+                  "const": "agent_signin_options",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "providers"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "`agent.signin.start`, `.submit`, `.status` and `.cancel`. Without\n`signin` no sign-in runs for this agent.",
+              "properties": {
+                "signin": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/schemas/success_response/$defs/AgentSignin"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "type": {
+                  "const": "agent_signin",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type"
               ],
               "type": "object"
             },
@@ -25302,6 +25966,11 @@
               },
               "type": "array"
             },
+            "agent_signin": {
+              "default": false,
+              "description": "Serves `agent.signin.options`, `.start`, `.submit`, `.status` and\n`.cancel`: sign an omp agent in to an AI service without its terminal.",
+              "type": "boolean"
+            },
             "agent_topic_suggestions": {
               "default": false,
               "description": "Serves `agent.topics.accept_suggestion`, `agent.topics.dismiss_suggestion`\nand `agent.topics.organise`, `suggestions` on `agent.topics.list` and\n`topic_suggestion` entries on `agent.transcript`. Whether one agent's\nomp has suggestions shows per agent: its `agent.topics.list` carries\n`suggestions` only then, and an omp without them answers these\nmethods `topics_unsupported`.",
@@ -25658,6 +26327,26 @@
             "agents"
           ],
           "type": "object"
+        },
+        "SetupReason": {
+          "description": "What an agent still needs before it can take a message.",
+          "oneOf": [
+            {
+              "const": "sign_in",
+              "description": "A sign-in with a model provider.",
+              "type": "string"
+            },
+            {
+              "const": "setup",
+              "description": "Another step of the agent's first-run setup.",
+              "type": "string"
+            },
+            {
+              "const": "unknown",
+              "description": "A step this version does not know yet.",
+              "type": "string"
+            }
+          ]
         },
         "SiteHeader": {
           "description": "One HTTP header name/value pair.",

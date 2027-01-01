@@ -1,0 +1,32 @@
+
+                                            ████████████
+                                               ██  ██       ▄▀▀▄ █▀▄▀▄ █▀▀▄
+                                               ██  ██       ▀▄▄▀ █ █ █ █▄▄▀
+                                               ▒▒  ██                  █
+                                                   ██       v19.8.14
+
+                          Tip: `/force read` pins the next turn to one specific tool when the
+                                        model keeps reaching for the wrong one
+
+ Warning: No default model selected. Use /login, set an API key environment variable, or select a local model with
+ /model or --model.
+
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Update Available
+ New version 19.9.1 is available. Run: omp update
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+ Starting sign-in: Gemini API key…
+
+╭─ Gemini API key ────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│                                                                                                                     │
+│ Ctrl+click to open sign-in page                                                                                     │
+│                                                                                                                     │
+│ Create or copy your Gemini API key from Google AI Studio                                                            │
+│                                                                                                                     │
+│ Paste your Gemini API key                                                                                           │
+│ e.g., AIza...                                                                                                       │
+│ >                                                                                                                   │
+│ (⎋ to cancel, ⏎ to submit)                                                                                          │
+╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+https://aistudio.google.com/apikey

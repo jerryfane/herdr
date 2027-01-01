@@ -1,0 +1,38 @@
+╭─ Login to Stencil ──────╮
+│                         │
+│ Ctrl+click to open      │
+│ sign-in page            │
+│ Local shortcut (this    │
+│ machine only):          │
+│ http://127.0.0.1:44501/ │
+│ launch                  │
+│                         │
+│ Sign in to your         │
+│ stencil.so account in   │
+│ the browser. If the     │
+│ browser cannot reach    │
+│ this machine, paste the │
+│ final redirect URL when │
+│ prompted.               │
+│ Waiting for you to      │
+│ finish in the browser…  │
+│                         │
+│ If sign-in didn’t       │
+│ finish, paste the       │
+│ address from your       │
+│ browser (or the code it │
+│ shows), then press ⏎:   │
+│ >                       │
+│ (⎋ to cancel)           │
+╰─────────────────────────╯
+https://auth.stencil.so/oau
+th/authorize?client_id=example&
+response_type=code&redirect
+_uri=http%3A%2F%2F127.0.0.1
+%3A44501%2Fcallback&scope=o
+penid+profile+email+offline
+_access&code_challenge=example
+-example
+example&code_challenge
+_method=S256&state=example
+0000

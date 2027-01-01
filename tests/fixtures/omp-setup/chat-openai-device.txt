@@ -1,0 +1,28 @@
+
+                                            ████████████
+                                               ██  ██       ▄▀▀▄ █▀▄▀▄ █▀▀▄
+                                               ██  ██       ▀▄▄▀ █ █ █ █▄▄▀
+                                               ▒▒  ██                  █
+                                                   ██       v19.8.14
+
+                          Tip: `/force read` pins the next turn to one specific tool when the
+                                        model keeps reaching for the wrong one
+
+ Warning: No default model selected. Use /login, set an API key environment variable, or select a local model with
+ /model or --model.
+
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Update Available
+ New version 19.9.1 is available. Run: omp update
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+ Starting sign-in: ChatGPT Plus/Pro (Codex, headless/device)…
+
+╭─ ChatGPT Plus/Pro (Codex, headless/device) ─────────────────────────────────────────────────────────────────────────╮
+│                                                                                                                     │
+│ Ctrl+click to open sign-in page                                                                                     │
+│                                                                                                                     │
+│ Enter code: ABCD-EFGHI                                                                                              │
+│ Waiting for browser authorization (code: ABCD-EFGHI)…                                                               │
+╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+https://auth.openai.com/codex/device

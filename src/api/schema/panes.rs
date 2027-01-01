@@ -620,6 +620,18 @@ pub enum AgentStopReason {
     Unknown,
 }
 
+/// The agent needs a sign-in or a step of its setup before it can take a message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct AgentSetupRequired {
+    pub reason: crate::detect::SetupReason,
+}
+
+impl From<crate::detect::SetupReason> for AgentSetupRequired {
+    fn from(reason: crate::detect::SetupReason) -> Self {
+        Self { reason }
+    }
+}
+
 /// What an agent's current run waits for at its model provider. The run goes on
 /// by itself afterwards; no input to its pane ends the wait.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -675,6 +687,10 @@ crate::cli::projection::cli_params! {
         /// When the provider ends `provider_wait`, in Unix milliseconds, if known.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub provider_reset_unix_ms: Option<u64> => Field::new(None::<u64>),
+        /// The sign-in or setup the agent needs before it can take a message. A
+        /// later report without it clears it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub setup_required: Option<AgentSetupRequired> => Field::new(None::<AgentSetupRequired>),
         /// The reporter will send a separate heartbeat every minute while this state holds.
         #[serde(default, skip_serializing_if = "super::is_false")]
         pub heartbeat: bool => Field::new(false),
@@ -934,6 +950,10 @@ pub struct PaneInfo {
     /// When the provider ends `provider_wait`, in Unix milliseconds, if known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_reset_unix_ms: Option<u64>,
+    /// What the agent still needs from a person before it can take a message: its
+    /// screen shows it, or its integration reports it. Absent otherwise; `agent_status` is `blocked` while it is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_required: Option<AgentSetupRequired>,
     /// Best-effort composer state. Older daemons omit this field; consumers
     /// must treat that as `unknown`, never as an empty composer.
     #[serde(default)]

@@ -699,6 +699,7 @@ impl App {
                     stop_reason: pane.stop_reason,
                     provider_wait: pane.provider_wait,
                     provider_reset_unix_ms: pane.provider_reset_unix_ms,
+                    setup_required: pane.setup_required,
                     agent: pane.agent,
                     title: pane.title,
                     display_agent: pane.display_agent,

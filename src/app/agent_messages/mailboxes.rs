@@ -158,9 +158,8 @@ impl App {
         let Some(terminal) = self.state.terminals.get(agent.terminal_id.as_str()) else {
             return false;
         };
-        // An agent that waits for its first setup (`setup_required`) is refused
-        // here, once agent info has that field.
-        terminal.effective_known_agent() == Some(Agent::Omp)
+        agent.setup_required.is_none()
+            && terminal.effective_known_agent() == Some(Agent::Omp)
             && terminal.full_lifecycle_hook_authority_active()
             && terminal
                 .hook_authority

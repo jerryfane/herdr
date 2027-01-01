@@ -302,6 +302,10 @@ pub struct ServerCapabilities {
     /// clients show nothing.
     #[serde(default)]
     pub agent_background_work: bool,
+    /// Serves `agent.signin.options`, `.start`, `.submit`, `.status` and
+    /// `.cancel`: sign an omp agent in to an AI service without its terminal.
+    #[serde(default)]
+    pub agent_signin: bool,
     /// `gram.post` accepts `reply_to` and `notify`, persists `reply_preview`
     /// and `notification` delivery status, and `gram.list` computes
     /// `reply_target`. Older servers ignore `reply_to` and post to the shared

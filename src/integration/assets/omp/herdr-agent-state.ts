@@ -193,6 +193,72 @@ export function runningBackgroundJobs(ctx: unknown): number | undefined {
   }
 }
 
+// omp reports neither a start without a login nor one that another process
+// stored or removed, so the add-on looks: often while the user signs in.
+const loginCheckMs = parseDurationEnv("HERDR_OMP_LOGIN_CHECK_MS", 10_000);
+const signInCheckMs = Math.min(loginCheckMs, 2_000);
+
+// How this omp takes in what another process stored or removed, and which
+// providers have a login. Undefined when it has no way known here: a login
+// made elsewhere would then stay unseen, so nothing may wait for one.
+function loginStore(
+  ctx: any,
+): { poll(): Promise<boolean>; providers(): string[] } | undefined {
+  const storage = ctx?.modelRegistry?.authStorage;
+  const credentials = storage?.credentials;
+  if (typeof credentials?.poll === "function") {
+    return {
+      poll: () => credentials.poll(),
+      providers: () => credentials.list().map((each: any) => each.provider),
+    };
+  }
+  // omp before 18.17.
+  if (typeof storage?.pollExternalChanges === "function") {
+    return { poll: () => storage.pollExternalChanges(), providers: () => storage.list() };
+  }
+  return undefined;
+}
+
+// No provider can take a request. omp drops a login whose refresh is refused,
+// so an expired one counts too. False when this omp cannot say.
+function signedOut(ctx: any): boolean {
+  try {
+    return loginStore(ctx) !== undefined && ctx.modelRegistry.getAvailable().length === 0;
+  } catch {
+    return false;
+  }
+}
+
+// Some services name their models only once asked with the login. omp does that
+// when it starts and after its own `/login`, not for a login it took in later.
+async function askForModels(registry: any, providers: string[]): Promise<void> {
+  for (const provider of new Set(providers)) {
+    await registry.refreshProvider(provider, "online");
+  }
+}
+
+// omp picks a model only when it starts and after its own `/login`. After any
+// other sign-in this makes the choice omp makes at its start, for this session
+// only. Returns whether omp can take a prompt now.
+async function ensureModel(pi: any, ctx: any): Promise<boolean> {
+  const registry = ctx.modelRegistry;
+  if (ctx.model && registry.hasConfiguredAuth(ctx.model)) {
+    return true;
+  }
+  const models = registry.getAvailable();
+  let defaults: Record<string, string> = {};
+  // Not a static import: older omp builds do not serve this module.
+  try {
+    defaults = (await import("@oh-my-pi/pi-catalog/provider-models")).DEFAULT_MODEL_PER_PROVIDER ?? {};
+  } catch {}
+  const model =
+    ctx.models?.resolve("@default") ??
+    models.find((each: any) => each.isProviderDefault) ??
+    models.find((each: any) => defaults[each.provider] === each.id) ??
+    models[0];
+  return (await pi.setModel(model)) === true;
+}
+
 function updateSessionRef(ctx: any): void {
   if (ctx) {
     jobContext = ctx;
@@ -366,6 +432,7 @@ function stateRequest(
   compacting?: CompactingPayload,
   stopReason?: StopReason,
   usageWait?: UsageWait,
+  signIn?: boolean,
 ): unknown {
   reportedBackgroundJobs = runningBackgroundJobs(jobContext);
   stateSeq = nextReportSeq();
@@ -386,6 +453,7 @@ function stateRequest(
       ...(usageWait === undefined
         ? {}
         : { provider_wait: "usage_limit", provider_reset_unix_ms: usageWait.resetUnixMs }),
+      ...(signIn ? { setup_required: { reason: "sign_in" } } : {}),
     }),
   };
 }
@@ -450,9 +518,10 @@ function queueState(
   compacting?: CompactingPayload,
   stopReason?: StopReason,
   usageWait?: UsageWait,
+  signIn?: boolean,
 ): void {
   const item = {
-    request: stateRequest(state, message, compacting, stopReason, usageWait),
+    request: stateRequest(state, message, compacting, stopReason, usageWait, signIn),
     replaceable: !boundary,
     status: true,
   };
@@ -523,6 +592,10 @@ export default function (pi) {
   let idleTimer: ReturnType<typeof setTimeout> | undefined;
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
   let resendTimer: ReturnType<typeof setTimeout> | undefined;
+  let loginTimer: ReturnType<typeof setTimeout> | undefined;
+  let checkingLogin = false;
+  let signInRequired = false;
+  let modelsAskedAt = 0;
   let rootSession = false;
   let heartbeat: NodeJS.Timeout | undefined;
 
@@ -600,6 +673,10 @@ export default function (pi) {
     if (agentActive || retryHoldActive) {
       return { state: "working" as const, message: undefined };
     }
+    // A run that fails on its login ends first; the sign-in follows its end.
+    if (signInRequired && published?.state !== "working") {
+      return { state: "blocked" as const, message: "Sign-in required", signIn: true };
+    }
     // A failed run waits for the next prompt, not for an answer.
     return { state: "idle" as const, ...failure };
   }
@@ -643,8 +720,45 @@ export default function (pi) {
       compactingPayload,
       next.stopReason,
       next.usageWait,
+      next.signIn,
     );
     syncJobRefresh();
+    if (signInRequired && next.state === "idle") {
+      publishState();
+    }
+  }
+
+  async function checkLogin() {
+    const ctx: any = jobContext;
+    const store = loginStore(ctx);
+    if (checkingLogin || !store) {
+      return;
+    }
+    checkingLogin = true;
+    clearTimer(loginTimer);
+    // A check that fails cannot tell, and must not hold the agent.
+    let required = false;
+    try {
+      const changed = await store.poll();
+      if (signedOut(ctx) && (changed || Date.now() - modelsAskedAt >= loginCheckMs)) {
+        modelsAskedAt = Date.now();
+        await askForModels(ctx.modelRegistry, store.providers()).catch(() => {});
+      }
+      required = signedOut(ctx) || (signInRequired && !(await ensureModel(pi, ctx)));
+    } catch {}
+    checkingLogin = false;
+    if (!rootSession || !onStatusLost) {
+      return;
+    }
+    if (required !== signInRequired) {
+      signInRequired = required;
+      if (!required) {
+        failure = {};
+      }
+      publishState();
+    }
+    loginTimer = setTimeout(checkLogin, signInRequired ? signInCheckMs : loginCheckMs);
+    loginTimer.unref?.();
   }
 
   // Send the newest reported status again, not the lost report: Herdr may have
@@ -661,6 +775,7 @@ export default function (pi) {
         activeCompacting(),
         published.stopReason,
         published.usageWait,
+        published.signIn,
       );
       syncJobRefresh();
     }
@@ -771,7 +886,15 @@ export default function (pi) {
     }
     // A reload can replace this extension mid-run without emitting another agent_start.
     agentActive = ctx?.isIdle?.() === false;
+    signInRequired = signedOut(ctx);
     publishState(true);
+    void checkLogin();
+  });
+
+  pi.on("credential_disabled", () => {
+    if (rootSession) {
+      void checkLogin();
+    }
   });
 
   pi.on("session_switch", (event, ctx) => {
@@ -1016,6 +1139,8 @@ export default function (pi) {
       }
       clearTimer(resendTimer);
       resendTimer = undefined;
+      clearTimer(loginTimer);
+      loginTimer = undefined;
       compacting = undefined;
       if (jobRefresh) {
         clearInterval(jobRefresh);
