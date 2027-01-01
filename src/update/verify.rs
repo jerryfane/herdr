@@ -114,7 +114,7 @@ impl RunningBuild {
         }
     }
 
-    fn is_build(&self, manifest: &PreviewManifest) -> bool {
+    pub(super) fn is_build(&self, manifest: &PreviewManifest) -> bool {
         self.build_id.as_deref() == Some(manifest.build_id.as_str())
             || self
                 .commit
@@ -269,7 +269,7 @@ fn seed_asset(
     })
 }
 
-fn is_hex(value: &str, len: usize) -> bool {
+pub(super) fn is_hex(value: &str, len: usize) -> bool {
     value.len() == len && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
@@ -469,6 +469,11 @@ pub(crate) fn fetch_url(url: &str) -> String {
         for (root, local) in [
             (DISTRIBUTION_ROOT, "/distribution/"),
             (EXPECTED_RELEASE_ROOT, "/releases/download/"),
+            #[cfg(unix)]
+            (
+                super::companion::GITMOOT_RELEASE_ROOT,
+                "/gitmoot/releases/download/",
+            ),
         ] {
             if let Some(rest) = url.strip_prefix(root) {
                 return format!("{origin}{local}{rest}");

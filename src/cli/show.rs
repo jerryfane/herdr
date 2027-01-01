@@ -10,7 +10,7 @@ use super::projection::{self, ParseError};
 
 pub(crate) fn command() -> Command {
     Command::new("show")
-        .about("Opens the HerdrUp tools panel on connected apps")
+        .about("Opens the herdrup tools panel on connected apps")
         .arg(
             Arg::new("path")
                 .value_name("PATH")
@@ -77,7 +77,7 @@ fn build_request_with_env(
         .filter(|value| !value.is_empty())
         .ok_or_else(|| {
             ParseError::Usage(
-                "pane id is required: pass --pane <id> or run inside a Herdr pane (HERDR_PANE_ID)"
+                "pane id is required: pass --pane <id> or run inside a herdrup pane (HERDR_PANE_ID)"
                     .into(),
             )
         })?

@@ -4,7 +4,8 @@
 //! publishes no stable release stream, so the stable channel refuses instead of
 //! falling back to upstream's herdr.dev manifest.
 //! Manual `herdr update` downloads and installs the binary.
-//! Background checks only surface availability and release notes.
+//! Background checks surface availability and release notes, and add what
+//! belongs beside the running build (`companion`).
 //! Uses `curl` as a subprocess for HTTP — no additional Rust HTTP dependencies.
 //! JSON parsing uses serde_json (already in deps for persistence).
 
@@ -26,6 +27,8 @@ use serde::{Deserialize, Deserializer};
 
 #[cfg(unix)]
 pub(crate) mod apply;
+#[cfg(unix)]
+mod companion;
 #[cfg(unix)]
 pub(crate) mod guard;
 mod keys;
@@ -241,6 +244,10 @@ struct PreviewManifest {
     endpoint_generation: Option<u32>,
     notes: String,
     assets: BTreeMap<String, AssetRef>,
+    /// Read only by `companion`, so a mistake in it never blocks herdr's update.
+    #[cfg(unix)]
+    #[serde(default)]
+    companions: serde_json::Value,
 }
 
 // ---------------------------------------------------------------------------
@@ -265,6 +272,18 @@ struct ReleaseInfo {
     #[cfg(windows)]
     package_format: String,
     notes_body: String,
+    #[cfg(unix)]
+    companions: serde_json::Value,
+}
+
+/// How this build relates to the one the manifest publishes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Standing {
+    /// The manifest's build is a different, newer commit.
+    UpdateAvailable,
+    /// This is the manifest's build.
+    Current,
+    Other,
 }
 
 impl ReleaseInfo {
@@ -350,12 +369,13 @@ fn release_info_from_preview_manifest(
         #[cfg(windows)]
         package_format: asset.package_format,
         notes_body,
+        #[cfg(unix)]
+        companions: manifest.companions.clone(),
     })
 }
 
-/// Check this fork's signed manifest for the configured channel. Returns the
-/// release only when it is a different, newer commit than this build.
-fn check_latest() -> Result<Option<ReleaseInfo>, String> {
+/// Check this fork's signed manifest for the configured channel.
+fn check_latest() -> Result<(ReleaseInfo, Standing), String> {
     let url = update_manifest_url(UpdateChannel::configured())?;
     let manifest = verify::fetch_signed_manifest(url).map_err(|err| err.to_string())?;
     let release = release_info_from_preview_manifest(&manifest).map_err(|err| err.to_string())?;
@@ -367,7 +387,14 @@ fn check_latest() -> Result<Option<ReleaseInfo>, String> {
             release.label()
         ));
     }
-    Ok(running.is_older_than(&manifest).then_some(release))
+    let standing = if running.is_older_than(&manifest) {
+        Standing::UpdateAvailable
+    } else if running.is_build(&manifest) {
+        Standing::Current
+    } else {
+        Standing::Other
+    };
+    Ok((release, standing))
 }
 
 // ---------------------------------------------------------------------------
@@ -454,7 +481,8 @@ impl Drop for DownloadedUpdate {
 /// Download a release to a prepared executable temp file without touching the running server.
 #[cfg(not(windows))]
 fn download_update(release: &ReleaseInfo) -> Result<DownloadedUpdate, String> {
-    let current_exe = env::current_exe().map_err(|e| format!("can't find current binary: {e}"))?;
+    let current_exe =
+        state::current_exe().map_err(|e| format!("can't find current binary: {e}"))?;
 
     let parent = current_exe.parent().ok_or("can't find binary directory")?;
 
@@ -755,27 +783,30 @@ fn plan_running_server_updates(
         )
         .map_err(|err| {
             format!(
-                "failed to read status for herdr target {} at {}: {err}. stop it with `{}` and run `herdr update` again",
+                "failed to read status for herdrup target {} at {}: {err}. stop it with `{}` and run `{cli} update` again",
                 target.label,
                 target.socket_path.display(),
-                target.stop_command
+                target.stop_command,
+                cli = crate::brand::cli_name()
             )
         })? {
             Some(server) => server,
             None if target.must_be_running => {
                 return Err(format!(
-                        "herdr target {} looked running, but its status API did not respond at {}. stop it with `{}` and run `herdr update` again",
+                        "herdrup target {} looked running, but its status API did not respond at {}. stop it with `{}` and run `{cli} update` again",
                     target.label,
                     target.socket_path.display(),
-                    target.stop_command
+                    target.stop_command,
+                    cli = crate::brand::cli_name()
                 ));
             }
             None if client_protocol_server_is_running_at(&target.client_socket_path) => {
                 return Err(format!(
-                    "herdr target {} has a client socket, but its status API did not respond at {}. stop it with `{}` and run `herdr update` again",
+                    "herdrup target {} has a client socket, but its status API did not respond at {}. stop it with `{}` and run `{cli} update` again",
                     target.label,
                     target.socket_path.display(),
-                    target.stop_command
+                    target.stop_command,
+                    cli = crate::brand::cli_name()
                 ));
             }
             None => continue,
@@ -790,8 +821,9 @@ fn plan_running_server_updates(
 
     if plans.is_empty() && target_client_protocol_server_is_running()? {
         return Err(format!(
-            "a herdr server is listening, but its status API is unavailable; try `{}`, or stop the old server process manually, then run `herdr update` again",
-            crate::session::local_stop_command()
+            "a herdrup server is listening, but its status API is unavailable; try `{}`, or stop the old server process manually, then run `{cli} update` again",
+            crate::session::local_stop_command(),
+            cli = crate::brand::cli_name()
         ));
     }
 
@@ -831,9 +863,10 @@ fn running_update_targets() -> Result<Vec<RunningUpdateTarget>, String> {
             name: None,
             label: socket_path.display().to_string(),
             stop_command: format!(
-                "{}={} herdr server stop",
+                "{}={} {} server stop",
                 crate::api::SOCKET_PATH_ENV_VAR,
-                socket_path.display()
+                socket_path.display(),
+                crate::brand::cli_name()
             ),
             attach_command: None,
             client_socket_path: crate::server::socket_paths::client_socket_path_from_overrides(
@@ -846,7 +879,7 @@ fn running_update_targets() -> Result<Vec<RunningUpdateTarget>, String> {
     }
 
     let sessions = crate::session::list_sessions()
-        .map_err(|err| format!("failed to list herdr sessions: {err}"))?;
+        .map_err(|err| format!("failed to list herdrup sessions: {err}"))?;
     Ok(sessions
         .into_iter()
         .map(|session| RunningUpdateTarget {
@@ -861,9 +894,13 @@ fn running_update_targets() -> Result<Vec<RunningUpdateTarget>, String> {
                 Some(&session.name)
             }),
             attach_command: Some(if session.default {
-                "herdr".to_string()
+                crate::brand::cli_name().to_string()
             } else {
-                format!("herdr session attach {}", session.name)
+                format!(
+                    "{} session attach {}",
+                    crate::brand::cli_name(),
+                    session.name
+                )
             }),
             label: session.name.clone(),
             client_socket_path: crate::session::client_socket_path_for(if session.default {
@@ -886,7 +923,7 @@ fn target_client_protocol_server_is_running() -> Result<bool, String> {
     }
 
     let sessions = crate::session::list_sessions()
-        .map_err(|err| format!("failed to list herdr sessions: {err}"))?;
+        .map_err(|err| format!("failed to list herdrup sessions: {err}"))?;
     Ok(sessions.into_iter().any(|session| {
         let client_socket = crate::session::client_socket_path_for(if session.default {
             None
@@ -908,7 +945,10 @@ pub(crate) fn parse_self_update_args(args: &[String]) -> Result<SelfUpdateOption
         match arg.as_str() {
             "--handoff" => options.live_handoff = true,
             "--help" | "-h" => {
-                return Err("usage: herdr update [--handoff]".to_string());
+                return Err(format!(
+                    "usage: {} update [--handoff]",
+                    crate::brand::cli_name()
+                ));
             }
             _ => return Err(format!("unknown update option: {arg}")),
         }
@@ -923,7 +963,10 @@ fn prompt_to_stop_old_servers_before_update(
 ) -> Result<bool, String> {
     if !io::stdin().is_terminal() {
         return Err(
-            "one or more Herdr sessions must stop for this update. Stop running Herdr sessions when ready, then run `herdr update` again from an interactive terminal."
+            format!(
+            "one or more herdrup sessions must stop for this update. Stop running herdrup sessions when ready, then run `{} update` again from an interactive terminal.",
+            crate::brand::cli_name()
+        )
                 .to_string(),
         );
     }
@@ -1054,7 +1097,7 @@ fn prompt_to_complete_plain_update(
     let (singular, plural) = target_group_nouns(&plans);
     let noun = if plans.len() == 1 { singular } else { plural };
     eprintln!(
-        "To complete the update, Herdr must stop {} running {}.",
+        "To complete the update, herdrup must stop {} running {}.",
         plans.len(),
         noun
     );
@@ -1114,7 +1157,7 @@ fn print_running_session_update_summary(
     release: &ReleaseInfo,
     options: SelfUpdateOptions,
 ) {
-    eprintln!("running herdr targets:");
+    eprintln!("running herdrup targets:");
     for plan in plans {
         if options.live_handoff {
             let capability = if server_supports_live_handoff(&plan.server) {
@@ -1199,7 +1242,8 @@ fn prompt_to_stop_old_server_after_failed_handoff(
     eprintln!("  server: v{}", version_label(status.version.as_deref()));
     eprintln!("  installed: {}", release.label());
     eprintln!(
-        "you can keep using the old server, or stop it now so the next `herdr` start uses {}.",
+        "you can keep using the old server, or stop it now so the next `{}` start uses {}.",
+        crate::brand::cli_name(),
         release.label()
     );
     eprintln!("stopping the old server will exit its pane processes.");
@@ -1266,13 +1310,13 @@ fn recover_failed_live_handoff_for_update(
         FailedHandoffServerState::NoServerResponding => {
             if let Some(command) = plan.attach_command() {
                 eprintln!(
-                    "no herdr server is responding for session {}. the binary was updated; run `{command}` to start {}.",
+                    "no herdrup server is responding for session {}. the binary was updated; run `{command}` to start {}.",
                     plan.label(),
                     release.label()
                 );
             } else {
                 eprintln!(
-                    "no herdr server is responding at {}. the binary was updated; restart with the same socket override to use {}.",
+                    "no herdrup server is responding at {}. the binary was updated; restart with the same socket override to use {}.",
                     plan.socket_path().display(),
                     release.label()
                 );
@@ -1281,7 +1325,7 @@ fn recover_failed_live_handoff_for_update(
         }
         FailedHandoffServerState::Unknown(status_error) => {
             eprintln!(
-                "herdr could not determine server state for {} {} after the failed handoff: {status_error}",
+                "herdrup could not determine server state for {} {} after the failed handoff: {status_error}",
                 plan.target_noun(),
                 plan.label()
             );
@@ -1571,7 +1615,7 @@ fn print_running_session_update_outcomes(
     release: &ReleaseInfo,
 ) {
     if outcomes.is_empty() {
-        eprintln!("run herdr again.");
+        eprintln!("run {} again.", crate::brand::cli_name());
         return;
     }
 
@@ -1618,7 +1662,7 @@ fn print_running_session_update_outcomes(
                         release.label()
                     ),
                     None => eprintln!(
-                        "Run `{}`, then restart Herdr with the same socket override when ready to use {}.",
+                        "Run `{}`, then restart herdrup with the same socket override when ready to use {}.",
                         outcome.stop_command,
                         release.label()
                     ),
@@ -1678,13 +1722,18 @@ fn print_running_session_update_outcomes(
 pub(crate) fn update_install_command() -> &'static str {
     if is_package_manager_managed_install() {
         FORK_INSTALL_COMMAND
+    } else if crate::brand::cli_name() == crate::brand::PRODUCT_NAME {
+        "herdrup update"
     } else {
         HERDR_UPDATE_COMMAND
     }
 }
 
 pub(crate) fn update_install_instruction(install_command: &str) -> String {
-    format!("detach, run `{install_command}`, then run Herdr again to reconnect")
+    format!(
+        "detach, run `{install_command}`, then run {} again to reconnect",
+        crate::brand::PRODUCT_NAME
+    )
 }
 
 fn is_package_manager_managed_install() -> bool {
@@ -1726,7 +1775,7 @@ pub(crate) fn preview_channel_rejection_for_current_install() -> Option<&'static
 pub(crate) fn package_manager_channel_update_guidance_for_current_install() -> Option<&'static str>
 {
     if is_package_manager_managed_install() {
-        Some("A package-manager upgrade may install upstream Herdr, not this fork; install HerdrUp directly with `curl -fsSL https://herdrup.app/install.sh | sh`.")
+        Some("A package-manager upgrade may install upstream Herdr, not this fork; install herdrup directly with `curl -fsSL https://herdrup.app/install.sh | sh`.")
     } else {
         None
     }
@@ -1737,7 +1786,7 @@ fn preview_channel_rejection_for_exe_path(path: &Path) -> Option<&'static str> {
         || is_mise_managed_exe_path_following_links(path)
         || is_nix_store_exe_path_following_links(path)
     {
-        Some("Preview updates require a direct HerdrUp install; a package-manager upgrade may install upstream Herdr. Use `curl -fsSL https://herdrup.app/install.sh | sh` instead")
+        Some("Preview updates require a direct herdrup install; a package-manager upgrade may install upstream Herdr. Use `curl -fsSL https://herdrup.app/install.sh | sh` instead")
     } else {
         None
     }
@@ -1881,25 +1930,28 @@ pub fn self_update(options: SelfUpdateOptions) -> Result<Version, String> {
 
     if is_package_manager_managed_install() {
         return Err(format!(
-            "self-update is disabled for package-managed installs; a package-manager upgrade may install upstream Herdr, not HerdrUp. Install HerdrUp directly with `{FORK_INSTALL_COMMAND}`"
+            "self-update is disabled for package-managed installs; a package-manager upgrade may install upstream Herdr, not herdrup. Install herdrup directly with `{FORK_INSTALL_COMMAND}`"
         ));
     }
 
     if running_inside_herdr() {
-        return Err("run `herdr update` outside herdr after detaching from the session".into());
+        return Err(format!(
+            "run `{} update` outside herdrup after detaching from the session",
+            crate::brand::cli_name()
+        ));
     }
 
     eprintln!("checking {} channel for updates...", channel.as_str());
 
     let current = Version::current();
 
-    let release = match check_latest()? {
-        Some(r) => r,
-        None => {
-            eprintln!("already up to date ({})", crate::build_info::version());
-            return Ok(current);
-        }
-    };
+    let (release, standing) = check_latest()?;
+    if standing != Standing::UpdateAvailable {
+        eprintln!("already up to date ({})", crate::build_info::version());
+        #[cfg(unix)]
+        complete_current_install(&release, standing, |line| eprintln!("{line}"));
+        return Ok(current);
+    }
 
     if let Some(commit) = &release.commit {
         tracing::info!(commit = %commit, build_id = ?release.build_id, "selected preview update build");
@@ -1925,7 +1977,7 @@ pub fn self_update(options: SelfUpdateOptions) -> Result<Version, String> {
         eprintln!("installed {}", release.label());
         print_outdated_integration_notice_with_updated_binary(&updated_exe);
         eprintln!(
-            "Open a new terminal, or reconnect SSH, then start Herdr again to use the updated client. Running servers remain active; restart them later only if you need server-side changes from {}.",
+            "Open a new terminal, or reconnect SSH, then start herdrup again to use the updated client. Running servers remain active; restart them later only if you need server-side changes from {}.",
             release.label()
         );
         print_saved_machine_update_notice();
@@ -1944,8 +1996,11 @@ pub fn self_update(options: SelfUpdateOptions) -> Result<Version, String> {
         if !options.live_handoff
             && !prompt_to_complete_plain_update(&server_update_decisions, &release)?
         {
-            eprintln!("Herdr was not updated.");
-            eprintln!("Stop running Herdr sessions when ready, then run `herdr update` again.");
+            eprintln!("herdrup was not updated.");
+            eprintln!(
+                "Stop running herdrup sessions when ready, then run `{} update` again.",
+                crate::brand::cli_name()
+            );
             return Ok(current);
         }
         install_downloaded_update(downloaded_update)?;
@@ -1961,6 +2016,10 @@ pub fn self_update(options: SelfUpdateOptions) -> Result<Version, String> {
             server_update_decisions,
         )?;
         print_outdated_integration_notice_with_updated_binary(&updated_exe);
+        #[cfg(unix)]
+        companion::complete(&release.companions, &updated_exe, |line| {
+            eprintln!("{line}")
+        });
 
         print_running_session_update_outcomes(&server_update_outcomes, &release);
         print_saved_machine_update_notice();
@@ -1998,12 +2057,13 @@ fn saved_machine_update_notice_lines(
     }
     let mut lines = vec![
         String::new(),
-        "your SSH machines run their own herdr and may be older:".to_string(),
+        "your SSH machines run their own herdrup and may be older:".to_string(),
     ];
     lines.extend(labels.into_iter().map(|label| format!("  {label}")));
-    lines.push(
-        "run `herdr update` on each one. it will tell you what to restart there.".to_string(),
-    );
+    lines.push(format!(
+        "run `{} update` on each one. it will tell you what to restart there.",
+        crate::brand::cli_name()
+    ));
     lines
 }
 
@@ -2020,7 +2080,7 @@ impl KeptServer<'_> {
     fn reconnect(&self) -> String {
         match self.attach_command {
             Some(attach) => format!("`{attach}`"),
-            None => "herdr with the same socket override".to_string(),
+            None => format!("{} with the same socket override", crate::brand::cli_name()),
         }
     }
 }
@@ -2084,7 +2144,22 @@ fn print_outdated_integration_notice_with_updated_binary(updated_exe: &Path) {
     }
 }
 
-/// Background update check: only surface availability and release notes.
+/// When the published build is the one that runs, add what it comes with. An
+/// older build's updater may not have known about it, or a download failed.
+#[cfg(unix)]
+fn complete_current_install(release: &ReleaseInfo, standing: Standing, say: impl FnMut(String)) {
+    // An update in progress does this itself once it has succeeded.
+    if standing != Standing::Current || state::UpdateDirs::current().load_settled().1 {
+        return;
+    }
+    match state::install_path() {
+        Ok(herdr) => companion::complete(&release.companions, &herdr, say),
+        Err(err) => tracing::warn!(%err, "can't find the installed herdr"),
+    }
+}
+
+/// Background update check: surface availability and release notes, and add
+/// what belongs beside the running build. It never installs a newer herdr.
 /// Runs in a background thread at startup.
 pub fn auto_update(events: crate::events::AppEventSender) {
     crate::logging::update_check_started();
@@ -2111,14 +2186,18 @@ pub fn auto_update(events: crate::events::AppEventSender) {
 
     if is_package_manager_managed_install() {
         crate::logging::update_check_failed(
-            "package-managed Herdr cannot be upgraded to this fork; install HerdrUp directly instead",
+            "package-managed Herdr cannot be upgraded to this fork; install herdrup directly instead",
         );
         return;
     }
 
     let release = match check_latest() {
-        Ok(Some(r)) => r,
-        Ok(None) => return,
+        Ok((release, Standing::UpdateAvailable)) => release,
+        Ok(_latest) => {
+            #[cfg(unix)]
+            complete_current_install(&_latest.0, _latest.1, |line| tracing::info!("{line}"));
+            return;
+        }
         Err(err) => {
             crate::logging::update_check_failed(&err);
             return;
@@ -2213,7 +2292,7 @@ mod tests {
             saved_machine_update_notice_lines(&profiles),
             [
                 "",
-                "your SSH machines run their own herdr and may be older:",
+                "your SSH machines run their own herdrup and may be older:",
                 "  rohan",
                 "  workbox",
                 "run `herdr update` on each one. it will tell you what to restart there.",
@@ -2361,6 +2440,7 @@ mod tests {
             sha256: "0".repeat(64),
             size: 1,
             notes_body: "### Changed\n- One".to_string(),
+            companions: serde_json::Value::Null,
         }
     }
 
@@ -3054,6 +3134,7 @@ mod tests {
             sha256: "0".repeat(64),
             size: 1,
             notes_body: "### Changed\n- One".to_string(),
+            companions: serde_json::Value::Null,
         };
         let plan = RunningServerUpdatePlan {
             target: RunningUpdateTarget {
@@ -3302,6 +3383,7 @@ mod tests {
             sha256: "0".repeat(64),
             size: 1,
             notes_body: "### Changed\n- One".to_string(),
+            companions: serde_json::Value::Null,
         };
 
         let result = live_handoff_server_via_api_for_release_at(

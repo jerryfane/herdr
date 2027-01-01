@@ -1011,7 +1011,7 @@ impl HeadlessServer {
         // does not change across the handoff); every step after the handoff commits is then
         // uniformly non-fatal, avoiding a post-commit error that would skip the old server's
         // shutdown while the new server already owns the panes/sockets.
-        let live = std::env::current_exe()?;
+        let live = crate::update::state::current_exe()?;
 
         // Validate-before-swap: run the handoff FIRST (spawns + validates the replacement from the
         // staged binary and commits), with the live path untouched, so a failed handoff leaves the

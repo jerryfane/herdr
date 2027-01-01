@@ -746,7 +746,10 @@ pub(crate) fn tailscale_cli_candidates() -> Vec<super::TailscaleCliCandidate> {
 pub(crate) fn private_lan_ipv4() -> std::io::Result<Option<std::net::Ipv4Addr>> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
-        "LAN pairing is not available on macOS in this build. Connect Tailscale and run `herdr pair` without `--lan`.",
+        format!(
+            "LAN pairing is not available on macOS in this build. Connect Tailscale and run `{} pair` without `--lan`.",
+            crate::brand::cli_name()
+        ),
     ))
 }
 
@@ -755,7 +758,11 @@ pub(crate) fn lan_pairing_help() -> &'static str {
 }
 
 pub(crate) fn ssh_pairing_setup_hint() -> &'static str {
-    "Turn on System Settings > General > Sharing > Remote Login, then run `herdr pair` again."
+    if crate::brand::cli_name() == crate::brand::PRODUCT_NAME {
+        "Turn on System Settings > General > Sharing > Remote Login, then run `herdrup pair` again."
+    } else {
+        "Turn on System Settings > General > Sharing > Remote Login, then run `herdr pair` again."
+    }
 }
 
 pub fn read_clipboard_image() -> Option<ClipboardImage> {
