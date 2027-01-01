@@ -1927,6 +1927,7 @@ impl AppState {
             previous_stop_reason,
             previous_provider_wait,
             previous_setup_required,
+            setup_outside_run,
             suppress_acquisition_completion,
             completion_reset,
         ) = {
@@ -1939,6 +1940,7 @@ impl AppState {
             let previous_stop_reason = terminal.stop_reason();
             let previous_provider_wait = terminal.provider_wait();
             let previous_setup_required = terminal.setup_required();
+            let setup_outside_run = terminal.setup_outside_run;
             let had_completion = terminal.last_agent_completion_seq.is_some() || !previous_seen;
             let resume_revision = terminal.reported_resume_revision();
             let mutation = update(terminal);
@@ -1968,6 +1970,8 @@ impl AppState {
                 || terminal.stop_reason() != previous_stop_reason
                 || terminal.provider_wait() != previous_provider_wait
                 || terminal.setup_required() != previous_setup_required
+                || terminal.input_pending != previous_input_pending
+                || terminal.input_prompt_kind != previous_input_prompt_kind
                 || (completion_reset && had_completion))
                 .then(|| terminal.unchanged_effective_state_change_at(now));
             (
@@ -1982,6 +1986,7 @@ impl AppState {
                 previous_stop_reason,
                 previous_provider_wait,
                 previous_setup_required,
+                setup_outside_run,
                 suppress_acquisition_completion,
                 completion_reset,
             )
@@ -1998,8 +2003,8 @@ impl AppState {
         let agent_released = mutation.agent_released;
         let change = mutation.effective_state_change.or(unchanged_change)?;
         let mut completed_turn = None;
-        // Leaving a setup or sign-in screen ends no turn.
-        let left_setup = previous_setup_required.is_some() && change.state == AgentState::Idle;
+        // Leaving a setup or sign-in ends no turn, unless a run was under it.
+        let left_setup = setup_outside_run && change.state == AgentState::Idle;
         let suppress_completion = force_suppress_completion
             || left_setup
             || (change.state == AgentState::Idle && suppress_acquisition_completion);
@@ -2162,7 +2167,7 @@ impl AppState {
             let terminal = self.terminals.get_mut(&terminal_id)?;
             let previous_input_pending = terminal.input_pending;
             let previous_input_prompt_kind = terminal.input_prompt_kind;
-            if terminal.setup_required() != prompt.and_then(|prompt| prompt.setup_required) {
+            if terminal.screen_setup != prompt.and_then(|prompt| prompt.setup_required) {
                 return self.update_terminal_state(pane_id, |terminal| {
                     Some(terminal.set_setup_prompt_at(prompt, now))
                 });

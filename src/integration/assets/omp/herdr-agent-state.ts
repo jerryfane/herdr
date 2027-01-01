@@ -198,11 +198,32 @@ export function runningBackgroundJobs(ctx: unknown): number | undefined {
 const loginCheckMs = parseDurationEnv("HERDR_OMP_LOGIN_CHECK_MS", 10_000);
 const signInCheckMs = Math.min(loginCheckMs, 2_000);
 
+// How this omp takes in what another process stored or removed, and which
+// providers have a login. Undefined when it has no way known here: a login
+// made elsewhere would then stay unseen, so nothing may wait for one.
+function loginStore(
+  ctx: any,
+): { poll(): Promise<boolean>; providers(): string[] } | undefined {
+  const storage = ctx?.modelRegistry?.authStorage;
+  const credentials = storage?.credentials;
+  if (typeof credentials?.poll === "function") {
+    return {
+      poll: () => credentials.poll(),
+      providers: () => credentials.list().map((each: any) => each.provider),
+    };
+  }
+  // omp before 18.17.
+  if (typeof storage?.pollExternalChanges === "function") {
+    return { poll: () => storage.pollExternalChanges(), providers: () => storage.list() };
+  }
+  return undefined;
+}
+
 // No provider can take a request. omp drops a login whose refresh is refused,
 // so an expired one counts too. False when this omp cannot say.
 function signedOut(ctx: any): boolean {
   try {
-    return ctx?.modelRegistry?.getAvailable?.().length === 0;
+    return loginStore(ctx) !== undefined && ctx.modelRegistry.getAvailable().length === 0;
   } catch {
     return false;
   }
@@ -210,9 +231,8 @@ function signedOut(ctx: any): boolean {
 
 // Some services name their models only once asked with the login. omp does that
 // when it starts and after its own `/login`, not for a login it took in later.
-async function askForModels(registry: any): Promise<void> {
-  const stored = registry.authStorage.credentials.list();
-  for (const provider of new Set<string>(stored.map((each: any) => each.provider))) {
+async function askForModels(registry: any, providers: string[]): Promise<void> {
+  for (const provider of new Set(providers)) {
     await registry.refreshProvider(provider, "online");
   }
 }
@@ -709,19 +729,20 @@ export default function (pi) {
   }
 
   async function checkLogin() {
-    if (checkingLogin) {
+    const ctx: any = jobContext;
+    const store = loginStore(ctx);
+    if (checkingLogin || !store) {
       return;
     }
     checkingLogin = true;
     clearTimer(loginTimer);
-    const ctx: any = jobContext;
-    let required = signInRequired;
+    // A check that fails cannot tell, and must not hold the agent.
+    let required = false;
     try {
-      // Takes in what another omp process stored or removed.
-      const changed = await ctx.modelRegistry.authStorage.credentials.poll();
+      const changed = await store.poll();
       if (signedOut(ctx) && (changed || Date.now() - modelsAskedAt >= loginCheckMs)) {
         modelsAskedAt = Date.now();
-        await askForModels(ctx.modelRegistry);
+        await askForModels(ctx.modelRegistry, store.providers()).catch(() => {});
       }
       required = signedOut(ctx) || (signInRequired && !(await ensureModel(pi, ctx)));
     } catch {}
@@ -867,9 +888,7 @@ export default function (pi) {
     agentActive = ctx?.isIdle?.() === false;
     signInRequired = signedOut(ctx);
     publishState(true);
-    if (ctx.modelRegistry?.authStorage) {
-      void checkLogin();
-    }
+    void checkLogin();
   });
 
   pi.on("credential_disabled", () => {

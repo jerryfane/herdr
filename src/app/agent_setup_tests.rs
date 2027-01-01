@@ -230,6 +230,101 @@ async fn a_login_lost_later_holds_messages_until_it_is_back() {
     assert_eq!(rx.try_recv().unwrap(), bytes::Bytes::from_static(b"hello"));
 }
 
+/// omp's report and its sign-in screen can overlap in any order; the screen
+/// counts for as long as it shows.
+#[tokio::test]
+async fn a_sign_in_screen_outlasts_the_report_it_came_under() {
+    let (mut app, _terminal_id, mut rx) = app_with_omp(true);
+    let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+    let sign_in = Some(AgentSetupRequired {
+        reason: SetupReason::SignIn,
+    });
+    report(&mut app, 2, "blocked", Some("sign_in"));
+    let before = app.event_hub.current_sequence();
+    show(&mut app, screen!("login-picker").1);
+    assert!(
+        app.event_hub.events_after(before).iter().any(|(_, event)| {
+            matches!(
+                event.data,
+                EventData::PaneAgentStatusChanged {
+                    input_pending: true,
+                    ..
+                }
+            )
+        }),
+        "the input the screen waits for is announced"
+    );
+
+    report(&mut app, 3, "idle", None);
+    let agent = app.agent_info(0, pane_id).unwrap();
+    assert_eq!(
+        (agent.agent_status, agent.setup_required),
+        (AgentStatus::Blocked, sign_in)
+    );
+    assert_eq!(send_message(&mut app)["error"]["code"], "agent_blocked");
+    assert!(rx.try_recv().is_err());
+
+    show(&mut app, CHAT[0].1);
+    let agent = app.agent_info(0, pane_id).unwrap();
+    assert_eq!(
+        (agent.agent_status, agent.setup_required),
+        (AgentStatus::Idle, None)
+    );
+}
+
+#[tokio::test]
+async fn a_run_that_ends_under_a_sign_in_screen_is_a_finished_turn() {
+    let picker = screen!("login-picker").1;
+    let (mut app, terminal_id, _rx) = app_with_omp(true);
+
+    report(&mut app, 2, "working", None);
+    show(&mut app, picker);
+    report(&mut app, 3, "idle", None);
+    show(&mut app, CHAT[0].1);
+    assert_eq!(app.state.terminals[&terminal_id].turn, 1);
+
+    // A run can also start under the screen.
+    show(&mut app, picker);
+    report(&mut app, 4, "working", None);
+    report(&mut app, 5, "idle", None);
+    show(&mut app, CHAT[0].1);
+    assert_eq!(app.state.terminals[&terminal_id].turn, 2);
+
+    show(&mut app, picker);
+    show(&mut app, CHAT[0].1);
+    assert_eq!(app.state.terminals[&terminal_id].turn, 2);
+}
+
+/// Without the integration the detector first reports the screen's prompt, then
+/// its state.
+#[tokio::test]
+async fn a_detected_sign_in_screen_ends_only_the_turn_it_covered() {
+    let (mut app, terminal_id, _rx) = app_with_omp(false);
+    let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+    let detect = |app: &mut App, state| {
+        app.handle_internal_event(AppEvent::StateChanged {
+            pane_id,
+            runtime_epoch: None,
+            agent: Some(Agent::Omp),
+            state,
+            visible_blocker: state == AgentState::Blocked,
+            visible_working: state == AgentState::Working,
+            process_exited: false,
+            observed_at: std::time::Instant::now(),
+        });
+    };
+    for (run, turns) in [(false, 0), (true, 1)] {
+        if run {
+            detect(&mut app, AgentState::Working);
+        }
+        show(&mut app, screen!("login-picker").1);
+        detect(&mut app, AgentState::Blocked);
+        show(&mut app, CHAT[0].1);
+        detect(&mut app, AgentState::Idle);
+        assert_eq!(app.state.terminals[&terminal_id].turn, turns, "run: {run}");
+    }
+}
+
 #[tokio::test]
 async fn a_message_is_refused_unwritten_until_the_sign_in_is_gone() {
     for integration in [false, true] {

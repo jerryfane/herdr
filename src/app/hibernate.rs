@@ -902,6 +902,7 @@ impl App {
         terminal.state = AgentState::Unknown;
         terminal.input_pending = false;
         terminal.screen_setup = None;
+        terminal.setup_outside_run = false;
         terminal.revision = terminal.revision.saturating_add(1);
         self.hibernate_sweep.waking.insert(terminal_id.clone());
         tracing::info!(terminal = %terminal_id, attempt, "waking hibernated agent");
