@@ -171,10 +171,10 @@ pub struct App {
     /// managed respawn without accepting unrelated retired-runtime exits during
     /// the no-runtime replacement window.
     pub(crate) expected_pane_exit_epochs: HashMap<crate::layout::PaneId, u64>,
-    /// Panes whose agent is being stopped for a relaunch, with the time by which
-    /// their exit must have come. Until the exit or that time, nothing may start
-    /// the relaunch: the old process still holds the session.
-    pub(crate) relaunch_stops: HashMap<crate::layout::PaneId, std::time::Instant>,
+    /// Panes whose agent is being stopped for a relaunch. While a pane is listed
+    /// nothing may start the relaunch: the old process still holds the session. Its
+    /// exit ends the entry, or [`App::expire_relaunch_stops`] if that never comes.
+    pub(crate) relaunch_stops: HashMap<crate::layout::PaneId, runtime::RelaunchStop>,
     pub event_tx: crate::events::AppEventSender,
     pub(crate) event_rx: crate::events::AppEventReceiver,
     pub(crate) api_rx: tokio::sync::mpsc::UnboundedReceiver<crate::api::ApiRequestMessage>,

@@ -6,6 +6,41 @@ use std::time::Duration;
 use super::{
     background_update_check_enabled, App, AUTO_UPDATE_CHECK_INTERVAL, MIN_RENDER_INTERVAL,
 };
+
+/// An agent being stopped so that its pane relaunches it.
+#[derive(Debug)]
+pub(crate) struct RelaunchStop {
+    /// When the pane's exit must have come.
+    pub(crate) until: Instant,
+    #[cfg_attr(not(unix), allow(dead_code))] // Live handoff is unix only.
+    pub(crate) agent_pid: u32,
+    pub(crate) session_copy: Option<SessionCopy>,
+}
+
+/// The transcript an account swap copied for the relaunched agent.
+#[derive(Debug)]
+pub(crate) struct SessionCopy {
+    pub(crate) source: std::path::PathBuf,
+    pub(crate) target: std::path::PathBuf,
+}
+
+impl SessionCopy {
+    /// Copy again if the agent wrote to its transcript after the copy was made.
+    fn refresh(&self) {
+        let len = |path: &std::path::Path| std::fs::metadata(path).ok().map(|meta| meta.len());
+        if len(&self.source) <= len(&self.target) {
+            return;
+        }
+        if let Err(err) = std::fs::copy(&self.source, &self.target) {
+            tracing::warn!(
+                target_file = %self.target.display(),
+                err = %err,
+                "could not copy what the agent saved last to its new account"
+            );
+        }
+    }
+}
+
 fn retain_detached_process_after_wait(
     pid: u32,
     result: std::io::Result<Option<std::process::ExitStatus>>,
@@ -28,7 +63,7 @@ impl App {
     }
 
     pub(crate) fn shutdown_terminal_runtime(&mut self, terminal_id: crate::terminal::TerminalId) {
-        if let Some(runtime) = self.detach_terminal_runtime_for_shutdown(&terminal_id) {
+        if let Some((runtime, _)) = self.detach_terminal_runtime_for_shutdown(&terminal_id) {
             runtime.shutdown();
         }
     }
@@ -42,7 +77,7 @@ impl App {
         agent_pids: Vec<u32>,
         grace: std::time::Duration,
     ) {
-        if let Some(runtime) = self.detach_terminal_runtime_for_shutdown(terminal_id) {
+        if let Some((runtime, _)) = self.detach_terminal_runtime_for_shutdown(terminal_id) {
             runtime.shutdown_gracefully_in_background(agent_pids, grace);
         }
     }
@@ -50,26 +85,86 @@ impl App {
     /// Stop a terminal whose armed resume plan relaunches its agent, without
     /// blocking the event loop. The agent gets the configured stop grace to save
     /// and release its session, and the relaunch waits until it is gone: a second
-    /// process on a session still in use opens a copy of it.
+    /// process on a session still in use opens a copy of it. `session_copy` is
+    /// brought up to date with what the agent saved last before the relaunch.
     pub(crate) fn stop_terminal_runtime_for_relaunch(
         &mut self,
         terminal_id: &crate::terminal::TerminalId,
+        session_copy: Option<SessionCopy>,
     ) {
         let Some(agent_pid) = self.running_agent_pid(terminal_id) else {
             self.shutdown_terminal_runtime(terminal_id.clone());
             return;
         };
-        let grace =
-            std::time::Duration::from_secs(u64::from(self.hibernate_config.stop_grace_seconds));
-        if let Some((_, pane_id)) = self.state.pane_location_for_terminal(terminal_id) {
-            let now = Instant::now();
+        let Some((runtime, pane_id)) = self.detach_terminal_runtime_for_shutdown(terminal_id)
+        else {
+            return;
+        };
+        let (grace, until) = self.stop_grace_and_deadline(Instant::now());
+        if let Some(pane_id) = pane_id {
             self.relaunch_stops.insert(
                 pane_id,
-                now.checked_add(super::hibernate::drain_timeout(grace))
-                    .unwrap_or(now),
+                RelaunchStop {
+                    until,
+                    agent_pid,
+                    session_copy,
+                },
             );
         }
-        self.stop_terminal_runtime_gracefully(terminal_id, vec![agent_pid], grace);
+        runtime.shutdown_gracefully_in_background(vec![agent_pid], grace);
+    }
+
+    /// The agent stopped for a relaunch is gone: the relaunch may start.
+    pub(crate) fn finish_relaunch_stop(&mut self, pane_id: crate::layout::PaneId) {
+        if let Some(copy) = self
+            .relaunch_stops
+            .remove(&pane_id)
+            .and_then(|stop| stop.session_copy)
+        {
+            copy.refresh();
+        }
+    }
+
+    pub(crate) fn next_relaunch_stop_deadline(&self) -> Option<Instant> {
+        self.relaunch_stops.values().map(|stop| stop.until).min()
+    }
+
+    /// Relaunch the agents whose pane never reported its exit, also without a client
+    /// attached. Returns whether anything changed.
+    pub(crate) fn expire_relaunch_stops(&mut self, now: Instant) -> bool {
+        let overdue: Vec<_> = self
+            .relaunch_stops
+            .iter()
+            .filter(|(_, stop)| now >= stop.until)
+            .map(|(pane_id, _)| *pane_id)
+            .collect();
+        let mut changed = false;
+        for pane_id in overdue {
+            tracing::warn!(
+                pane = pane_id.raw(),
+                "a restarted agent's pane did not report its exit in time; relaunching"
+            );
+            self.finish_relaunch_stop(pane_id);
+            // Its exit, if it ever comes, is now a retired runtime's.
+            self.expected_pane_exit_epochs.remove(&pane_id);
+            changed |= self.resume_pending_agent_for_pane(pane_id).changed();
+        }
+        changed
+    }
+
+    /// Wait until the agents being stopped for a relaunch are gone. For a live
+    /// handoff: the replacement server relaunches them at once, and this server's
+    /// stops end with its process.
+    #[cfg(unix)]
+    pub(crate) fn wait_for_relaunch_stops(&self) {
+        for stop in self.relaunch_stops.values() {
+            while crate::platform::process_exists(stop.agent_pid) && Instant::now() < stop.until {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            if let Some(copy) = &stop.session_copy {
+                copy.refresh();
+            }
+        }
     }
 
     /// Unregister a terminal's runtime and expect its exit, leaving the caller
@@ -77,7 +172,10 @@ impl App {
     fn detach_terminal_runtime_for_shutdown(
         &mut self,
         terminal_id: &crate::terminal::TerminalId,
-    ) -> Option<crate::terminal::TerminalRuntime> {
+    ) -> Option<(
+        crate::terminal::TerminalRuntime,
+        Option<crate::layout::PaneId>,
+    )> {
         // The agent process goes with its terminal, and its control socket too.
         #[cfg(unix)]
         self.agent_controls.remove(terminal_id.as_str());
@@ -85,17 +183,18 @@ impl App {
             registry.unregister_terminal(terminal_id);
         }
         let runtime = self.terminal_runtimes.remove(terminal_id)?;
-        if let Some(pane_id) = self.state.workspaces.iter().find_map(|workspace| {
+        let pane_id = self.state.workspaces.iter().find_map(|workspace| {
             workspace.tabs.iter().find_map(|tab| {
                 tab.panes.iter().find_map(|(pane_id, pane)| {
                     (&pane.attached_terminal_id == terminal_id).then_some(*pane_id)
                 })
             })
-        }) {
+        });
+        if let Some(pane_id) = pane_id {
             self.expected_pane_exit_epochs
                 .insert(pane_id, runtime.epoch());
         }
-        Some(runtime)
+        Some((runtime, pane_id))
     }
 
     pub(crate) fn shutdown_detached_terminal_runtimes(&mut self) {
@@ -470,6 +569,7 @@ impl App {
             self.next_agent_manifest_update_check,
             self.agent_metadata_deadline,
             self.pending_agent_resume_deadline,
+            self.next_relaunch_stop_deadline(),
             self.pending_host_appearance_deadline,
             self.session_save_deadline,
             self.prompt_log_deadline,

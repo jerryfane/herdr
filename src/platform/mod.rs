@@ -968,6 +968,11 @@ pub(crate) const SERVER_DAEMON_ARGS: &[&str] = &["server"];
 #[cfg(not(windows))]
 pub const SESSION_OUTLIVES_SHELL: bool = true;
 
+/// Whether [`Signal::Terminate`] asks a process to end. Where it does not, closing the
+/// pane's terminal does.
+#[cfg(not(windows))]
+pub const TERMINATE_ASKS_TO_EXIT: bool = true;
+
 /// Keeps process ids from being given to other processes. Only Windows can do that.
 #[cfg(not(windows))]
 #[derive(Debug)]
