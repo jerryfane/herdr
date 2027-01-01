@@ -3520,6 +3520,17 @@ impl HeadlessServer {
                 .handle_deferred_topics_request(msg.request, msg.respond_to);
             return changed;
         }
+        #[cfg(unix)]
+        if matches!(
+            &msg.request.method,
+            api::schema::Method::AgentCommandsList(_) | api::schema::Method::AgentCommandsRun(_)
+        ) {
+            // Answered from a worker thread: omp takes seconds to start, and a
+            // command's answer has to appear on the agent's screen.
+            self.app
+                .handle_deferred_agent_commands_request(msg.request, msg.respond_to);
+            return changed;
+        }
         if matches!(
             &msg.request.method,
             api::schema::Method::AgentTranscript(_) | api::schema::Method::AgentTranscriptImage(_)

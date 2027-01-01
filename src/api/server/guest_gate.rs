@@ -6009,6 +6009,23 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_guest_cannot_list_or_run_agent_commands_even_on_its_granted_agent() {
+        let harness = start("agent-commands");
+        let guest = harness.admit();
+        for target in [guest.grant.terminal_id.clone(), harness.pane_ids[0].clone()] {
+            for request in [
+                json!({"id": "x", "method": "agent.commands.list", "params": {"target": target}}),
+                json!({"id": "x", "method": "agent.commands.run",
+                    "params": {"target": target, "command": "/context"}}),
+            ] {
+                let lines = harness.call(&guest, request.clone());
+                assert_eq!(code(&lines), "guest_forbidden", "{request} -> {lines:?}");
+            }
+        }
+        assert!(harness.pty_text(0, Duration::from_millis(200)).is_empty());
+    }
+
+    #[test]
     fn forged_and_alias_qualified_targets_never_reach_another_pane() {
         let harness = start("forged");
         let guest = harness.admit();

@@ -129,6 +129,8 @@ const TABLE: &[(&str, &str)] = &[
     ("agent.answer", "chat"),
     ("agent.answer_form", "chat"),
     ("agent.dismiss_ask", "chat"),
+    ("agent.commands.list", "chat"),
+    ("agent.commands.run", "chat"),
     ("agent.restart", "terminal"),
     ("agent.transfer_session", "terminal"),
     ("accounts.list", "terminal"),

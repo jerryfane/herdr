@@ -1,6 +1,8 @@
 use std::time::{Duration, Instant};
 
 pub(crate) mod accounts;
+#[cfg(unix)]
+mod agent_commands;
 pub(crate) mod agent_files;
 mod agent_view;
 pub(super) mod agents;
@@ -2174,6 +2176,22 @@ impl App {
                     request.id,
                     "invalid_request",
                     "agent.files is handled asynchronously by the app runtime",
+                );
+            }
+            #[cfg(unix)]
+            Method::AgentCommandsList(_) | Method::AgentCommandsRun(_) => {
+                return responses::encode_error(
+                    request.id,
+                    "invalid_request",
+                    "agent.commands.* is handled asynchronously by the app runtime",
+                );
+            }
+            #[cfg(not(unix))]
+            Method::AgentCommandsList(_) | Method::AgentCommandsRun(_) => {
+                return responses::encode_error(
+                    request.id,
+                    "agent_commands_unavailable",
+                    "agent commands are not available on this system",
                 );
             }
             Method::AgentWait(_) => {

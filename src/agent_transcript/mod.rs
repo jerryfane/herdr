@@ -1075,6 +1075,38 @@ pub(crate) fn pending_ask(session_path: &Path) -> std::io::Result<Option<Pending
     }
 }
 
+/// The model and thinking level a session last changed to.
+#[cfg(unix)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ModelSelection {
+    /// `PROVIDER/ID`.
+    pub(crate) model: Option<String>,
+    /// The level in use, `off` included.
+    pub(crate) thinking: Option<String>,
+    /// omp picks the level per turn.
+    pub(crate) auto_thinking: bool,
+}
+
+/// What the session file says its agent uses now.
+#[cfg(unix)]
+pub(crate) fn model_selection(session_path: &Path) -> std::io::Result<ModelSelection> {
+    let read = with_index(session_path, |view| {
+        let change = view.thinking_change()?.unwrap_or_default();
+        Ok(ModelSelection {
+            model: view
+                .selected_model()?
+                .map(|(provider, id)| format!("{provider}/{id}")),
+            auto_thinking: change.configured.as_deref() == Some("auto"),
+            thinking: change.thinking_level.filter(|level| level != "inherit"),
+        })
+    });
+    match read {
+        Ok(selection) => Ok(selection),
+        Err(TranscriptError::Unavailable(error)) => Err(error),
+        Err(other) => Err(std::io::Error::other(other.message())),
+    }
+}
+
 /// The pending `ask` and, for a form ask, its form HTML
 /// (`agent.answer_form` drives the form from it).
 pub(crate) fn pending_ask_with_form(
@@ -1315,6 +1347,15 @@ impl Cursor {
             _ => Err(TranscriptError::CursorExpired),
         }
     }
+}
+
+/// A `thinking_level_change` entry.
+#[derive(Default, serde::Deserialize)]
+struct ThinkingLevelChange {
+    #[serde(rename = "thinkingLevel", default)]
+    thinking_level: Option<String>,
+    #[serde(default)]
+    configured: Option<String>,
 }
 
 struct View<'a> {
@@ -1925,21 +1966,18 @@ impl View<'_> {
         }))
     }
 
+    fn thinking_change(&self) -> Result<Option<ThinkingLevelChange>, TranscriptError> {
+        match self.index.thinking_record() {
+            Some(record) => self.parse(record),
+            None => Ok(None),
+        }
+    }
+
     /// The newest `thinking_level_change`: its level when it is a real effort
     /// (not off, inherit or unknown), and whether omp picks it per turn.
     /// Entries older than the `configured` field fall back to `thinkingLevel`.
     fn thinking_level(&self) -> Result<(Option<String>, bool), TranscriptError> {
-        #[derive(serde::Deserialize)]
-        struct ThinkingLevelChange {
-            #[serde(rename = "thinkingLevel", default)]
-            thinking_level: Option<String>,
-            #[serde(default)]
-            configured: Option<String>,
-        }
-        let Some(record) = self.index.thinking_record() else {
-            return Ok((None, false));
-        };
-        let Some(change) = self.parse::<ThinkingLevelChange>(record)? else {
+        let Some(change) = self.thinking_change()? else {
             return Ok((None, false));
         };
         let level = change

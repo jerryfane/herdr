@@ -135,6 +135,23 @@ pub enum ResponseResult {
     AskDismissed {
         dismissed: bool,
     },
+    /// `agent.commands.list`: the agent's slash commands, the models it can
+    /// use now, and which one it uses.
+    AgentCommands {
+        commands: Vec<super::agent_commands::AgentCommand>,
+        models: Vec<super::agent_commands::AgentModel>,
+        current: super::agent_commands::AgentModelChoice,
+        /// False when the agent has no model it can use.
+        signed_in: bool,
+    },
+    /// `agent.commands.run`: what the agent did with the command.
+    AgentCommandRun {
+        status: super::agent_commands::AgentCommandRunStatus,
+        /// What it printed, as plain text.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output: Option<String>,
+        current: super::agent_commands::AgentModelChoice,
+    },
     /// `agent.avatar.set`: the agent's picture now, `null` once cleared.
     AgentAvatarSet {
         avatar: Option<super::agents::AgentAvatar>,

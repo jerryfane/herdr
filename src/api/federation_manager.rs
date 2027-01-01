@@ -144,6 +144,8 @@ struct PeerRouteState {
     ask_form: AtomicBool,
     /// The peer's latest poll advertised `ask_dismiss`.
     ask_dismiss: AtomicBool,
+    /// The peer's latest poll advertised `agent_commands`.
+    agent_commands: AtomicBool,
     /// The peer's latest poll advertised `agent_topics`.
     agent_topics: AtomicBool,
     /// The peer's latest poll advertised `agent_transcript_topic`.
@@ -190,6 +192,7 @@ impl PeerRoute {
                 rename_preconditions: AtomicBool::new(false),
                 ask_form: AtomicBool::new(false),
                 ask_dismiss: AtomicBool::new(false),
+                agent_commands: AtomicBool::new(false),
                 agent_topics: AtomicBool::new(false),
                 agent_transcript_topic: AtomicBool::new(false),
                 agent_topics_switch: AtomicBool::new(false),
@@ -263,6 +266,10 @@ impl PeerRoute {
         );
         self.state.ask_dismiss.store(
             capabilities.is_some_and(|capabilities| capabilities.ask_dismiss),
+            Ordering::Release,
+        );
+        self.state.agent_commands.store(
+            capabilities.is_some_and(|capabilities| capabilities.agent_commands),
             Ordering::Release,
         );
         self.state.agent_topics.store(
@@ -437,6 +444,11 @@ impl PeerRoute {
         self.state.ask_dismiss.load(Ordering::Acquire)
     }
 
+    /// Whether the peer is known to serve `agent.commands.*`.
+    pub(crate) fn agent_commands(&self) -> bool {
+        self.state.agent_commands.load(Ordering::Acquire)
+    }
+
     /// The peer's current presentation, or the bare alias as its label when the
     /// route has none attached.
     pub(crate) fn presentation(&self, alias: &str) -> PeerPresentation {
@@ -544,6 +556,7 @@ impl PeerRoute {
                     .store(false, Ordering::Release);
                 self.state.ask_form.store(false, Ordering::Release);
                 self.state.ask_dismiss.store(false, Ordering::Release);
+                self.state.agent_commands.store(false, Ordering::Release);
                 self.state.agent_topics.store(false, Ordering::Release);
                 self.state
                     .agent_transcript_topic

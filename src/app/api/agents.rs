@@ -86,7 +86,7 @@ fn prepare_agent_prompt_text<'a>(
 
 /// Scales the paste-to-Enter submit delay gently for larger or multiline
 /// prompts while preserving the 300ms baseline for short single-line prompts.
-fn agent_prompt_submit_delay(text: &str) -> Duration {
+pub(super) fn agent_prompt_submit_delay(text: &str) -> Duration {
     let byte_steps = (text.len() / AGENT_PROMPT_SUBMIT_DELAY_BYTE_STEP) as u32;
     let line_count = text.lines().count();
     let line_steps = line_count
@@ -2067,7 +2067,7 @@ impl App {
 
     /// The terminal an `agent.prompt` goes to: non-empty text, a target that
     /// resolves, and a live occupant matching `expected_occupant`.
-    fn resolve_agent_prompt_terminal(
+    pub(super) fn resolve_agent_prompt_terminal(
         &self,
         id: &str,
         params: &AgentPromptParams,
@@ -2128,7 +2128,7 @@ impl App {
         Ok(terminal_id)
     }
 
-    fn validate_resolved_agent_prompt<'a>(
+    pub(super) fn validate_resolved_agent_prompt<'a>(
         &self,
         id: String,
         params: &'a AgentPromptParams,
@@ -3589,13 +3589,13 @@ type PromptSubmission = (
     Option<String>,
 );
 
-struct ValidatedAgentPrompt<'a> {
+pub(super) struct ValidatedAgentPrompt<'a> {
     id: String,
-    ws_idx: usize,
-    pane_id: crate::layout::PaneId,
-    expected_agent: crate::detect::Agent,
-    sanitized_text: crate::app::api_helpers::SanitizedPromptText<'a>,
-    agent: crate::api::schema::AgentInfo,
+    pub(super) ws_idx: usize,
+    pub(super) pane_id: crate::layout::PaneId,
+    pub(super) expected_agent: crate::detect::Agent,
+    pub(super) sanitized_text: crate::app::api_helpers::SanitizedPromptText<'a>,
+    pub(super) agent: crate::api::schema::AgentInfo,
 }
 
 fn agent_not_ready(id: String, target: &str) -> String {

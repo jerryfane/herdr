@@ -17,6 +17,10 @@ use crate::protocol::CellData;
 
 mod history;
 pub(crate) use history::{HistoryCursorExpired, HistoryPage};
+#[cfg(unix)]
+mod input_frame;
+#[cfg(unix)]
+pub(crate) use input_frame::InputFrame;
 #[cfg(test)]
 mod migration_tests;
 #[cfg(windows)]

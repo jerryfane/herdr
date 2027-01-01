@@ -349,4 +349,7 @@ pub struct ServerCapabilities {
     /// named or sent in its conversation (omp, Claude Code, and Codex).
     #[serde(default)]
     pub agent_files: bool,
+    /// Serves `agent.commands.list` and `agent.commands.run` for omp agents.
+    #[serde(default)]
+    pub agent_commands: bool,
 }

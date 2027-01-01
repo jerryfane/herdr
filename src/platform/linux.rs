@@ -880,12 +880,30 @@ pub fn process_agent_hint(pid: u32) -> Option<crate::detect::Agent> {
     if pid == 0 {
         return None;
     }
+    super::parse_agent_env_hint(&process_environ(pid)?)
+}
+
+fn process_environ(pid: u32) -> Option<Vec<u8>> {
     let (_, comm, state) = process_pgrp_comm_and_state(pid)?;
     if !process_allows_remote_memory_read(state, &comm, running_inside_wsl()) {
         return None;
     }
-    let environ = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
-    super::parse_agent_env_hint(&environ)
+    std::fs::read(format!("/proc/{pid}/environ")).ok()
+}
+
+/// How process `pid` was started.
+pub(crate) fn process_start(pid: u32) -> Option<super::ProcessStart> {
+    let exe = PathBuf::from(format!("/proc/{pid}/exe"));
+    // An updated program's old file has no name left; `/proc` still runs it.
+    let program = match std::fs::read_link(&exe).ok()? {
+        named if named.exists() => named,
+        _ => exe,
+    };
+    Some(super::ProcessStart {
+        program,
+        argv: process_argv(pid)?,
+        environ: process_environ(pid).unwrap_or_default(),
+    })
 }
 
 /// Every process in `child_pid`'s session with its parent and command line. A

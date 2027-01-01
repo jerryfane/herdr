@@ -1349,6 +1349,7 @@ fn success_response_round_trips() {
                 gitmoot_message_show: false,
                 site_proxy: false,
                 agent_files: false,
+                agent_commands: false,
             }),
         },
     };

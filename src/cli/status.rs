@@ -486,6 +486,7 @@ mod tests {
                 gitmoot_message_show: false,
                 site_proxy: false,
                 agent_files: false,
+                agent_commands: false,
             }),
         }
     }

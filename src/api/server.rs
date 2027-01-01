@@ -530,6 +530,7 @@ pub(crate) fn default_capabilities() -> Option<ServerCapabilities> {
         gitmoot_message_show: true,
         site_proxy: true,
         agent_files: true,
+        agent_commands: cfg!(unix),
     })
 }
 
@@ -2552,6 +2553,8 @@ fn routable_target_mut(method: &mut Method) -> Option<&mut String> {
         Method::AgentAnswer(params) => Some(&mut params.target),
         Method::AgentAnswerForm(params) => Some(&mut params.target),
         Method::AgentDismissAsk(params) => Some(&mut params.target),
+        Method::AgentCommandsList(params) => Some(&mut params.target),
+        Method::AgentCommandsRun(params) => Some(&mut params.target),
         // Admin methods that name a pane/agent. `federation.rs` classifies all of these
         // as AllowedAt(Admin) - remote admin is INTENDED - but without an arm here they
         // fall through to `_ => None`, dispatch locally, and fail to resolve an
@@ -2954,6 +2957,33 @@ fn maybe_route_to_peer(
                 request_id,
                 method,
                 "ask_unsupported",
+                changes_ui,
+            ),
+            Err(err) => crate::logging::api_request_failed(request_id, method, &err.to_string()),
+        }
+        return Some(result);
+    }
+    // Likewise a peer without `agent_commands` has no `agent.commands.*`.
+    if matches!(
+        &request.method,
+        Method::AgentCommandsList(_) | Method::AgentCommandsRun(_)
+    ) && !peer_target.agent_commands()
+    {
+        let response = ErrorResponse {
+            id: request_id.to_owned(),
+            error: ErrorBody {
+                code: "agent_commands_unavailable".into(),
+                message: format!(
+                    "machine {alias} has not advertised agent_commands, so it cannot list or run agent commands; update Herdr there"
+                ),
+            },
+        };
+        let result = write_json_line_allow_disconnect(stream, &response);
+        match &result {
+            Ok(()) => crate::logging::api_request_completed(
+                request_id,
+                method,
+                "agent_commands_unavailable",
                 changes_ui,
             ),
             Err(err) => crate::logging::api_request_failed(request_id, method, &err.to_string()),
@@ -4249,6 +4279,7 @@ fn request_may_wake_hibernated_pane(method: &Method) -> bool {
         | Method::AgentSendKeys(_)
         | Method::AgentPrompt(_)
         | Method::AgentPromptPinned(_)
+        | Method::AgentCommandsRun(_)
         | Method::AgentTopicsNew(_)
         | Method::AgentTopicsSend(_)
         | Method::AgentTopicsAcceptSuggestion(_)
@@ -5153,6 +5184,7 @@ mod tests {
                 gitmoot_message_show: false,
                 site_proxy: false,
                 agent_files: false,
+                agent_commands: false,
             }),
             None,
             None,
@@ -6911,6 +6943,8 @@ mod federation_tests {
             ("agent.answer", AllowedAt(Admin)),
             ("agent.answer_form", AllowedAt(Admin)),
             ("agent.dismiss_ask", AllowedAt(Admin)),
+            ("agent.commands.list", AllowedAt(Admin)),
+            ("agent.commands.run", AllowedAt(Admin)),
             ("pane.copy_motion", Denied),
             ("pane.copy_search", Denied),
             ("pane.edit_scrollback", Denied),
@@ -9099,6 +9133,14 @@ mod federation_tests {
             (
                 "agent.dismiss_ask",
                 serde_json::json!({ "target": "remote/w1:p1", "ask_id": "call_1" }),
+            ),
+            (
+                "agent.commands.list",
+                serde_json::json!({ "target": "remote/w1:p1" }),
+            ),
+            (
+                "agent.commands.run",
+                serde_json::json!({ "target": "remote/w1:p1", "command": "/context" }),
             ),
             (
                 "pane.send_text",

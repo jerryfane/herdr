@@ -835,7 +835,7 @@ fn session_store(agent: &AgentInfo) -> Option<SessionStore> {
 }
 
 /// The session file of an omp agent whose session herdr tracks by path.
-fn omp_session_path(agent: &AgentInfo) -> Option<PathBuf> {
+pub(crate) fn omp_session_path(agent: &AgentInfo) -> Option<PathBuf> {
     if agent.agent.as_deref() != Some("omp") {
         return None;
     }
