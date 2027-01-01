@@ -1062,6 +1062,8 @@ fn stamp_agent(agent: &AgentInfo, reachability: Reachability) -> AgentInfo {
     // Peers' background work counts are not federated: a remote agent always
     // reports none, whatever the peer's agent.list said (refs #824).
     stamped.background_work = None;
+    // Only an agent's own computer knows its mailbox.
+    stamped.mailbox = None;
     // Only a `Reachable` peer surfaces its real live status. The moment a peer
     // stops answering — `Degraded` (1-2 misses) OR `Unreachable` (>= 3) — its
     // last poll's `idle`/`done` is no longer known to be current, so it must not

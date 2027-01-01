@@ -1,12 +1,16 @@
 //! The one thread that runs the `gitmoot` program for messages between agents:
-//! it finds the program, asks whether it has mailboxes, and starts the gitmoot
-//! daemon when none runs. A running daemon is used as it is: it is never
-//! stopped, restarted or reconfigured.
+//! it finds the program, asks whether it has mailboxes, starts the gitmoot
+//! daemon when none runs, and hands gitmoot the list of agents. A running daemon
+//! is used as it is: it is never stopped, restarted or reconfigured.
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
+
+use super::mailboxes::{Mailbox, SeenAgents};
+use super::Waiting;
 use crate::agent_transcript::{GitmootCli, RunEnv};
 use crate::api::schema::{AgentMessagesState, AgentMessagesStatus};
 
@@ -53,6 +57,69 @@ impl Default for Pace {
 pub(super) enum Order {
     /// Use gitmoot (and look at it now), or leave it alone.
     Enabled(bool),
+    /// The agents there are now; only the newest list matters.
+    Agents(Vec<Mailbox>),
+    /// What to remember of the agents across a server restart.
+    Seen(SeenAgents),
+}
+
+/// The server the agents belong to, and where it remembers them.
+pub(super) struct Server {
+    pub(super) host: String,
+    /// The same text every pane gets as `HERDR_SOCKET_PATH`.
+    pub(super) socket: String,
+    pub(super) seen_file: PathBuf,
+}
+
+impl Server {
+    pub(super) fn this() -> Self {
+        Self {
+            host: crate::persist::machine::get_or_create(),
+            socket: crate::api::socket_path().display().to_string(),
+            seen_file: crate::session::data_dir().join("agent-mailboxes.json"),
+        }
+    }
+
+    pub(super) fn load_seen(&self) -> SeenAgents {
+        let seen = match std::fs::read(&self.seen_file) {
+            Ok(text) => serde_json::from_slice(&text).map_err(std::io::Error::from),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return SeenAgents::new(),
+            Err(error) => Err(error),
+        };
+        seen.unwrap_or_else(|error| {
+            tracing::warn!(%error, file = %self.seen_file.display(), "could not read the agents' mailboxes");
+            SeenAgents::new()
+        })
+    }
+
+    fn save_seen(&self, seen: &SeenAgents) {
+        let saved = serde_json::to_vec(seen)
+            .map_err(std::io::Error::from)
+            .and_then(|text| crate::persist::write_private(&self.seen_file, &text));
+        if let Err(error) = saved {
+            tracing::warn!(%error, file = %self.seen_file.display(), "could not save the agents' mailboxes");
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct SyncInput<'a> {
+    v: u32,
+    host: &'a str,
+    socket: &'a str,
+    agents: &'a [Mailbox],
+}
+
+#[derive(Deserialize)]
+struct SyncAnswer {
+    mailboxes: Vec<SyncedMailbox>,
+}
+
+#[derive(Deserialize)]
+struct SyncedMailbox {
+    id: String,
+    #[serde(default)]
+    waiting: u64,
 }
 
 /// Why messages do not work right now.
@@ -76,11 +143,16 @@ pub(super) struct Worker {
     find: Box<dyn Fn() -> Option<PathBuf> + Send>,
     report: Box<dyn Fn(AgentMessagesStatus) + Send>,
     pace: Pace,
+    server: Server,
+    waiting: Waiting,
     enabled: bool,
     /// The program that answered last time, while its daemon ran.
     ready: Option<PathBuf>,
     failures: u32,
     look_at: Instant,
+    agents: Option<Vec<Mailbox>>,
+    /// gitmoot does not have `agents` yet.
+    unsent: bool,
 }
 
 impl Worker {
@@ -88,15 +160,21 @@ impl Worker {
         find: impl Fn() -> Option<PathBuf> + Send + 'static,
         report: impl Fn(AgentMessagesStatus) + Send + 'static,
         pace: Pace,
+        server: Server,
+        waiting: Waiting,
     ) -> Self {
         Self {
             find: Box::new(find),
             report: Box::new(report),
             pace,
+            server,
+            waiting,
             enabled: false,
             ready: None,
             failures: 0,
             look_at: Instant::now(),
+            agents: None,
+            unsent: false,
         }
     }
 
@@ -121,6 +199,9 @@ impl Worker {
             if self.enabled && Instant::now() >= self.look_at {
                 self.look();
             }
+            if self.enabled && self.unsent {
+                self.sync();
+            }
         }
     }
 
@@ -137,20 +218,53 @@ impl Worker {
                     AgentMessagesState::Off
                 });
             }
+            Order::Agents(agents) => {
+                self.agents = Some(agents);
+                self.unsent = true;
+            }
+            Order::Seen(seen) => self.server.save_seen(&seen),
         }
     }
 
     fn look(&mut self) {
         let pause = match self.make_ready() {
             Ok(program) => {
+                // A gitmoot that was away gets the whole list again.
+                self.unsent |= self.ready.is_none() && self.agents.is_some();
                 self.ready = Some(program);
-                self.failures = 0;
-                self.tell(AgentMessagesState::On);
+                if !self.unsent {
+                    self.works();
+                }
                 self.pace.look
             }
             Err(trouble) => self.fail(trouble),
         };
         self.look_at = Instant::now() + pause;
+    }
+
+    fn works(&mut self) {
+        self.failures = 0;
+        self.tell(AgentMessagesState::On);
+    }
+
+    /// Hands gitmoot the agents, once it is ready.
+    fn sync(&mut self) {
+        let (Some(program), Some(agents)) = (&self.ready, &self.agents) else {
+            return;
+        };
+        match send_agents(program, &self.server, agents) {
+            Ok(mailboxes) => {
+                self.unsent = false;
+                for mailbox in mailboxes {
+                    self.waiting.note(&mailbox.id, mailbox.waiting > 0);
+                }
+                self.works();
+            }
+            Err(trouble) => {
+                let pause = self.fail(trouble);
+                self.look_at = Instant::now() + pause;
+            }
+        }
     }
 
     /// Reports the trouble and says how long to wait before the next look.
@@ -218,6 +332,29 @@ fn has_mailboxes(program: &Path) -> Result<(), Trouble> {
         Some(1..) => Ok(()),
         _ => Err(Trouble::TooOld),
     }
+}
+
+fn send_agents(
+    program: &Path,
+    server: &Server,
+    agents: &[Mailbox],
+) -> Result<Vec<SyncedMailbox>, Trouble> {
+    let input = serde_json::to_vec(&SyncInput {
+        v: 1,
+        host: &server.host,
+        socket: &server.socket,
+        agents,
+    })
+    .map_err(std::io::Error::from)?;
+    let answer = GitmootCli(program.to_path_buf()).call(
+        &["mailbox", "sync", "--json"],
+        CALL_TIMEOUT,
+        PANE_ENV,
+        Some(input),
+    )?;
+    let answer: SyncAnswer = serde_json::from_slice(&answer)
+        .map_err(|error| Trouble::Failing(format!("gitmoot mailbox sync: {error}")))?;
+    Ok(answer.mailboxes)
 }
 
 fn daemon_runs(program: &Path) -> std::io::Result<bool> {

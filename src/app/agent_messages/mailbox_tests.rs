@@ -1,0 +1,366 @@
+use std::sync::mpsc::{channel, Receiver};
+use std::time::Instant;
+
+use serde_json::json;
+
+use super::mailboxes::{Mailbox, Presence};
+use super::worker::{Order, Server};
+use super::COLLAPSE;
+use crate::app::{App, Mode};
+use crate::detect::{Agent, AgentState};
+use crate::terminal::{TerminalId, TerminalRuntime, TerminalState};
+use crate::workspace::Workspace;
+
+/// What omp 19.8 shows while it waits for a prompt.
+const OMP_INPUT: &str = " done\n\n π > opus > ~/work ─────────╮\n ╰─ ";
+
+/// A server whose worker is the test.
+struct Herdr {
+    app: App,
+    orders: Receiver<Order>,
+}
+
+impl Herdr {
+    fn with_agents(count: usize) -> Self {
+        let (_api, requests) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(
+            &crate::config::Config::default(),
+            crate::app::AppPolicy::TEST,
+            None,
+            requests,
+            crate::api::EventHub::default(),
+        );
+        app.state.workspaces = (0..count)
+            .map(|index| Workspace::test_new(&format!("agent{index}")))
+            .collect();
+        app.state.ensure_test_terminals();
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        app.state.mode = Mode::Terminal;
+        for index in 0..count {
+            let pane = app.state.workspaces[index].tabs[0].root_pane;
+            let (runtime, _written) = TerminalRuntime::test_with_channel(80, 24);
+            app.state.insert_test_runtime(pane, runtime);
+        }
+        let (send, orders) = channel();
+        app.agent_messages.enabled = true;
+        app.agent_messages.unsaid = false;
+        app.agent_messages.orders = Some(send);
+        let mut herdr = Self { app, orders };
+        for index in 0..count {
+            let id = herdr.id(index);
+            herdr.converse(index, "sess-1");
+            herdr.terminal(&id).set_agent_name(format!("agent{index}"));
+        }
+        herdr
+    }
+
+    fn id(&self, index: usize) -> String {
+        let workspace = &self.app.state.workspaces[index];
+        workspace
+            .terminal_id(workspace.tabs[0].root_pane)
+            .unwrap()
+            .to_string()
+    }
+
+    fn terminal(&mut self, id: &str) -> &mut TerminalState {
+        self.app.state.terminals.get_mut(id).unwrap()
+    }
+
+    fn converse(&mut self, index: usize, conversation: &str) {
+        let id = self.id(index);
+        let terminal = self.terminal(&id);
+        terminal.set_detected_state(Some(Agent::Claude), AgentState::Idle);
+        terminal.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+            source: "herdr:claude".into(),
+            agent: "claude".into(),
+            session_ref: crate::agent_resume::AgentSessionRef::id(conversation).unwrap(),
+        });
+    }
+
+    fn api(&mut self, method: &str, params: serde_json::Value) -> serde_json::Value {
+        let request =
+            serde_json::from_value(json!({"id": "1", "method": method, "params": params})).unwrap();
+        let answer: serde_json::Value =
+            serde_json::from_str(&self.app.handle_api_request(request)).unwrap();
+        assert!(answer.get("error").is_none(), "{method}: {answer}");
+        answer["result"].clone()
+    }
+
+    /// The lists the worker gets once the collapse time is over.
+    fn lists(&mut self) -> Vec<Vec<Mailbox>> {
+        self.app.sync_session_save_schedule();
+        self.app.sync_agent_messages(Instant::now() + COLLAPSE * 2);
+        self.orders
+            .try_iter()
+            .filter_map(|order| match order {
+                Order::Agents(agents) => Some(agents),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The one agent in the one new list; the API names it with the same words.
+    fn listed(&mut self) -> Mailbox {
+        let mut lists = self.lists();
+        assert_eq!(lists.len(), 1, "{lists:?}");
+        let mut list = lists.remove(0);
+        assert_eq!(list.len(), 1, "{list:?}");
+        let agent = list.remove(0);
+        let all = self.api("agent.list", json!({}));
+        let named = &all["agents"][0]["mailbox"];
+        assert_eq!(named["id"], agent.id.as_str());
+        assert_eq!(named["session"], agent.session.as_str());
+        if agent.state != Presence::Closed {
+            let got = self.api("agent.get", json!({"target": agent.id}));
+            assert_eq!(&got["agent"]["mailbox"], named);
+        }
+        agent
+    }
+
+    fn changed(&mut self) {
+        self.app.agent_messages.agents_changed();
+    }
+
+    fn becomes(&mut self, index: usize, state: AgentState) {
+        let pane_id = self.app.state.workspaces[index].tabs[0].root_pane;
+        let updates = self
+            .app
+            .state
+            .handle_app_event(crate::events::AppEvent::StateChanged {
+                pane_id,
+                runtime_epoch: None,
+                agent: Some(Agent::Claude),
+                state,
+                visible_blocker: false,
+                visible_working: state == AgentState::Working,
+                process_exited: false,
+                observed_at: Instant::now(),
+            });
+        for update in &updates {
+            self.app.emit_pane_state_update(update);
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_agent_keeps_its_mailbox_through_rename_sleep_close_restart_and_reopen() {
+    let mut herdr = Herdr::with_agents(1);
+    herdr.changed();
+    let first = herdr.listed();
+    assert_eq!(
+        (first.name.as_str(), first.kind.as_str(), first.state),
+        ("agent0", "claude", Presence::Live)
+    );
+    let same = |agent: &Mailbox| {
+        assert_eq!((&agent.id, &agent.session), (&first.id, &first.session));
+    };
+
+    herdr.api(
+        "agent.rename",
+        json!({"target": "agent0", "name": "designer"}),
+    );
+    let renamed = herdr.listed();
+    same(&renamed);
+    assert_eq!(renamed.name, "designer");
+
+    herdr.terminal(&first.id).hibernation = Some(crate::terminal::Hibernation::new(
+        1,
+        None,
+        crate::agent_resume::AgentResumePlan {
+            agent: "claude".into(),
+            argv: vec!["claude".into()],
+            dedupe_key: "test".into(),
+        },
+        crate::terminal::HibernationPhase::Hibernated,
+    ));
+    herdr.changed();
+    let asleep = herdr.listed();
+    same(&asleep);
+    assert_eq!(asleep.state, Presence::Asleep);
+    herdr.terminal(&first.id).hibernation = None;
+
+    herdr.api("agent.archive", json!({"target": "designer"}));
+    let closed = herdr.listed();
+    same(&closed);
+    assert_eq!(closed.state, Presence::Closed);
+
+    // A restart: another process that knows what the last one saved.
+    let folder = std::env::temp_dir().join(format!("herdr-mailboxes-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let server = Server {
+        host: String::new(),
+        socket: String::new(),
+        seen_file: folder.join("seen.json"),
+    };
+    server.save_seen(&herdr.app.agent_messages.seen);
+    herdr.app.agent_messages.seen = server.load_seen();
+    herdr.app.agent_messages.listed = None;
+    std::fs::remove_dir_all(&folder).unwrap();
+
+    herdr.api("agent.unarchive", json!({"target": "designer"}));
+    same(&herdr.listed());
+}
+
+#[tokio::test]
+async fn a_new_conversation_or_program_is_another_session_but_a_resumed_one_is_not() {
+    let mut herdr = Herdr::with_agents(1);
+    herdr.changed();
+    let first = herdr.listed();
+
+    herdr.converse(0, "sess-2");
+    herdr.changed();
+    let second = herdr.listed();
+    assert_eq!(second.id, first.id);
+    assert_ne!(second.session, first.session);
+
+    // The same conversation in a new process, as after a restart.
+    herdr.terminal(&first.id).agent_incarnation += 1;
+    herdr.changed();
+    assert!(herdr.lists().is_empty());
+
+    herdr
+        .terminal(&first.id)
+        .set_detected_state(Some(Agent::Codex), AgentState::Idle);
+    herdr.changed();
+    let other = herdr.listed();
+    assert_eq!(other.kind, "codex");
+    assert_ne!(other.session, second.session);
+    assert_ne!(other.session, first.session);
+}
+
+#[tokio::test]
+async fn many_changes_at_once_become_one_list_and_no_change_none() {
+    let mut herdr = Herdr::with_agents(15);
+    herdr.changed();
+    assert_eq!(herdr.lists()[0].len(), 15);
+
+    for index in 0..15 {
+        herdr.api(
+            "agent.rename",
+            json!({"target": format!("agent{index}"), "name": format!("new{index}")}),
+        );
+        herdr.app.sync_session_save_schedule();
+        herdr.app.sync_agent_messages(Instant::now());
+    }
+    let lists = herdr.lists();
+    assert_eq!(lists.len(), 1);
+    assert!(lists[0].iter().all(|agent| agent.name.starts_with("new")));
+
+    assert!(herdr.lists().is_empty());
+    assert_eq!(herdr.app.agent_messages.deadline(), None);
+    herdr.changed();
+    assert!(herdr.lists().is_empty(), "the same list again");
+}
+
+#[tokio::test]
+async fn an_agent_that_becomes_idle_is_told_at_once_only_when_a_message_waits() {
+    let mut herdr = Herdr::with_agents(2);
+    for index in 0..2 {
+        herdr.becomes(index, AgentState::Working);
+    }
+    herdr.changed();
+    herdr.lists();
+    let waits = herdr.id(0);
+    herdr.app.agent_messages.waiting.note(&waits, true);
+
+    herdr.becomes(1, AgentState::Idle);
+    herdr.app.sync_agent_messages(Instant::now());
+    assert_eq!(herdr.orders.try_iter().count(), 0);
+
+    herdr.becomes(0, AgentState::Idle);
+    herdr.app.sync_agent_messages(Instant::now());
+    assert_eq!(herdr.orders.try_iter().count(), 1);
+}
+
+#[tokio::test]
+async fn what_the_owner_wrote_last_is_told_and_kept() {
+    use crate::api::schema::PromptLogAuthor;
+    let mut herdr = Herdr::with_agents(1);
+    let id = herdr.id(0);
+    let write = |herdr: &mut Herdr, at: u64, author: PromptLogAuthor| {
+        herdr.app.state.prompt_log.record_chat_prompt(
+            at,
+            "w1:p1".into(),
+            id.clone(),
+            None,
+            None,
+            author,
+            None,
+            "hello",
+            false,
+        );
+        herdr.changed();
+    };
+    write(&mut herdr, 50, PromptLogAuthor::Owner);
+    assert_eq!(herdr.listed().owner_ms, 50);
+    write(&mut herdr, 90, PromptLogAuthor::Guest);
+    assert!(herdr.lists().is_empty());
+
+    // The log forgets old prompts; the agent's mailbox does not.
+    herdr.app.state.prompt_log = Default::default();
+    herdr.changed();
+    assert!(herdr.lists().is_empty());
+}
+
+fn ready(screen: &str, change: impl FnOnce(&mut TerminalState)) -> bool {
+    let mut herdr = Herdr::with_agents(1);
+    let id = herdr.id(0);
+    let screen = screen.replace('\n', "\r\n");
+    herdr.app.terminal_runtimes.insert(
+        TerminalId::from_persisted(id.clone()),
+        TerminalRuntime::test_with_screen_bytes(80, 24, screen.as_bytes()),
+    );
+    let terminal = herdr.terminal(&id);
+    terminal.persisted_agent_session = None;
+    terminal.set_detected_state(Some(Agent::Omp), AgentState::Idle);
+    omp_reports(AgentState::Idle, 1)(terminal);
+    change(terminal);
+    let agent = herdr.api("agent.get", json!({"target": id}))["agent"].clone();
+    agent["mailbox"]["ready"].as_bool().unwrap()
+}
+
+fn omp_reports(state: AgentState, seq: u64) -> impl FnOnce(&mut TerminalState) {
+    move |terminal| {
+        terminal.set_hook_authority("herdr:omp".into(), "omp".into(), state, None, Some(seq));
+    }
+}
+
+#[tokio::test]
+async fn an_agent_is_ready_only_as_an_idle_omp_at_its_normal_input_line() {
+    assert!(ready(OMP_INPUT, |_| {}));
+
+    let working = omp_reports(AgentState::Working, 2);
+    assert!(!ready(OMP_INPUT, working), "working");
+    let approval = omp_reports(AgentState::Blocked, 2);
+    assert!(!ready(OMP_INPUT, approval), "approval");
+    let question = |terminal: &mut TerminalState| terminal.input_pending = true;
+    assert!(!ready(OMP_INPUT, question), "question");
+    let no_add_on = |terminal: &mut TerminalState| terminal.hook_authority = None;
+    assert!(!ready(OMP_INPUT, no_add_on), "no add-on");
+    let claude = |terminal: &mut TerminalState| {
+        terminal.hook_authority = None;
+        terminal.set_detected_state(Some(Agent::Claude), AgentState::Idle);
+    };
+    assert!(!ready(OMP_INPUT, claude), "another program");
+
+    for (what, screen) in [
+        ("empty", ""),
+        ("menu", " π > opus ──╮\n ╰─ /mo\n  /model  Pick a model"),
+        ("window", " │  π > opus  esc close │\n ╰──────────╯"),
+        ("shell mode", " 💻 > ~/work ──╮\n ╰─ ! ls"),
+        ("another shape", " π > opus\n > "),
+    ] {
+        assert!(!ready(screen, |_| {}), "{what}");
+    }
+}
+
+#[tokio::test]
+async fn without_agent_messages_the_api_names_no_mailbox() {
+    let mut herdr = Herdr::with_agents(1);
+    herdr.app.agent_messages.enabled = false;
+    let all = herdr.api("agent.list", json!({}));
+    assert!(all["agents"][0].get("mailbox").is_none());
+    herdr.changed();
+    assert!(herdr.lists().is_empty());
+}

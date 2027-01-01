@@ -3,7 +3,9 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
 
-use super::worker::{first_program, Order, Pace, Worker};
+use super::mailboxes::{Mailbox, Presence};
+use super::worker::{first_program, Order, Pace, Server, Worker};
+use super::Waiting;
 use crate::api::schema::{AgentMessagesState, AgentMessagesStatus};
 
 const DEADLINE: Duration = Duration::from_secs(20);
@@ -22,6 +24,12 @@ case "$*" in
 "daemon start")
   if [ -e "$here/daemon" ]; then echo "daemon already running with pid 7" >&2; exit 1; fi
   touch "$here/daemon" ;;
+"mailbox sync --json")
+  cat > "$here/list"
+  if [ -p "$here/gate" ]; then read -r _ < "$here/gate"; rm "$here/gate"; fi
+  if [ -e "$here/full" ]; then echo "disk full" >&2; exit 1; fi
+  echo '{"v":1,"mailboxes":[{"id":"term_a","waiting":2},{"id":"term_b","waiting":0}]}'
+  echo answered >> "$here/calls" ;;
 *) exit 9 ;;
 esac
 "#;
@@ -72,16 +80,27 @@ impl Fake {
         let dir = self.0.clone();
         let (orders, inbox) = channel();
         let (report, statuses) = channel();
+        let waiting = Waiting::default();
         let worker = Worker::new(
             move || first_program([dir.clone()].into_iter()),
             move |status| {
                 let _ = report.send(status);
             },
             pace,
+            Server {
+                host: "machine_1".into(),
+                socket: "/run/herdr.sock".into(),
+                seen_file: self.0.join("seen.json"),
+            },
+            waiting.clone(),
         );
         std::thread::spawn(move || worker.run(inbox));
         orders.send(Order::Enabled(true)).unwrap();
-        Running { orders, statuses }
+        Running {
+            orders,
+            statuses,
+            waiting,
+        }
     }
 }
 
@@ -95,9 +114,23 @@ fn install(dir: &Path) {
 struct Running {
     orders: Sender<Order>,
     statuses: Receiver<AgentMessagesStatus>,
+    waiting: Waiting,
 }
 
 impl Running {
+    fn list(&self, name: &str) {
+        self.orders
+            .send(Order::Agents(vec![Mailbox {
+                id: "term_a".into(),
+                session: "3".into(),
+                name: name.into(),
+                kind: "claude".into(),
+                pane: "w1:p1".into(),
+                state: Presence::Live,
+                owner_ms: 7,
+            }]))
+            .unwrap();
+    }
     fn wait_for(&self, state: AgentMessagesState) {
         let deadline = Instant::now() + DEADLINE;
         loop {
@@ -207,4 +240,93 @@ fn the_first_folder_with_a_gitmoot_that_can_run_wins() {
 
     let found = first_program([text, directory, first.clone(), second].into_iter());
     assert_eq!(found, Some(first.join("gitmoot")));
+}
+
+/// A pace at which nothing is looked at again while a test runs.
+fn patient() -> Pace {
+    Pace {
+        look: Duration::from_secs(600),
+        ..quick()
+    }
+}
+
+#[test]
+fn gitmoot_gets_the_agents_and_says_who_has_a_message_waiting() {
+    let fake = Fake::installed("sync");
+    let running = fake.worker(patient());
+    running.wait_for(AgentMessagesState::On);
+    running.waiting.note("term_b", true);
+    running.list("designer");
+    fake.wait_for_calls("answered", 1);
+    // The next order is taken only after the answer.
+    running.orders.send(Order::Enabled(false)).unwrap();
+    running.wait_for(AgentMessagesState::Off);
+    assert!(running.waiting.has("term_a"));
+    assert!(!running.waiting.has("term_b"));
+
+    let list: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(fake.0.join("list")).unwrap()).unwrap();
+    assert_eq!(
+        list,
+        serde_json::json!({
+            "v": 1, "host": "machine_1", "socket": "/run/herdr.sock",
+            "agents": [{
+                "id": "term_a", "session": "3", "name": "designer", "kind": "claude",
+                "pane": "w1:p1", "state": "live", "owner_ms": 7,
+            }],
+        })
+    );
+}
+
+#[test]
+fn of_the_lists_that_come_during_a_call_only_the_newest_is_sent() {
+    let fake = Fake::installed("newest");
+    let gate = fake.0.join("gate");
+    assert!(std::process::Command::new("mkfifo")
+        .arg(&gate)
+        .status()
+        .unwrap()
+        .success());
+    let running = fake.worker(patient());
+    running.list("first");
+    fake.wait_for_calls("mailbox sync", 1);
+    running.list("second");
+    running.list("third");
+    // Returns once the first call reads it, so that call goes on only now.
+    std::fs::write(&gate, "go\n").unwrap();
+    fake.wait_for_calls("answered", 2);
+    running.orders.send(Order::Enabled(false)).unwrap();
+    running.wait_for(AgentMessagesState::Off);
+
+    assert_eq!(fake.calls("mailbox sync"), 2);
+    let list = std::fs::read_to_string(fake.0.join("list")).unwrap();
+    assert!(list.contains("third"), "{list}");
+}
+
+#[test]
+fn a_list_gitmoot_refused_is_sent_again_until_it_is_taken() {
+    let fake = Fake::installed("refused");
+    fake.set("full");
+    let running = fake.worker(patient());
+    running.list("designer");
+    running.wait_for(AgentMessagesState::Failing);
+    fake.wait_for_calls("mailbox sync", 3);
+
+    std::fs::remove_file(fake.0.join("full")).unwrap();
+    running.wait_for(AgentMessagesState::On);
+    assert!(running.waiting.has("term_a"));
+}
+
+#[test]
+fn a_gitmoot_that_was_away_gets_the_agents_again() {
+    let fake = Fake::installed("away");
+    let running = fake.worker(quick());
+    running.list("designer");
+    fake.wait_for_calls("answered", 1);
+
+    std::fs::remove_file(fake.0.join("gitmoot")).unwrap();
+    running.wait_for(AgentMessagesState::Missing);
+    assert_eq!(fake.calls("mailbox sync"), 1);
+    install(&fake.0);
+    fake.wait_for_calls("answered", 2);
 }

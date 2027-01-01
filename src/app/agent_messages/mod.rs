@@ -1,20 +1,31 @@
 //! Messages between agents: the herdr side of gitmoot's mailboxes.
 //!
-//! gitmoot keeps the messages; herdr only gets it ready. Everything that runs a
-//! program or may wait happens on one worker thread ([`worker`]), and what it
-//! finds out is what `ping` and `herdr status` show ([`status`]).
+//! gitmoot keeps the messages; herdr gets it ready and tells it which agents
+//! exist ([`mailboxes`]). Everything that runs a program or may wait happens on
+//! one worker thread ([`worker`]), and what it finds out is what `ping` and
+//! `herdr status` show ([`status`]).
 
+mod mailboxes;
 mod worker;
 
 #[cfg(all(test, unix))]
+mod mailbox_tests;
+#[cfg(all(test, unix))]
 mod tests;
 
+use std::collections::HashSet;
 use std::sync::mpsc::Sender;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use crate::api::schema::{AgentMessagesState, AgentMessagesStatus};
 use crate::app::App;
-use worker::{Order, Pace, Worker};
+use crate::detect::AgentState;
+use mailboxes::{Mailbox, SeenAgents};
+use worker::{Order, Pace, Server, Worker};
+
+/// Changes this close together become one list.
+const COLLAPSE: Duration = Duration::from_millis(500);
 
 static STATUS: Mutex<Option<AgentMessagesStatus>> = Mutex::new(None);
 
@@ -30,6 +41,28 @@ fn set_status(status: AgentMessagesStatus) {
     *STATUS.lock().unwrap_or_else(PoisonError::into_inner) = Some(status);
 }
 
+/// The agents, by mailbox id, that have a message waiting for them.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Waiting(Arc<Mutex<HashSet<String>>>);
+
+impl Waiting {
+    pub(crate) fn note(&self, id: &str, waiting: bool) {
+        let mut ids = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if waiting {
+            ids.insert(id.to_owned());
+        } else {
+            ids.remove(id);
+        }
+    }
+
+    fn has(&self, id: &str) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(id)
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct AgentMessages {
     enabled: bool,
@@ -37,6 +70,12 @@ pub(crate) struct AgentMessages {
     orders: Option<Sender<Order>>,
     /// The setting still has to reach the worker.
     unsaid: bool,
+    /// When the agents are listed again, after something about them changed.
+    due: Option<Instant>,
+    /// The list the worker got last.
+    listed: Option<Vec<Mailbox>>,
+    seen: SeenAgents,
+    pub(crate) waiting: Waiting,
 }
 
 impl AgentMessages {
@@ -54,13 +93,41 @@ impl AgentMessages {
         self.unsaid = true;
     }
 
+    /// Something that may change the list of agents happened.
+    pub(crate) fn agents_changed(&mut self) {
+        if self.enabled && self.orders.is_some() {
+            self.due.get_or_insert_with(|| Instant::now() + COLLAPSE);
+        }
+    }
+
+    /// The agent can take a message again: gitmoot hears of it at once when one
+    /// waits, and not at all otherwise.
+    fn agent_became_idle(&mut self, id: &str) {
+        if self.enabled && self.orders.is_some() && self.waiting.has(id) {
+            self.listed = None;
+            self.due = Some(Instant::now());
+        }
+    }
+
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        self.due
+    }
+
     fn tell_worker(&mut self) {
         if !std::mem::take(&mut self.unsaid) {
             return;
         }
         if self.orders.is_none() && self.enabled {
             let (orders, inbox) = std::sync::mpsc::channel();
-            let worker = Worker::new(worker::find_program, set_status, Pace::default());
+            let server = Server::this();
+            self.seen = server.load_seen();
+            let worker = Worker::new(
+                worker::find_program,
+                set_status,
+                Pace::default(),
+                server,
+                self.waiting.clone(),
+            );
             match crate::thread_spawn::spawn_named("herdr-agent-messages", move || {
                 worker.run(inbox)
             }) {
@@ -82,12 +149,59 @@ impl AgentMessages {
                 reason: None,
             }),
         }
+        self.due = None;
+        self.agents_changed();
+    }
+
+    fn take_due(&mut self, now: Instant) -> bool {
+        let due = self.due.is_some_and(|due| now >= due);
+        if due {
+            self.due = None;
+        }
+        due
+    }
+
+    /// Hands the worker what changed since the last time.
+    fn hand_over(&mut self, agents: Vec<Mailbox>, seen: SeenAgents) {
+        let Some(orders) = &self.orders else { return };
+        if self.seen != seen {
+            let _ = orders.send(Order::Seen(seen.clone()));
+            self.seen = seen;
+        }
+        if self.listed.as_ref() != Some(&agents) {
+            let _ = orders.send(Order::Agents(agents.clone()));
+            self.listed = Some(agents);
+        }
     }
 }
 
 impl App {
     /// Run on every pass of the server loop.
-    pub(crate) fn sync_agent_messages(&mut self) {
+    pub(crate) fn sync_agent_messages(&mut self, now: Instant) {
         self.agent_messages.tell_worker();
+        if self.agent_messages.take_due(now) {
+            let (agents, seen) = self.mailboxes();
+            self.agent_messages.hand_over(agents, seen);
+        }
+    }
+
+    /// Looks at one state change of an agent; cheap, as most are none of ours.
+    pub(crate) fn note_agent_update(&mut self, update: &crate::app::actions::PaneStateUpdate) {
+        if update.previous_agent_label != update.agent_label {
+            self.agent_messages.agents_changed();
+        }
+        let idle = update.state == AgentState::Idle && !update.input_pending;
+        let was_idle = update.previous_state == AgentState::Idle && !update.previous_input_pending;
+        if !idle || was_idle {
+            return;
+        }
+        let terminal_id = self
+            .state
+            .workspaces
+            .get(update.ws_idx)
+            .and_then(|workspace| workspace.terminal_id(update.pane_id));
+        if let Some(terminal_id) = terminal_id {
+            self.agent_messages.agent_became_idle(terminal_id.as_str());
+        }
     }
 }
