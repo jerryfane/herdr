@@ -3473,10 +3473,11 @@ fn bridge_child(
     let connected = connected.load(Ordering::Acquire);
     // A failure restarts the whole bridge and cuts its other connections. While one
     // of them works, an attempt nobody waits for any more says too little for that.
+    let failed = !child_exited || !status.success();
     if client_closed
         && !connected
         && !stopping
-        && !(child_exited && status.success())
+        && failed
         && health.connected.load(Ordering::Acquire) > 0
     {
         tracing::debug!(%status, "ignored an abandoned attempt on a working remote bridge");
