@@ -12,6 +12,7 @@ use super::{
 pub(crate) struct RelaunchStop {
     /// When the pane's exit must have come.
     pub(crate) until: Instant,
+    #[cfg_attr(not(unix), allow(dead_code))] // Live handoff is unix only.
     pub(crate) agent_pid: u32,
     pub(crate) session_copy: Option<SessionCopy>,
 }
