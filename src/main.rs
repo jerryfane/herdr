@@ -136,7 +136,7 @@ const DEFAULT_CONFIG: &str = r##"# herdrup configuration
 # kitty_graphics = true
 
 [update]
-# Update channel used by background version checks and `herdrup update`.
+# Update channel used by background version checks and `herdr update`.
 # herdrup publishes only "preview" builds; "stable" refuses to update rather than
 # read upstream's herdr.dev manifest, which would replace herdrup with upstream Herdr.
 # Builds default to "stable" unless stamped as preview builds.
@@ -431,7 +431,7 @@ const DEFAULT_CONFIG: &str = r##"# herdrup configuration
 # agent_reply_hint = true
 
 [remote]
-# Whether herdrup manages the ssh config used for `herdrup --remote`.
+# Whether herdrup manages the ssh config used for `herdr --remote`.
 # When true (default), herdrup runs remote ssh through a generated config that
 # includes your ~/.ssh/config first and adds ServerAliveInterval/
 # ServerAliveCountMax as fallbacks (so any keepalive values you set yourself
