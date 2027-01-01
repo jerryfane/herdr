@@ -184,6 +184,11 @@ impl SavedSshApiBridge {
         self.bridge.try_reported_failure()
     }
 
+    /// Whether the remote API answered over this bridge.
+    pub(crate) fn answered(&self) -> bool {
+        self.bridge.answered()
+    }
+
     pub(crate) fn invalidate_metadata(&self) {
         self.metadata_cache.invalidate();
     }

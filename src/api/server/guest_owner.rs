@@ -72,6 +72,7 @@ fn route_to_saved_machine(
             format!("no saved SSH machine named {alias:?} is connected"),
         );
     };
+    route.want_bridge();
     if !route.identity_validated() {
         return serde_json::to_string(&federation_identity_unverified_error(
             request.id.clone(),
@@ -485,8 +486,10 @@ mod tests {
             line
         });
         let saved = PeerRoute::for_test(ConnectionTarget::SocketPath(path.clone()));
+        let wanted = Arc::new(AtomicBool::new(false));
         let unverified =
-            PeerRoute::for_test_unvalidated(ConnectionTarget::SocketPath(path.clone()));
+            PeerRoute::for_test_unvalidated(ConnectionTarget::SocketPath(path.clone()))
+                .with_bridge_wanted(Arc::clone(&wanted));
         let peers = HashMap::from([
             ("studio".to_string(), saved),
             ("pending".to_string(), unverified),
@@ -496,6 +499,7 @@ mod tests {
             refused.contains("federation_identity_unverified"),
             "{refused}"
         );
+        assert!(wanted.load(std::sync::atomic::Ordering::Acquire));
         let response = route_to_saved_machine("studio", &list_request(), &peers, &running);
         assert!(response.contains(r#""state":"up""#), "{response}");
         let forwarded: serde_json::Value = serde_json::from_str(&remote.join().unwrap()).unwrap();

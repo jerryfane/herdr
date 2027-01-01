@@ -60,6 +60,7 @@ pub fn reachability_for_misses(consecutive_misses: u32) -> Reachability {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ReachabilityTracker {
     consecutive_misses: u32,
+    last_error: Option<FederationPollErrorClass>,
 }
 
 impl ReachabilityTracker {
@@ -72,7 +73,16 @@ impl ReachabilityTracker {
     /// [`Reachability::Reachable`].
     pub fn record_success(&mut self) -> Reachability {
         self.consecutive_misses = 0;
+        self.last_error = None;
         Reachability::Reachable
+    }
+
+    /// Record a poll that failed with `class`. The flag tells whether that is
+    /// news: not for a peer already unreachable with the same kind of error.
+    pub fn record_poll_miss(&mut self, class: FederationPollErrorClass) -> (Reachability, bool) {
+        let same = self.last_error.replace(class) == Some(class);
+        let known = same && self.is_unreachable();
+        (self.record_miss(), !known)
     }
 
     /// Record a failed poll: increments the miss counter and reports the
@@ -1109,6 +1119,25 @@ mod tests {
         assert_eq!(tracker.record_success(), Reachability::Reachable);
         // And the counter is back to zero, so the next miss is Degraded again.
         assert_eq!(tracker.record_miss(), Reachability::Degraded);
+    }
+
+    #[test]
+    fn a_poll_miss_is_news_until_the_peer_is_away_and_when_its_error_changes() {
+        use FederationPollErrorClass::{IdentityMismatch, Transport};
+        let mut tracker = ReachabilityTracker::default();
+        let errors = [
+            Transport,
+            Transport,
+            Transport,
+            Transport,
+            IdentityMismatch,
+            IdentityMismatch,
+            Transport,
+        ];
+        let news = errors.map(|class| tracker.record_poll_miss(class).1);
+        assert_eq!(news, [true, true, true, false, true, false, true]);
+        tracker.record_success();
+        assert!(tracker.record_poll_miss(Transport).1);
     }
 
     #[test]
