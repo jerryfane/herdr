@@ -15777,6 +15777,17 @@
                 "null"
               ]
             },
+            "mailbox": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/AgentMailbox"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The agent's place among messages between agents; only in `agent.get` and\n`agent.list`, only for agents of this computer, and absent while\n`[agent_messages]` is off."
+            },
             "name": {
               "type": [
                 "string",
@@ -15995,6 +16006,31 @@
           "required": [
             "kind",
             "installed"
+          ],
+          "type": "object"
+        },
+        "AgentMailbox": {
+          "description": "Names an agent to gitmoot, which keeps its messages.",
+          "properties": {
+            "id": {
+              "description": "Stays the same for the agent's life, also across rename, sleep and\nrestart.",
+              "type": "string"
+            },
+            "ready": {
+              "description": "Only in `agent.get`: the pane runs omp, which is idle at its normal input\nline, so a message reaches it now. `false` whenever that is not certain.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "session": {
+              "description": "Changes when another program or a new conversation takes the place.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "session"
           ],
           "type": "object"
         },
