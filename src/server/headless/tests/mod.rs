@@ -7968,7 +7968,7 @@ fn update_notification_is_semantic_for_system_delivery() {
             assert_eq!(notification.title, "herdrup v9.9.9 available");
             assert_eq!(
                 notification.body.as_deref(),
-                Some("detach, run `herdr update`, then run Herdr again to reconnect")
+                Some("detach, run `herdr update`, then run herdrup again to reconnect")
             );
         }
         other => panic!("expected semantic update notification, got {other:?}"),

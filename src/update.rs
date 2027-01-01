@@ -2293,7 +2293,7 @@ mod tests {
             saved_machine_update_notice_lines(&profiles),
             [
                 "",
-                "your SSH machines run their own herdr and may be older:",
+                "your SSH machines run their own herdrup and may be older:",
                 "  rohan",
                 "  workbox",
                 "run `herdr update` on each one. it will tell you what to restart there.",
