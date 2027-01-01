@@ -998,7 +998,9 @@ with `agent.signin.submit {"target", "signin_id", "value"}`. With `callback` the
 page ends on `localhost`, where omp listens on the server; on any other device
 that page does not load, and its full address is the value to submit.
 An `input` also takes an empty value: omp then uses its default, skips the step
-or refuses it. The `kind` of a service is a hint for drawing the list; one that
+or refuses it. `input.prompt` may contain line breaks (`\n`) when omp asks over
+several lines, such as a numbered menu or a risk warning; show it with line
+breaks preserved. The `kind` of a service is a hint for drawing the list; one that
 Herdr does not know is listed as `key`.
 `agent.signin.status {"target"}` returns the same object until `state` is `done`
 or `failed`, and `agent.signin.cancel {"target", "signin_id"}` ends it. One
