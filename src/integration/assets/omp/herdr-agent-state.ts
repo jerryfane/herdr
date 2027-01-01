@@ -208,6 +208,15 @@ function signedOut(ctx: any): boolean {
   }
 }
 
+// Some services name their models only once asked with the login. omp does that
+// when it starts and after its own `/login`, not for a login it took in later.
+async function askForModels(registry: any): Promise<void> {
+  const stored = registry.authStorage.credentials.list();
+  for (const provider of new Set<string>(stored.map((each: any) => each.provider))) {
+    await registry.refreshProvider(provider, "online");
+  }
+}
+
 // omp picks a model only when it starts and after its own `/login`. After any
 // other sign-in this makes the choice omp makes at its start, for this session
 // only. Returns whether omp can take a prompt now.
@@ -566,6 +575,7 @@ export default function (pi) {
   let loginTimer: ReturnType<typeof setTimeout> | undefined;
   let checkingLogin = false;
   let signInRequired = false;
+  let modelsAskedAt = 0;
   let rootSession = false;
   let heartbeat: NodeJS.Timeout | undefined;
 
@@ -708,7 +718,11 @@ export default function (pi) {
     let required = signInRequired;
     try {
       // Takes in what another omp process stored or removed.
-      await ctx.modelRegistry.authStorage.credentials.poll();
+      const changed = await ctx.modelRegistry.authStorage.credentials.poll();
+      if (signedOut(ctx) && (changed || Date.now() - modelsAskedAt >= loginCheckMs)) {
+        modelsAskedAt = Date.now();
+        await askForModels(ctx.modelRegistry);
+      }
       required = signedOut(ctx) || (signInRequired && !(await ensureModel(pi, ctx)));
     } catch {}
     checkingLogin = false;

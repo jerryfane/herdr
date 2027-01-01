@@ -477,6 +477,9 @@ test("a login that is missing, comes back or expires is reported, each after the
   // What another omp process left in the credential store, and what omp serves.
   let stored: { provider: string; id: string; isProviderDefault?: boolean }[] = [];
   let available = stored;
+  // "acme" names its models only when asked; its server is away the first time.
+  let asked = 0;
+  let polled = stored;
   const context = {
     ...agentContext(true),
     model: undefined as unknown,
@@ -484,7 +487,21 @@ test("a login that is missing, comes back or expires is reported, each after the
       getAvailable: () => available,
       hasConfiguredAuth: (model: { provider: string }) =>
         available.some(({ provider }) => provider === model.provider),
-      authStorage: { credentials: { poll: async () => void (available = stored) } },
+      refreshProvider: async (provider: string) => {
+        if (provider === "acme" && ++asked > 1) {
+          available = stored;
+        }
+      },
+      authStorage: {
+        credentials: {
+          poll: async () => {
+            const changed = stored !== polled;
+            polled = stored;
+            return changed;
+          },
+          list: () => stored,
+        },
+      },
     },
   };
   const emit = await installExtension(async (model) => {
