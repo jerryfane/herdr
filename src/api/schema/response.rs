@@ -16,7 +16,7 @@ use super::plugins::{
     InstalledPluginInfo, PluginActionInfo, PluginCommandLogInfo, PluginInvocationContext,
     PluginPaneInfo,
 };
-use super::server::ServerCapabilities;
+use super::server::{AgentMessagesStatus, ServerCapabilities};
 use super::session::SessionSnapshot;
 use super::signin::{AgentSignin, AgentSigninProvider};
 use super::tabs::TabInfo;
@@ -63,6 +63,10 @@ pub enum ResponseResult {
         /// app loop.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         boot_id: Option<String>,
+        /// Whether messages between agents work here. Absent on older servers
+        /// and for guests.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_messages: Option<AgentMessagesStatus>,
     },
     SessionSnapshot {
         snapshot: Box<SessionSnapshot>,

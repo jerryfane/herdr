@@ -1,2 +1,6 @@
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]
+
+[env]
+# Servers started by tests must never use the gitmoot of the machine they run on.
+HERDR_GITMOOT_BIN = "/nonexistent/gitmoot"

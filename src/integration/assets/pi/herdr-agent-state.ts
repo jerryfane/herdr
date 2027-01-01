@@ -2,7 +2,7 @@
 // managed by herdr; reinstalling or updating the integration overwrites this file.
 // add custom hooks/plugins beside this file instead of editing it.
 // HERDR_INTEGRATION_ID=pi
-// HERDR_INTEGRATION_VERSION=10
+// HERDR_INTEGRATION_VERSION=11
 // @ts-nocheck
 
 import net from "node:net";
@@ -16,6 +16,7 @@ const paneId = process.env.HERDR_PANE_ID;
 const source = "herdr:pi";
 
 const replyHint: string = "__HERDR_REPLY_HINT_JSON__";
+const agentMessagesHint: string = "__HERDR_AGENT_MESSAGES_HINT_JSON__";
 
 function replyHintEnabled(): boolean {
   return (
@@ -23,6 +24,16 @@ function replyHintEnabled(): boolean {
     process.env.HERDR_REPLY_HINT !== "0" &&
     replyHint.length > 0 &&
     replyHint !== "__HERDR_REPLY_HINT_" + "JSON__"
+  );
+}
+
+function agentMessagesHintEnabled(): boolean {
+  return (
+    enabled() &&
+    process.env.HERDR_AGENT_MESSAGES === "1" &&
+    !process.env.GITMOOT_ORG_ROLE &&
+    agentMessagesHint.length > 0 &&
+    agentMessagesHint !== "__HERDR_AGENT_MESSAGES_HINT_" + "JSON__"
   );
 }
 
@@ -252,14 +263,25 @@ export default function (pi) {
   });
 
   pi.on("before_agent_start", (event, ctx) => {
-    if (!rootSession || ctx?.mode !== "tui" || !replyHintEnabled()) {
+    if (!rootSession || ctx?.mode !== "tui") {
       return;
     }
     const prompt = event?.systemPrompt;
-    if (typeof prompt !== "string" || prompt.includes(replyHint)) {
+    if (typeof prompt !== "string") {
       return;
     }
-    return { systemPrompt: prompt.length > 0 ? `${prompt}\n\n${replyHint}` : replyHint };
+    const additions: string[] = [];
+    if (replyHintEnabled() && !prompt.includes(replyHint)) {
+      additions.push(replyHint);
+    }
+    if (agentMessagesHintEnabled() && !prompt.includes(agentMessagesHint)) {
+      additions.push(agentMessagesHint);
+    }
+    if (additions.length === 0) {
+      return;
+    }
+    const extra = additions.join("\n\n");
+    return { systemPrompt: prompt.length > 0 ? `${prompt}\n\n${extra}` : extra };
   });
 
   pi.on("agent_start", (_event, ctx) => {

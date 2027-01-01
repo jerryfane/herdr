@@ -1182,6 +1182,7 @@ impl App {
         if update.agent_released || update.previous_agent_label != update.agent_label {
             self.reconcile_agent_control(update.ws_idx, update.pane_id);
         }
+        self.note_agent_update(update);
         let Some(pane_id) = self.public_pane_id(update.ws_idx, update.pane_id) else {
             return;
         };

@@ -9,6 +9,8 @@ const originalPlatform = process.platform;
 const originalArgv = process.argv;
 const originalCreateConnection = net.createConnection;
 const originalEnvironment = {
+  GITMOOT_ORG_ROLE: process.env.GITMOOT_ORG_ROLE,
+  HERDR_AGENT_MESSAGES: process.env.HERDR_AGENT_MESSAGES,
   HERDR_ENV: process.env.HERDR_ENV,
   HERDR_OMP_CONTROL_REFRESH_MS: process.env.HERDR_OMP_CONTROL_REFRESH_MS,
   HERDR_OMP_IDLE_DEBOUNCE_MS: process.env.HERDR_OMP_IDLE_DEBOUNCE_MS,
@@ -80,9 +82,16 @@ async function importRendered(modulePath: string, variant: "full" | "omp") {
     common: string;
     extra: string;
   };
+  const messagesHintSource = JSON.parse(
+    await readFile(join(assetsDir, "agent-messages-hint.json"), "utf8"),
+  ) as {
+    hint: string;
+  };
   const hint = variant === "full" ? `${hintSource.common}\n${hintSource.extra}` : hintSource.common;
   const source = await readFile(join(assetsDir, modulePath), "utf8");
-  const rendered = source.replace('"__HERDR_REPLY_HINT_JSON__"', JSON.stringify(hint));
+  const rendered = source
+    .replace('"__HERDR_REPLY_HINT_JSON__"', JSON.stringify(hint))
+    .replace('"__HERDR_AGENT_MESSAGES_HINT_JSON__"', JSON.stringify(messagesHintSource.hint));
   const dir = await mkdtemp(join(tmpdir(), "herdr-rendered-"));
   renderedDirs.push(dir);
   const filePath = join(dir, "herdr-agent-state.ts");
@@ -117,6 +126,8 @@ function configureIntegrationEnvironment(recordingSocketPath: string) {
   // Tests may run inside an OMP shell; nested-session cases opt in explicitly.
   delete process.env.OMPCODE;
   delete process.env.HERDR_REPLY_HINT;
+  delete process.env.HERDR_AGENT_MESSAGES;
+  delete process.env.GITMOOT_ORG_ROLE;
   process.env.HERDR_ENV = "1";
   process.env.HERDR_SOCKET_PATH = recordingSocketPath;
   process.env.HERDR_PANE_ID = "test:p1";
@@ -1352,6 +1363,130 @@ test("OMP suppresses reply hint when disabled via HERDR_REPLY_HINT=0 or headless
   const { default: registerOutside } = await importRendered("./omp/herdr-agent-state.ts", "omp");
   registerOutside(outside.pi);
   expect(outside.handlers.has("before_agent_start")).toBe(false);
+});
+
+test("OMP and Pi append agent messages hint only when HERDR_AGENT_MESSAGES=1 and GITMOOT_ORG_ROLE is unset", async () => {
+  const assetsDir = dirname(fileURLToPath(import.meta.url));
+  const replySource = JSON.parse(await readFile(join(assetsDir, "reply-hint.json"), "utf8")) as {
+    common: string;
+    extra: string;
+  };
+  const messagesSource = JSON.parse(
+    await readFile(join(assetsDir, "agent-messages-hint.json"), "utf8"),
+  ) as { hint: string };
+  const expectedOmpReply = replySource.common;
+  const expectedFullReply = `${replySource.common}\n${replySource.extra}`;
+  const expectedMessages = messagesSource.hint;
+
+  // 1. OMP
+  await startRecordingServer("omp-agent-messages-hint");
+  const ompHarness = createExtensionHarness();
+  const { default: registerOmp } = await importRendered("./omp/herdr-agent-state.ts", "omp");
+  registerOmp(ompHarness.pi);
+  const ompCtx = piContext(() => true);
+  await ompHarness.handlers.get("session_start")?.({}, ompCtx);
+
+  const ompUnset = ompHarness.handlers.get("before_agent_start")?.(
+    { systemPrompt: ["base"] },
+    ompCtx,
+  ) as { systemPrompt?: string[] } | undefined;
+  expect(ompUnset).toEqual({ systemPrompt: ["base", expectedOmpReply] });
+
+  process.env.HERDR_AGENT_MESSAGES = "1";
+  const ompOn = ompHarness.handlers.get("before_agent_start")?.(
+    { systemPrompt: ["base"] },
+    ompCtx,
+  ) as { systemPrompt?: string[] } | undefined;
+  expect(ompOn).toEqual({ systemPrompt: ["base", expectedOmpReply, expectedMessages] });
+  expect(
+    ompHarness.handlers.get("before_agent_start")?.({ systemPrompt: ompOn?.systemPrompt }, ompCtx),
+  ).toBeUndefined();
+
+  process.env.GITMOOT_ORG_ROLE = "herdr-app";
+  const ompSeat = ompHarness.handlers.get("before_agent_start")?.(
+    { systemPrompt: ["base"] },
+    ompCtx,
+  ) as { systemPrompt?: string[] } | undefined;
+  expect(ompSeat).toEqual(ompUnset);
+
+  delete process.env.GITMOOT_ORG_ROLE;
+  process.env.HERDR_AGENT_MESSAGES = "0";
+  const ompZero = ompHarness.handlers.get("before_agent_start")?.(
+    { systemPrompt: ["base"] },
+    ompCtx,
+  ) as { systemPrompt?: string[] } | undefined;
+  expect(ompZero).toEqual(ompUnset);
+
+  process.env.HERDR_AGENT_MESSAGES = "1";
+  const ompSubagent = ompHarness.handlers.get("before_agent_start")?.(
+    { systemPrompt: ["base"] },
+    { ...ompCtx, agent: { kind: "sub" } },
+  ) as { systemPrompt?: string[] } | undefined;
+  expect(ompSubagent).toEqual(ompUnset);
+
+  const ompHeadless = ompHarness.handlers.get("before_agent_start")?.(
+    { systemPrompt: ["base"] },
+    { ...ompCtx, hasUI: false },
+  );
+  expect(ompHeadless).toBeUndefined();
+
+  process.env.HERDR_REPLY_HINT = "0";
+  const ompMsgOnly = ompHarness.handlers.get("before_agent_start")?.(
+    { systemPrompt: ["base"] },
+    ompCtx,
+  ) as { systemPrompt?: string[] } | undefined;
+  expect(ompMsgOnly).toEqual({ systemPrompt: ["base", expectedMessages] });
+
+  // Nested OMP shell (OMPCODE=1) does not inject any hints.
+  process.env.OMPCODE = "1";
+  const nestedOmp = createExtensionHarness();
+  const { default: registerNestedOmp } = await importRendered("./omp/herdr-agent-state.ts", "omp");
+  registerNestedOmp(nestedOmp.pi);
+  expect(nestedOmp.handlers.has("before_agent_start")).toBe(false);
+  delete process.env.OMPCODE;
+
+  // 2. Pi
+  delete process.env.HERDR_REPLY_HINT;
+  delete process.env.HERDR_AGENT_MESSAGES;
+  delete process.env.GITMOOT_ORG_ROLE;
+  const piHarness = createExtensionHarness();
+  const { default: registerPi } = await importRendered("./pi/herdr-agent-state.ts", "full");
+  registerPi(piHarness.pi);
+  const piCtx = piContext(() => true);
+  await piHarness.handlers.get("session_start")?.({}, piCtx);
+
+  const piUnset = piHarness.handlers.get("before_agent_start")?.(
+    { systemPrompt: "base-pi" },
+    piCtx,
+  ) as { systemPrompt?: string } | undefined;
+  expect(piUnset).toEqual({ systemPrompt: `base-pi\n\n${expectedFullReply}` });
+
+  process.env.HERDR_AGENT_MESSAGES = "1";
+  const piOn = piHarness.handlers.get("before_agent_start")?.(
+    { systemPrompt: "base-pi" },
+    piCtx,
+  ) as { systemPrompt?: string } | undefined;
+  expect(piOn).toEqual({
+    systemPrompt: `base-pi\n\n${expectedFullReply}\n\n${expectedMessages}`,
+  });
+  expect(
+    piHarness.handlers.get("before_agent_start")?.({ systemPrompt: piOn?.systemPrompt }, piCtx),
+  ).toBeUndefined();
+
+  process.env.GITMOOT_ORG_ROLE = "herdr-app";
+  const piSeat = piHarness.handlers.get("before_agent_start")?.(
+    { systemPrompt: "base-pi" },
+    piCtx,
+  ) as { systemPrompt?: string } | undefined;
+  expect(piSeat).toEqual(piUnset);
+
+  delete process.env.GITMOOT_ORG_ROLE;
+  process.env.HERDR_REPLY_HINT = "0";
+  const piMsgOnly = piHarness.handlers.get("before_agent_start")?.(
+    { systemPrompt: "base-pi" },
+    piCtx,
+  ) as { systemPrompt?: string } | undefined;
+  expect(piMsgOnly).toEqual({ systemPrompt: `base-pi\n\n${expectedMessages}` });
 });
 
 function completionHandlers(handlers: Map<string, Handler>): string[] {

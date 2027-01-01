@@ -38,6 +38,33 @@ pub struct ServerSshAgentRegisterParams {
     pub socket_path: String,
 }
 
+/// Whether the agents on this computer can write to each other through gitmoot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentMessagesState {
+    /// Turned off with `[agent_messages] enabled = false`, or on Windows.
+    Off,
+    /// No gitmoot program was found.
+    Missing,
+    /// The gitmoot program found has no mailboxes yet.
+    TooOld,
+    /// Herdr is getting gitmoot ready.
+    Starting,
+    /// gitmoot and its daemon are ready.
+    On,
+    /// gitmoot does not work; Herdr tries again by itself.
+    Failing,
+}
+
+/// The state of messages between agents, and why they fail.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct AgentMessagesStatus {
+    pub status: AgentMessagesState,
+    /// Why, in one line; only with `failing`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ServerCapabilities {
     pub live_handoff: bool,

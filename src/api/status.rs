@@ -9,6 +9,7 @@ pub struct RuntimeStatus {
     pub version: Option<String>,
     pub protocol: Option<u32>,
     pub capabilities: Option<crate::api::schema::ServerCapabilities>,
+    pub agent_messages: Option<crate::api::schema::AgentMessagesStatus>,
 }
 
 pub fn read_runtime_status_at(
@@ -48,11 +49,13 @@ pub fn read_runtime_status_at(
             version,
             protocol,
             capabilities,
+            agent_messages,
             ..
         } => Ok(Some(RuntimeStatus {
             version: Some(version),
             protocol: Some(protocol),
             capabilities,
+            agent_messages,
         })),
         result => Err(io::Error::other(format!(
             "server status request returned unexpected result: {result:?}"

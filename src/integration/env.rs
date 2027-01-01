@@ -11,6 +11,7 @@ pub(crate) const HERDR_PANE_SITE_TOKEN_ENV_VAR: &str = "HERDR_PANE_SITE_TOKEN";
 pub(crate) const HERDR_TAB_ID_ENV_VAR: &str = "HERDR_TAB_ID";
 pub(crate) const HERDR_WORKSPACE_ID_ENV_VAR: &str = "HERDR_WORKSPACE_ID";
 pub(crate) const HERDR_REPLY_HINT_ENV_VAR: &str = "HERDR_REPLY_HINT";
+pub(crate) const HERDR_AGENT_MESSAGES_ENV_VAR: &str = "HERDR_AGENT_MESSAGES";
 
 static AGENT_REPLY_HINT_ENABLED: AtomicBool = AtomicBool::new(true);
 
@@ -20,6 +21,14 @@ pub(crate) fn set_agent_reply_hint_enabled(enabled: bool) {
 
 pub(crate) fn agent_reply_hint_enabled() -> bool {
     AGENT_REPLY_HINT_ENABLED.load(Ordering::Relaxed)
+}
+
+pub(crate) fn apply_pane_agent_messages_env(cmd: &mut CommandBuilder, enabled: bool) {
+    if enabled {
+        cmd.env(HERDR_AGENT_MESSAGES_ENV_VAR, "1");
+    } else {
+        cmd.env_remove(HERDR_AGENT_MESSAGES_ENV_VAR);
+    }
 }
 
 pub(crate) const PI_CODING_AGENT_DIR_ENV_VAR: &str = "PI_CODING_AGENT_DIR";
@@ -46,6 +55,7 @@ pub(crate) fn apply_pane_base_env(cmd: &mut CommandBuilder) {
         HERDR_REPLY_HINT_ENV_VAR,
         if agent_reply_hint_enabled() { "1" } else { "0" },
     );
+    apply_pane_agent_messages_env(cmd, crate::app::agent_messages::work_soon());
     if let Ok(executable) = crate::platform::launch_executable() {
         cmd.env("HERDR_BIN_PATH", executable);
     }

@@ -20,6 +20,7 @@ const source = "herdr:omp";
 const nestedOmpSession = process.env.OMPCODE === "1";
 
 const replyHint: string = "__HERDR_REPLY_HINT_JSON__";
+const agentMessagesHint: string = "__HERDR_AGENT_MESSAGES_HINT_JSON__";
 
 function replyHintEnabled(): boolean {
   return (
@@ -27,6 +28,16 @@ function replyHintEnabled(): boolean {
     process.env.HERDR_REPLY_HINT !== "0" &&
     replyHint.length > 0 &&
     replyHint !== "__HERDR_REPLY_HINT_" + "JSON__"
+  );
+}
+
+function agentMessagesHintEnabled(): boolean {
+  return (
+    enabled() &&
+    process.env.HERDR_AGENT_MESSAGES === "1" &&
+    !process.env.GITMOOT_ORG_ROLE &&
+    agentMessagesHint.length > 0 &&
+    agentMessagesHint !== "__HERDR_AGENT_MESSAGES_HINT_" + "JSON__"
   );
 }
 
@@ -900,14 +911,28 @@ export default function (pi) {
   }
 
   pi.on("before_agent_start", (event, ctx) => {
-    if (!rootSession || ctx?.hasUI !== true || !replyHintEnabled()) {
+    if (!rootSession || ctx?.hasUI !== true) {
       return;
     }
     const prompt = event?.systemPrompt;
-    if (!Array.isArray(prompt) || prompt.includes(replyHint)) {
+    if (!Array.isArray(prompt)) {
       return;
     }
-    return { systemPrompt: [...prompt, replyHint] };
+    const additions: string[] = [];
+    if (replyHintEnabled() && !prompt.includes(replyHint)) {
+      additions.push(replyHint);
+    }
+    if (
+      ctx?.agent?.kind !== "sub" &&
+      agentMessagesHintEnabled() &&
+      !prompt.includes(agentMessagesHint)
+    ) {
+      additions.push(agentMessagesHint);
+    }
+    if (additions.length === 0) {
+      return;
+    }
+    return { systemPrompt: [...prompt, ...additions] };
   });
 
   pi.on("agent_start", (_event, ctx) => {

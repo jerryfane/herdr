@@ -20,6 +20,7 @@ mod gitmoot_reviews;
 pub(crate) use gitmoot_reviews::message_pane_for_test as gitmoot_message_pane_for_test;
 pub(crate) use gitmoot_reviews::{
     remember_message_panes as remember_gitmoot_message_panes, show_message as show_gitmoot_message,
+    Cli as GitmootCli, RunEnv, GITMOOT_ORG_ROLE_ENV_VAR,
 };
 mod history;
 mod index;

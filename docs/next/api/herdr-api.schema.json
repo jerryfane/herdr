@@ -16126,6 +16126,17 @@
                 "null"
               ]
             },
+            "mailbox": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/AgentMailbox"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The agent's place among messages between agents; only in `agent.get` and\n`agent.list`, only for agents of this computer, and absent while\n`[agent_messages]` is off."
+            },
             "name": {
               "type": [
                 "string",
@@ -16358,6 +16369,31 @@
           ],
           "type": "object"
         },
+        "AgentMailbox": {
+          "description": "Names an agent to gitmoot, which keeps its messages.",
+          "properties": {
+            "id": {
+              "description": "Stays the same for the agent's life, also across rename, sleep and\nrestart.",
+              "type": "string"
+            },
+            "ready": {
+              "description": "Only in `agent.get`: the pane runs omp, which is idle at its normal input\nline, so a message reaches it now. `false` whenever that is not certain.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "session": {
+              "description": "Changes when another program or a new conversation takes the place.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "session"
+          ],
+          "type": "object"
+        },
         "AgentManifestInfo": {
           "properties": {
             "active_version": {
@@ -16421,6 +16457,60 @@
             "source",
             "source_kind",
             "local_override_shadowing_remote"
+          ],
+          "type": "object"
+        },
+        "AgentMessagesState": {
+          "description": "Whether the agents on this computer can write to each other through gitmoot.",
+          "oneOf": [
+            {
+              "const": "off",
+              "description": "Turned off with `[agent_messages] enabled = false`, or on Windows.",
+              "type": "string"
+            },
+            {
+              "const": "missing",
+              "description": "No gitmoot program was found.",
+              "type": "string"
+            },
+            {
+              "const": "too_old",
+              "description": "The gitmoot program found has no mailboxes yet.",
+              "type": "string"
+            },
+            {
+              "const": "starting",
+              "description": "Herdr is getting gitmoot ready.",
+              "type": "string"
+            },
+            {
+              "const": "on",
+              "description": "gitmoot and its daemon are ready.",
+              "type": "string"
+            },
+            {
+              "const": "failing",
+              "description": "gitmoot does not work; Herdr tries again by itself.",
+              "type": "string"
+            }
+          ]
+        },
+        "AgentMessagesStatus": {
+          "description": "The state of messages between agents, and why they fail.",
+          "properties": {
+            "reason": {
+              "description": "Why, in one line; only with `failing`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "status": {
+              "$ref": "#/schemas/success_response/$defs/AgentMessagesState"
+            }
+          },
+          "required": [
+            "status"
           ],
           "type": "object"
         },
@@ -22251,6 +22341,17 @@
           "oneOf": [
             {
               "properties": {
+                "agent_messages": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/schemas/success_response/$defs/AgentMessagesStatus"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "Whether messages between agents work here. Absent on older servers\nand for guests."
+                },
                 "boot_id": {
                   "description": "Unique per-process daemon boot id (`crate::api::server_boot_id()`),\nanswered directly on the connection thread without waiting on the\napp loop.",
                   "type": [

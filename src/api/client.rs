@@ -239,11 +239,13 @@ impl ApiClient {
                 version,
                 protocol,
                 capabilities,
+                agent_messages,
                 ..
             } => Ok(crate::api::RuntimeStatus {
                 version: Some(version),
                 protocol: Some(protocol),
                 capabilities,
+                agent_messages,
             }),
             result => Err(ApiClientError::UnexpectedResult(format!("{result:?}"))),
         }

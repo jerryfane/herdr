@@ -247,6 +247,7 @@ fn harness(questions: Value) -> Harness {
         reachability: None,
         last_known_status: None,
         gram_reachable: None,
+        mailbox: None,
         archived: None,
         parked_work: Vec::new(),
         session_transfer: None,

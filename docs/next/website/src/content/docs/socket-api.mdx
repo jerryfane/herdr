@@ -750,6 +750,20 @@ Transport errors, such as invalid UTF-8, can close the connection without a resp
 
 Event subscriptions keep the connection open after the initial response.
 
+The `ping` result also says in `agent_messages` whether the agents on this
+computer can write to each other through gitmoot, for example
+`{"status":"on"}` or `{"status":"failing","reason":"…"}`. Servers without this
+feature leave the field out.
+
+| `status` | Meaning |
+| --- | --- |
+| `off` | Turned off with `[agent_messages] enabled = false`, or the server runs on Windows. |
+| `missing` | No `gitmoot` program was found. |
+| `too_old` | The `gitmoot` found has no mailboxes yet. |
+| `starting` | Herdr is getting gitmoot ready. |
+| `on` | gitmoot and its daemon are ready. |
+| `failing` | gitmoot does not work; `reason` says why. Herdr tries again by itself. |
+
 `pane.stream` keeps up with a slow reader instead of ending under a burst of
 terminal output. Servers that do this report `capabilities.pane_stream_resync:
 true` from `ping`:
@@ -1049,6 +1063,8 @@ If no native session reference is stored, the field is omitted.
 On servers that advertise `agent_topics`, `agent.list` and `agent.get` also expose `topic_sessions` for an omp agent: one object per topic file of its current session, `{ topic_id, path, title?, created_unix_ms? }`. `path` is the `agent_session` path without `.jsonl`, followed by `<topic_id>.jsonl`, and a topic is listed only while its file exists.
 
 External tools rely on these two fields: workspace-janitor protects `agent_session.value` and every `topic_sessions[].path` from cleanup and fails closed on any other shape. Their shape is pinned by a contract test; tell workspace-janitor before changing either.
+
+While [messages between agents](/docs/config-reference/) are on, `agent.get` and `agent.list` also expose `mailbox` for the agents of this computer: `{ id, session }`. `id` names the agent and stays the same when it is renamed, sleeps, is archived and opened again, or Herdr restarts. `session` changes when another program or a new conversation takes the agent's place. Neither contains a slash. `agent.get` adds `ready`: `true` only when the agent is an idle omp at its normal input line, so that a message reaches it now; it is `false` whenever Herdr is not certain, and it does not say whether a draft is already in that line.
 
 `pane.get`, `pane.list`, `agent.get`, and `agent.list` also expose `foreground_cwd` when Herdr can resolve the cwd of the process currently controlling the pane PTY. The existing `cwd` field remains the pane/workspace cwd used for labels, follow-cwd behavior, and restored session state.
 

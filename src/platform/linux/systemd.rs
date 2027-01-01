@@ -100,6 +100,23 @@ pub(crate) fn show_own_systemd_unit(
     run_show_command(show_command(&unit, properties), deadline)
 }
 
+/// The `systemd-run` arguments, up to the program, that start a program outside
+/// the systemd service this process runs in, so that it outlives the service.
+/// `None` when this process is not part of a service.
+pub(crate) fn outside_own_service() -> Option<Vec<String>> {
+    let unit = own_cgroup_unit(std::fs::read_to_string("/proc/self/cgroup")).ok()?;
+    Some(scope_args(&unit))
+}
+
+fn scope_args(unit: &CgroupUnit) -> Vec<String> {
+    let manager = unit.user_manager.map(|_| "--user");
+    manager
+        .into_iter()
+        .chain(["--scope", "--quiet", "--collect", "--no-ask-password", "--"])
+        .map(str::to_owned)
+        .collect()
+}
+
 fn own_cgroup_unit(cgroup: io::Result<String>) -> Result<CgroupUnit, SystemdUnitQueryError> {
     let cgroup = cgroup.map_err(|err| {
         SystemdUnitQueryError::permanent(format!("could not read /proc/self/cgroup: {err}"))

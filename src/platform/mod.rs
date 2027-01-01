@@ -206,6 +206,12 @@ impl std::fmt::Display for SystemdUnitQueryError {
 #[cfg(unix)]
 impl std::error::Error for SystemdUnitQueryError {}
 
+/// Only Linux runs under systemd: a started program already outlives this one.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn outside_own_service() -> Option<Vec<String>> {
+    None
+}
+
 /// Only Linux runs under systemd: no unit to describe.
 #[cfg(all(unix, not(target_os = "linux")))]
 pub(crate) fn show_own_systemd_unit(

@@ -1279,6 +1279,7 @@ fn success_response_round_trips() {
             version: "0.1.2".into(),
             protocol: 6,
             boot_id: None,
+            agent_messages: None,
             capabilities: Some(ServerCapabilities {
                 live_handoff: true,
                 detached_server_daemon: true,
