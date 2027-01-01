@@ -36,7 +36,7 @@ pub(crate) fn cli_name_from_arg0(arg0: Option<&OsStr>) -> &'static str {
 /// The command name this process was started with (`"herdrup"` or `"herdr"`).
 pub(crate) fn cli_name() -> &'static str {
     static CLI_NAME: OnceLock<&'static str> = OnceLock::new();
-    *CLI_NAME.get_or_init(|| cli_name_from_arg0(std::env::args_os().next().as_deref()))
+    CLI_NAME.get_or_init(|| cli_name_from_arg0(std::env::args_os().next().as_deref()))
 }
 
 #[cfg(test)]

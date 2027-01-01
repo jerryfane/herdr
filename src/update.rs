@@ -1938,8 +1938,7 @@ pub fn self_update(options: SelfUpdateOptions) -> Result<Version, String> {
         return Err(format!(
             "run `{} update` outside herdrup after detaching from the session",
             crate::brand::cli_name()
-        )
-        .into());
+        ));
     }
 
     eprintln!("checking {} channel for updates...", channel.as_str());
