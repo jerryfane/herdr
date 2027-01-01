@@ -192,9 +192,10 @@ fn talk(
     let deadline = Instant::now() + ASK_TIMEOUT;
     let (answers, answered) = mpsc::channel();
     crate::thread_spawn::spawn_named("herdr-omp-answers", move || {
+        let mut pieces = Pieces::default();
         for line in BufReader::new(stdout.take(MAX_ANSWER_BYTES)).split(b'\n') {
             let Ok(line) = line else { break };
-            let Ok(answer) = serde_json::from_slice::<Answer>(&line) else {
+            let Some(answer) = pieces.whole(&line) else {
                 continue;
             };
             if answer.kind == "response" && answers.send(answer).is_err() {
@@ -203,7 +204,10 @@ fn talk(
         }
     })
     .map_err(|err| format!("could not listen to the agent's omp: {err}"))?;
-    let requests = b"{\"id\":\"commands\",\"type\":\"get_available_commands\"}\n\
+    // Version 2 sends an answer over 1 MiB in pieces, where version 1 refuses
+    // it: some hundred models are more. An omp without it says so and goes on.
+    let requests = b"{\"id\":\"protocol\",\"type\":\"negotiate_protocol\",\"protocolVersion\":2}\n\
+          {\"id\":\"commands\",\"type\":\"get_available_commands\"}\n\
           {\"id\":\"models\",\"type\":\"get_available_models\"}\n";
     if stdin.write_all(requests).is_err() {
         return Ok(None);
@@ -218,6 +222,9 @@ fn talk(
                 return Err("the agent's omp did not say what it has".to_owned());
             }
         };
+        if answer.id.as_deref() == Some("protocol") {
+            continue;
+        }
         let data = answer.data.filter(|_| answer.success).ok_or_else(|| {
             format!(
                 "the agent's omp refused: {}",
@@ -248,6 +255,42 @@ fn talk(
     Ok(Some(Catalog::new(commands, models)))
 }
 
+/// Puts an answer that comes in `rpc_chunk` pieces together. They follow each
+/// other directly.
+#[derive(Default)]
+struct Pieces {
+    bytes: Vec<u8>,
+    next: u32,
+}
+
+impl Pieces {
+    /// The answer that ends with `line`, or nothing yet.
+    fn whole(&mut self, line: &[u8]) -> Option<Answer> {
+        use base64::Engine as _;
+
+        let answer = serde_json::from_slice::<Answer>(line).ok()?;
+        if answer.kind != "rpc_chunk" {
+            *self = Self::default();
+            return Some(answer);
+        }
+        let (index, count) = (answer.index?, answer.count?);
+        if index == 0 {
+            *self = Self::default();
+        }
+        if index != self.next {
+            return None;
+        }
+        base64::engine::general_purpose::STANDARD
+            .decode_vec(answer.data?.as_str()?, &mut self.bytes)
+            .ok()?;
+        self.next += 1;
+        if self.next != count {
+            return None;
+        }
+        serde_json::from_slice(&std::mem::take(self).bytes).ok()
+    }
+}
+
 #[derive(serde::Deserialize)]
 struct Answer {
     #[serde(rename = "type")]
@@ -257,6 +300,9 @@ struct Answer {
     success: bool,
     data: Option<serde_json::Value>,
     error: Option<String>,
+    /// Of an `rpc_chunk`, whose `data` is a piece in base64.
+    index: Option<u32>,
+    count: Option<u32>,
 }
 
 /// The arguments the second omp needs from the agent's command line: the
