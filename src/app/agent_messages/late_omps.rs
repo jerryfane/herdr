@@ -85,6 +85,20 @@ fn runs_omp(terminal: &TerminalState) -> bool {
     terminal.hibernation.is_none() && terminal.effective_known_agent() == Some(Agent::Omp)
 }
 
+/// Messages between agents are off on Windows, and herdr cannot run an agent's
+/// own commands there.
+#[cfg(not(unix))]
+impl App {
+    fn run_omp_command(
+        &mut self,
+        _pane_id: String,
+        _command: &'static str,
+        _ended: impl FnOnce(bool) + Send + 'static,
+    ) -> bool {
+        false
+    }
+}
+
 impl App {
     /// `ids` lack gitmoot's add-on; `None` when it was just installed for the
     /// first time, so that every omp that runs does.
