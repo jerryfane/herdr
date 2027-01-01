@@ -77,6 +77,7 @@ impl Seen {
             || before.kind == kind
                 && match (&before.conversation, &conversation) {
                     (Some(before), Some(now)) => before == now,
+                    (Some(_), None) if terminal.resumes_last_session() => true,
                     _ => before.run == run,
                 };
         Self {

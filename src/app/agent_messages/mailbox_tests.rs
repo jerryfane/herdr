@@ -235,6 +235,121 @@ async fn a_new_conversation_or_program_is_another_session_but_a_resumed_one_is_n
     assert_ne!(other.session, first.session);
 }
 
+/// `agent.restart` of an omp seat, in the order a real one runs: the new omp is
+/// seen seconds before it tells which conversation it resumed, and its first
+/// status makes the detector start over and find the same process once more.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_restarted_omp_keeps_its_seat_while_it_has_not_told_its_conversation() {
+    use crate::events::AppEvent;
+
+    let mut herdr = Herdr::with_agents(1);
+    // The relaunch starts this instead of a shell, so no real omp runs.
+    herdr.app.state.default_shell = "/usr/bin/true".into();
+    let id = herdr.id(0);
+    let pane_id = herdr.app.state.workspaces[0].tabs[0].root_pane;
+    let pane = herdr.app.public_pane_id(0, pane_id).unwrap();
+    let conversation = std::env::temp_dir().join("2026_mac-studio.jsonl");
+    let terminal = herdr.terminal(&id);
+    terminal.cwd = std::env::temp_dir();
+    terminal.set_detected_state(Some(Agent::Omp), AgentState::Idle);
+    terminal.restore_managed_agent("mac-studio".into(), Agent::Omp);
+    terminal.hibernate_pin = true;
+
+    let omp_tells = |herdr: &mut Herdr, seq: u64| {
+        let told = json!({
+            "pane_id": pane, "source": "herdr:omp", "agent": "omp", "seq": seq,
+            "agent_session_path": conversation, "session_start_source": "startup",
+        });
+        herdr.api("pane.report_agent_session", told.clone());
+        let mut status = told;
+        status["seq"] = json!(seq + 1);
+        status["state"] = json!("idle");
+        status
+            .as_object_mut()
+            .unwrap()
+            .remove("session_start_source");
+        herdr.api("pane.report_agent", status);
+    };
+    let detected = |herdr: &mut Herdr, agent: Option<Agent>, process_exited: bool| {
+        if let (Some(agent), false) = (agent, process_exited) {
+            herdr
+                .app
+                .handle_internal_event(AppEvent::AgentProcessDetected {
+                    pane_id,
+                    runtime_epoch: None,
+                    agent,
+                    observed_at: Instant::now(),
+                });
+        }
+        herdr.app.handle_internal_event(AppEvent::StateChanged {
+            pane_id,
+            runtime_epoch: None,
+            agent,
+            state: AgentState::Unknown,
+            visible_blocker: false,
+            visible_working: false,
+            process_exited,
+            observed_at: Instant::now(),
+        });
+    };
+    let seat = |herdr: &mut Herdr| {
+        herdr.changed();
+        herdr.lists();
+        let agent = herdr.api("agent.list", json!({}))["agents"][0].clone();
+        let terminal = herdr.terminal(&id);
+        (
+            agent["name"].clone(),
+            agent["mailbox"].clone(),
+            terminal.managed_agent_kind(),
+            terminal.hibernate_pin,
+        )
+    };
+    let ready = |herdr: &mut Herdr| {
+        herdr.api("agent.get", json!({"target": pane}))["agent"]["interactive_ready"].clone()
+    };
+
+    omp_tells(&mut herdr, 1);
+    let before = seat(&mut herdr);
+    assert_eq!(before.0, "mac-studio");
+    assert_eq!(ready(&mut herdr), true);
+
+    herdr.api("agent.restart", json!({"target": pane}));
+    herdr.app.handle_internal_event(AppEvent::PaneDied {
+        pane_id,
+        runtime_epoch: None,
+        exit_reason: crate::platform::ChildExitReason::Exited,
+    });
+    assert!(herdr.terminal(&id).pending_agent_resume_plan.is_none());
+    // Its end is not the seat's: what follows is a shell that stays.
+    let (shell, _written) = TerminalRuntime::test_with_channel(80, 24);
+    herdr
+        .app
+        .terminal_runtimes
+        .insert(TerminalId::from_persisted(id.clone()), shell)
+        .expect("relaunched")
+        .shutdown();
+    assert_eq!(seat(&mut herdr), before, "relaunched");
+    detected(&mut herdr, None, false);
+    assert_eq!(seat(&mut herdr), before, "the new shell");
+    detected(&mut herdr, Some(Agent::Omp), false);
+    assert_eq!(seat(&mut herdr), before, "omp runs, told nothing");
+    omp_tells(&mut herdr, 11);
+    assert_eq!(seat(&mut herdr), before, "omp told");
+    detected(&mut herdr, Some(Agent::Omp), false);
+    assert_eq!(seat(&mut herdr), before, "omp found once more");
+    assert_eq!(ready(&mut herdr), true);
+
+    // Only the restart carries the seat over: an omp started by hand later is
+    // another one, also before it tells its conversation.
+    detected(&mut herdr, Some(Agent::Omp), true);
+    detected(&mut herdr, None, false);
+    detected(&mut herdr, Some(Agent::Omp), false);
+    let after = seat(&mut herdr);
+    assert!(after.0.is_null(), "{after:?}");
+    assert_ne!(after.1["session"], before.1["session"]);
+}
+
 #[tokio::test]
 async fn many_changes_at_once_become_one_list_and_no_change_none() {
     let mut herdr = Herdr::with_agents(15);
