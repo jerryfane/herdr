@@ -130,10 +130,11 @@ fn app_with_omp(integration: bool) -> (App, TerminalId, tokio::sync::mpsc::Recei
     terminal.set_detected_state(Some(Agent::Omp), AgentState::Idle);
     if integration {
         // omp's state counts only once omp has named its session.
+        let session_ref = crate::agent_resume::AgentSessionRef::id("sess-omp").unwrap();
         terminal.persisted_agent_session = Some(crate::agent_resume::PersistedAgentSession {
             source: "herdr:omp".into(),
             agent: "omp".into(),
-            session_ref: crate::agent_resume::AgentSessionRef::id("sess-omp").unwrap(),
+            session_ref: session_ref.clone(),
         });
         terminal.report_hook_state(
             "herdr:omp".into(),
@@ -144,7 +145,7 @@ fn app_with_omp(integration: bool) -> (App, TerminalId, tokio::sync::mpsc::Recei
             None,
             None,
             None,
-            None,
+            Some(session_ref),
             Some(1),
             std::time::Instant::now(),
         );
