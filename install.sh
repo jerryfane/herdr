@@ -431,7 +431,7 @@ MANIFEST_FILE=$RUN_DIR/preview.json
 METADATA_FILE=$RUN_DIR/asset.env
 DOWNLOADED_BINARY=$RUN_DIR/herdr
 
-say "Fetching the latest herdrup-compatible Herdr build"
+say "Fetching the latest herdrup build"
 curl -q --proto '=https' --tlsv1.2 -fsSL --retry 3 --connect-timeout 10 --max-time 30 \
     --max-filesize 5242880 \
     "$MANIFEST_URL" -o "$MANIFEST_FILE" || die "could not download the fork preview manifest."

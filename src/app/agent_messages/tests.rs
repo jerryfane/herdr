@@ -24,6 +24,8 @@ case "$*" in
 "daemon start")
   if [ -e "$here/daemon" ]; then echo "daemon already running with pid 7" >&2; exit 1; fi
   touch "$here/daemon" ;;
+"plugin install omp")
+  if [ -e "$here/changed" ]; then echo "contains local changes" >&2; exit 1; fi ;;
 "mailbox sync --json")
   cat > "$here/list"
   if [ -p "$here/gate" ]; then read -r _ < "$here/gate"; rm "$here/gate"; fi
@@ -78,11 +80,13 @@ impl Fake {
 
     fn worker(&self, pace: Pace) -> Running {
         let dir = self.0.clone();
+        let omp = self.0.join("omp");
         let (orders, inbox) = channel();
         let (report, statuses) = channel();
         let waiting = Waiting::default();
         let worker = Worker::new(
-            move || first_program([dir.clone()].into_iter()),
+            move || first_program("gitmoot", [dir.clone()].into_iter()),
+            move || omp.exists(),
             move |status| {
                 let _ = report.send(status);
             },
@@ -238,7 +242,10 @@ fn the_first_folder_with_a_gitmoot_that_can_run_wins() {
     install(&first);
     install(&second);
 
-    let found = first_program([text, directory, first.clone(), second].into_iter());
+    let found = first_program(
+        "gitmoot",
+        [text, directory, first.clone(), second].into_iter(),
+    );
     assert_eq!(found, Some(first.join("gitmoot")));
 }
 
@@ -349,4 +356,34 @@ fn a_restart_expects_messages_to_work_until_gitmoot_is_gone() {
         remember(status, &file);
         assert_eq!(file.exists(), expected, "{status:?}");
     }
+}
+
+#[test]
+fn omp_gets_the_add_on_that_takes_messages_once() {
+    let fake = Fake::installed("add-on");
+    let running = fake.worker(quick());
+    running.wait_for(AgentMessagesState::On);
+    fake.wait_for_calls("daemon status", 4);
+    assert_eq!(fake.calls("plugin install omp"), 0, "there is no omp");
+
+    fake.set("omp");
+    fake.wait_for_calls("plugin install omp", 1);
+    let looks = fake.calls("daemon status");
+    fake.wait_for_calls("daemon status", looks + 4);
+    assert_eq!(fake.calls("plugin install omp"), 1);
+}
+
+#[test]
+fn an_add_on_gitmoot_will_not_replace_does_not_stop_the_messages() {
+    let fake = Fake::installed("add-on-changed");
+    fake.set("omp");
+    fake.set("changed");
+    let running = fake.worker(quick());
+    running.list("builder");
+    running.wait_for(AgentMessagesState::On);
+    fake.wait_for_calls("mailbox sync", 1);
+
+    std::fs::remove_file(fake.0.join("changed")).unwrap();
+    let tries = fake.calls("plugin install omp");
+    fake.wait_for_calls("plugin install omp", tries + 1);
 }

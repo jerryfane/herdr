@@ -764,6 +764,10 @@ feature leave the field out.
 | `on` | gitmoot and its daemon are ready. |
 | `failing` | gitmoot does not work; `reason` says why. Herdr tries again by itself. |
 
+Where omp is installed, Herdr also has gitmoot install its add-on for omp
+(`gitmoot plugin install omp`), through which an omp agent gets a message while it
+waits. An omp agent that was already running loads the add-on after `/restart`.
+
 `pane.stream` keeps up with a slow reader instead of ending under a burst of
 terminal output. Servers that do this report `capabilities.pane_stream_resync:
 true` from `ping`:

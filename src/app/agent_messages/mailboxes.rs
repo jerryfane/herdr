@@ -48,7 +48,7 @@ pub(super) struct Seen {
     run: Option<String>,
     /// The folder it was seen running in. An agent without a name is addressed
     /// by it, also when it sleeps or is closed: what herdr knows of its folder
-    /// then can be another one.
+    /// then can be another one. Empty for `/`, which gives no address.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     folder: Option<String>,
     #[serde(default)]
@@ -198,17 +198,22 @@ impl App {
             let Some(mut now) = self.seen_agent(&agent.terminal_id) else {
                 continue;
             };
+            let kind = agent.agent.clone().unwrap_or_else(|| now.kind.clone());
+            if kind.is_empty() {
+                // It is only starting. Gitmoot refuses the whole list for it.
+                continue;
+            }
             let wrote = wrote.get(agent.terminal_id.as_str()).copied();
             now.owner_ms = now.owner_ms.max(wrote.unwrap_or(0));
             if now.folder.is_none() && self.runs_now(&agent.terminal_id) {
-                now.folder = folder_name(&agent).map(str::to_owned);
+                now.folder = Some(folder_name(&agent).unwrap_or_default().to_owned());
             }
             mailboxes.push(Mailbox {
                 id: agent.terminal_id.clone(),
                 session: now.session.to_string(),
                 state: self.presence(&agent),
                 name: address_name(&agent, now.folder.as_deref()),
-                kind: agent.agent.unwrap_or_else(|| now.kind.clone()),
+                kind,
                 pane: agent.pane_id,
                 owner_ms: now.owner_ms,
             });

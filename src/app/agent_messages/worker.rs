@@ -1,7 +1,8 @@
 //! The one thread that runs the `gitmoot` program for messages between agents:
 //! it finds the program, asks whether it has mailboxes, starts the gitmoot
-//! daemon when none runs, and hands gitmoot the list of agents. A running daemon
-//! is used as it is: it is never stopped, restarted or reconfigured.
+//! daemon when none runs, installs gitmoot's add-on for omp, and hands gitmoot
+//! the list of agents. A running daemon is used as it is: it is never stopped,
+//! restarted or reconfigured.
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -139,8 +140,18 @@ impl From<std::io::Error> for Trouble {
     }
 }
 
+/// gitmoot's own add-on in omp: only through it does an omp agent get a message
+/// while it waits.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AddOn {
+    Unknown,
+    Refused,
+    Installed,
+}
+
 pub(super) struct Worker {
     find: Box<dyn Fn() -> Option<PathBuf> + Send>,
+    has_omp: Box<dyn Fn() -> bool + Send>,
     report: Box<dyn Fn(AgentMessagesStatus) + Send>,
     pace: Pace,
     server: Server,
@@ -148,6 +159,7 @@ pub(super) struct Worker {
     enabled: bool,
     /// The program that answered last time, while its daemon ran.
     ready: Option<PathBuf>,
+    omp_add_on: AddOn,
     failures: u32,
     look_at: Instant,
     agents: Option<Vec<Mailbox>>,
@@ -158,6 +170,7 @@ pub(super) struct Worker {
 impl Worker {
     pub(super) fn new(
         find: impl Fn() -> Option<PathBuf> + Send + 'static,
+        has_omp: impl Fn() -> bool + Send + 'static,
         report: impl Fn(AgentMessagesStatus) + Send + 'static,
         pace: Pace,
         server: Server,
@@ -165,12 +178,14 @@ impl Worker {
     ) -> Self {
         Self {
             find: Box::new(find),
+            has_omp: Box::new(has_omp),
             report: Box::new(report),
             pace,
             server,
             waiting,
             enabled: false,
             ready: None,
+            omp_add_on: AddOn::Unknown,
             failures: 0,
             look_at: Instant::now(),
             agents: None,
@@ -231,6 +246,7 @@ impl Worker {
             Ok(program) => {
                 // A gitmoot that was away gets the whole list again.
                 self.unsent |= self.ready.is_none() && self.agents.is_some();
+                self.install_omp_add_on(&program);
                 self.ready = Some(program);
                 if !self.unsent {
                     self.works();
@@ -240,6 +256,26 @@ impl Worker {
             Err(trouble) => self.fail(trouble),
         };
         self.look_at = Instant::now() + pause;
+    }
+
+    /// Once per gitmoot, and as soon as there is an omp. gitmoot leaves the
+    /// same add-on untouched and refuses to replace one that was changed.
+    fn install_omp_add_on(&mut self, program: &Path) {
+        if self.ready.is_none() {
+            self.omp_add_on = AddOn::Unknown;
+        }
+        if self.omp_add_on == AddOn::Installed || !(self.has_omp)() {
+            return;
+        }
+        match gitmoot(program, &["plugin", "install", "omp"]) {
+            Ok(_) => self.omp_add_on = AddOn::Installed,
+            Err(error) => {
+                if self.omp_add_on != AddOn::Refused {
+                    tracing::warn!(%error, "omp agents get messages only when their owner writes");
+                }
+                self.omp_add_on = AddOn::Refused;
+            }
+        }
     }
 
     fn works(&mut self) {
@@ -402,29 +438,34 @@ fn wait_for_daemon(program: &Path, refused: Option<std::io::Error>) -> Result<()
     )))
 }
 
-/// The gitmoot program: `HERDR_GITMOOT_BIN`, else the one next to the running
-/// herdr program, on `PATH`, or in `~/.local/bin`.
+/// The gitmoot program: `HERDR_GITMOOT_BIN`, else the one of [`program_dirs`].
 pub(super) fn find_program() -> Option<PathBuf> {
     if let Some(named) = std::env::var_os(GITMOOT_BIN_ENV_VAR).filter(|named| !named.is_empty()) {
         return Some(PathBuf::from(named)).filter(|path| is_program(path));
     }
+    first_program("gitmoot", program_dirs())
+}
+
+pub(super) fn has_omp() -> bool {
+    first_program("omp", program_dirs()).is_some()
+}
+
+/// The folder of the running herdr program, `PATH`, and `~/.local/bin`, which a
+/// server started as a service does not have on its `PATH`.
+fn program_dirs() -> impl Iterator<Item = PathBuf> {
     let beside = crate::platform::launch_executable()
         .ok()
         .and_then(|herdr| Some(herdr.parent()?.to_path_buf()));
     let path = std::env::var_os("PATH").unwrap_or_default();
+    let path: Vec<PathBuf> = std::env::split_paths(&path).collect();
     let home = std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/bin"));
-    first_program(
-        beside
-            .into_iter()
-            .chain(std::env::split_paths(&path))
-            .chain(home),
-    )
+    beside.into_iter().chain(path).chain(home)
 }
 
-pub(super) fn first_program(dirs: impl Iterator<Item = PathBuf>) -> Option<PathBuf> {
+pub(super) fn first_program(name: &str, dirs: impl Iterator<Item = PathBuf>) -> Option<PathBuf> {
     // An empty `PATH` entry means the working directory: not a place to run from.
     dirs.filter(|dir| dir.is_absolute())
-        .map(|dir| dir.join("gitmoot"))
+        .map(|dir| dir.join(name))
         .find(|path| is_program(path))
 }
 

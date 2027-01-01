@@ -166,6 +166,7 @@ impl AgentMessages {
             self.seen = server.load_seen();
             let worker = Worker::new(
                 worker::find_program,
+                worker::has_omp,
                 worker_status,
                 Pace::default(),
                 server,

@@ -381,7 +381,7 @@ async fn an_agent_without_a_name_is_addressed_by_its_folder_whatever_its_title_s
 /// in once the agent is gone; the folder it ran in stays its address.
 #[tokio::test]
 async fn an_agent_without_a_name_keeps_its_address_when_it_sleeps_or_closes() {
-    for (ran_in, began_in) in [("/work/proj", "/work"), ("/", "/")] {
+    for (ran_in, began_in) in [("/work/proj", "/work"), ("/", "/"), ("/", "/work")] {
         let mut herdr = Herdr::with_agents(1);
         let id = herdr.id(0);
         let terminal = herdr.terminal(&id);
@@ -414,6 +414,36 @@ async fn an_agent_without_a_name_keeps_its_address_when_it_sleeps_or_closes() {
         let address = if ran_in == "/" { &id } else { "proj" };
         assert_eq!(closed.name, address, "closed");
     }
+}
+
+/// Gitmoot refuses the whole list for one agent without a kind.
+#[tokio::test]
+async fn an_agent_that_only_starts_is_listed_once_its_kind_is_known() {
+    let mut herdr = Herdr::with_agents(2);
+    let id = herdr.id(1);
+    let terminal = herdr.terminal(&id);
+    terminal.persisted_agent_session = None;
+    terminal.set_detected_state(None, AgentState::Idle);
+    terminal.begin_managed_agent(
+        "agent1".into(),
+        Agent::Omp,
+        Instant::now(),
+        std::time::Duration::ZERO,
+        std::time::Duration::from_secs(60),
+    );
+    let names = |herdr: &mut Herdr| -> Vec<String> {
+        let list = herdr.lists().pop().unwrap_or_default();
+        assert!(list.iter().all(|agent| !agent.kind.is_empty()), "{list:?}");
+        list.into_iter().map(|agent| agent.name).collect()
+    };
+    herdr.changed();
+    assert_eq!(names(&mut herdr), ["agent0"]);
+
+    herdr
+        .terminal(&id)
+        .set_detected_state(Some(Agent::Omp), AgentState::Idle);
+    herdr.changed();
+    assert_eq!(names(&mut herdr), ["agent0", "agent1"]);
 }
 
 #[tokio::test]
