@@ -1212,8 +1212,13 @@ fn poll_once_into_cache(
                     route.set_identity_validated(false);
                 }
             }
+            let already_unreachable = tracker.is_unreachable();
             let reachability = tracker.record_miss();
-            warn!(alias = %alias, ?error_class, ?reachability, "federation peer poll failed");
+            if already_unreachable {
+                debug!(alias = %alias, ?error_class, "federation peer still does not answer");
+            } else {
+                warn!(alias = %alias, ?error_class, ?reachability, "federation peer poll failed");
+            }
             let mut store = cache
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -3018,7 +3023,7 @@ fn proxy_federated_response(
             )
         })
     } else {
-        let client = ApiClient::for_target(route.target().clone());
+        let client = route.proxy_client();
         let Some(opened) = route.with_current(stamp, || client.open_proxy_request(request)) else {
             return stale_peer_generation_response(request.id.clone(), stamp);
         };
@@ -3156,7 +3161,7 @@ fn proxy_federated_pane_stream_to(
     running: &Arc<AtomicBool>,
 ) -> std::io::Result<()> {
     let stamp = peer_route.stamp();
-    let client = ApiClient::for_target(peer_route.target().clone());
+    let client = peer_route.proxy_client();
     let request = Request {
         id: request_id.clone(),
         method: Method::PaneStream(params),
