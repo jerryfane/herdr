@@ -785,7 +785,10 @@ impl AppendScanTarget for SessionRecords {
             }
             "compaction" => Kind::Compaction,
             "reset_boundary" => Kind::ResetBoundary,
-            "model_change" if matches!(head.role.as_deref(), None | Some("default")) => {
+            // `temporary` is a switch for this session only, as `/model` makes.
+            "model_change"
+                if matches!(head.role.as_deref(), None | Some("default" | "temporary")) =>
+            {
                 Kind::ModelChange
             }
             "thinking_level_change" => Kind::ThinkingLevelChange,

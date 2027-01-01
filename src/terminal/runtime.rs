@@ -456,6 +456,13 @@ impl TerminalRuntime {
         self.0.composer_frame_sampler()
     }
 
+    #[cfg(unix)]
+    pub(crate) fn input_frame_sampler(
+        &self,
+    ) -> Box<dyn Fn() -> Option<crate::pane::InputFrame> + Send + Sync> {
+        self.0.input_frame_sampler()
+    }
+
     pub(crate) fn detection_content_seq(&self) -> u64 {
         self.0.detection_content_seq()
     }

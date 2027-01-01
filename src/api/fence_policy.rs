@@ -197,6 +197,8 @@ mod tests {
             "agent.start",
             "agent.restart",
             "agent.topics.set_enabled",
+            "agent.commands.list",
+            "agent.commands.run",
             "agent.transfer_session",
             "agent.signin.start",
             "agent.signin.submit",

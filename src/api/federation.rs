@@ -201,6 +201,8 @@ pub(crate) fn federation_method_policy(method_wire_name: &str) -> FederationMeth
         | "agent.topics.set_enabled"
         | "agent.answer_form"
         | "agent.dismiss_ask"
+        | "agent.commands.list"
+        | "agent.commands.run"
         | "pane.send_input"
         | "pane.input.set"
         | "pane.rename"

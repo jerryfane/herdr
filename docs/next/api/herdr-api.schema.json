@@ -2424,6 +2424,33 @@
           ],
           "type": "object"
         },
+        "AgentCommandsListParams": {
+          "properties": {
+            "target": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "target"
+          ],
+          "type": "object"
+        },
+        "AgentCommandsRunParams": {
+          "properties": {
+            "command": {
+              "description": "One line that starts with `/` and names a command of\n`agent.commands.list` (or one of its aliases).",
+              "type": "string"
+            },
+            "target": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "target",
+            "command"
+          ],
+          "type": "object"
+        },
         "AgentControlToken": {
           "description": "The secret an agent's control socket asks for. It acts for the agent, so\n`Debug` never prints it; it serializes as a plain string only for the wire.",
           "type": "string"
@@ -10473,6 +10500,38 @@
         {
           "properties": {
             "method": {
+              "const": "agent.commands.list",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/AgentCommandsListParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "agent.commands.run",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/AgentCommandsRunParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
               "const": "agent.restart",
               "type": "string"
             },
@@ -15828,6 +15887,106 @@
           ],
           "type": "object"
         },
+        "AgentCommand": {
+          "properties": {
+            "description": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "hint": {
+              "description": "What to type after the name.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "interrupts": {
+              "description": "Stops the answer the agent is writing.",
+              "type": "boolean"
+            },
+            "kind": {
+              "$ref": "#/schemas/success_response/$defs/AgentCommandKind"
+            },
+            "name": {
+              "description": "Without the leading `/`.",
+              "type": "string"
+            },
+            "options": {
+              "items": {
+                "$ref": "#/schemas/success_response/$defs/AgentCommandOption"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "name",
+            "kind"
+          ],
+          "type": "object"
+        },
+        "AgentCommandKind": {
+          "description": "What running a command does, as far as a client has to know beforehand.",
+          "oneOf": [
+            {
+              "const": "run",
+              "description": "Runs, and may print something.",
+              "type": "string"
+            },
+            {
+              "const": "window",
+              "description": "Opens a window in the agent's terminal.",
+              "type": "string"
+            },
+            {
+              "const": "models",
+              "description": "Picks the model: `/model PROVIDER/ID`.",
+              "type": "string"
+            },
+            {
+              "const": "thinking",
+              "description": "Picks the thinking level: `/effort LEVEL`.",
+              "type": "string"
+            }
+          ]
+        },
+        "AgentCommandOption": {
+          "properties": {
+            "description": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "name"
+          ],
+          "type": "object"
+        },
+        "AgentCommandRunStatus": {
+          "oneOf": [
+            {
+              "const": "done",
+              "description": "The agent answered; `output` holds what it printed, if anything.",
+              "type": "string"
+            },
+            {
+              "const": "window",
+              "description": "A window is open in the agent's terminal.",
+              "type": "string"
+            },
+            {
+              "const": "sent",
+              "description": "The agent took the command, and showed no answer in time.",
+              "type": "string"
+            }
+          ]
+        },
         "AgentFileItem": {
           "description": "One file the agent named or sent in a conversation (`agent.files`).",
           "properties": {
@@ -16512,6 +16671,58 @@
           "required": [
             "status"
           ],
+          "type": "object"
+        },
+        "AgentModel": {
+          "description": "A model the agent can use now.",
+          "properties": {
+            "id": {
+              "description": "`PROVIDER/ID`, as `/model` takes it.",
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "provider": {
+              "type": "string"
+            },
+            "provider_name": {
+              "description": "The provider's name for people.",
+              "type": "string"
+            },
+            "thinking": {
+              "description": "The thinking levels it has; empty when it has none.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "id",
+            "name",
+            "provider",
+            "provider_name",
+            "thinking"
+          ],
+          "type": "object"
+        },
+        "AgentModelChoice": {
+          "description": "The model and thinking level an agent uses; each left out when unknown.",
+          "properties": {
+            "model": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "thinking": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
           "type": "object"
         },
         "AgentPromptDelivery": {
@@ -22793,6 +23004,70 @@
               "type": "object"
             },
             {
+              "description": "`agent.commands.list`: the agent's slash commands, the models it can\nuse now, and which one it uses.",
+              "properties": {
+                "commands": {
+                  "items": {
+                    "$ref": "#/schemas/success_response/$defs/AgentCommand"
+                  },
+                  "type": "array"
+                },
+                "current": {
+                  "$ref": "#/schemas/success_response/$defs/AgentModelChoice"
+                },
+                "models": {
+                  "items": {
+                    "$ref": "#/schemas/success_response/$defs/AgentModel"
+                  },
+                  "type": "array"
+                },
+                "signed_in": {
+                  "description": "False when the agent has no model it can use.",
+                  "type": "boolean"
+                },
+                "type": {
+                  "const": "agent_commands",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "commands",
+                "models",
+                "current",
+                "signed_in"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "`agent.commands.run`: what the agent did with the command.",
+              "properties": {
+                "current": {
+                  "$ref": "#/schemas/success_response/$defs/AgentModelChoice"
+                },
+                "output": {
+                  "description": "What it printed, as plain text.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "status": {
+                  "$ref": "#/schemas/success_response/$defs/AgentCommandRunStatus"
+                },
+                "type": {
+                  "const": "agent_command_run",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "status",
+                "current"
+              ],
+              "type": "object"
+            },
+            {
               "description": "`agent.avatar.set`: the agent's picture now, `null` once cleared.",
               "properties": {
                 "avatar": {
@@ -25932,6 +26207,11 @@
             "agent_background_work": {
               "default": false,
               "description": "`AgentInfo.background_work` counts the work an omp or agy agent still\nruns (subagents, gitmoot reviews, CI checks), and the\n`agent.background_work_changed` event reports its changes. Without it\nclients show nothing.",
+              "type": "boolean"
+            },
+            "agent_commands": {
+              "default": false,
+              "description": "Serves `agent.commands.list` and `agent.commands.run` for omp agents.",
               "type": "boolean"
             },
             "agent_files": {

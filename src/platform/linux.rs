@@ -894,6 +894,21 @@ pub(super) fn process_environ_block(pid: u32) -> Option<Vec<u8>> {
     std::fs::read(format!("/proc/{pid}/environ")).ok()
 }
 
+/// How process `pid` was started.
+pub(crate) fn process_start(pid: u32) -> Option<super::ProcessStart> {
+    let exe = PathBuf::from(format!("/proc/{pid}/exe"));
+    // An updated program's old file has no name left; `/proc` still runs it.
+    let program = match std::fs::read_link(&exe).ok()? {
+        named if named.exists() => named,
+        _ => exe,
+    };
+    Some(super::ProcessStart {
+        program,
+        argv: process_argv(pid)?,
+        environ: process_environ_block(pid).unwrap_or_default(),
+    })
+}
+
 /// Every process in `child_pid`'s session with its parent and command line. A
 /// process whose argv cannot be read reports its `comm` name. `None` when the
 /// session cannot be read.

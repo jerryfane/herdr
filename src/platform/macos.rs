@@ -1085,6 +1085,28 @@ pub(super) fn process_environ_block(pid: u32) -> Option<Vec<u8>> {
     procargs2_env(&buf).map(<[u8]>::to_vec)
 }
 
+/// How process `pid` was started.
+pub(crate) fn process_start(pid: u32) -> Option<super::ProcessStart> {
+    use std::os::unix::ffi::OsStringExt as _;
+
+    let mut path = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    // SAFETY: the buffer is writable for the length passed with it.
+    let length = unsafe {
+        libc::proc_pidpath(
+            i32::try_from(pid).ok()?,
+            path.as_mut_ptr().cast(),
+            path.len() as u32,
+        )
+    };
+    path.truncate(usize::try_from(length).ok().filter(|length| *length > 0)?);
+    let buf = kern_procargs2(pid)?;
+    Some(super::ProcessStart {
+        program: std::ffi::OsString::from_vec(path).into(),
+        argv: procargs2_argv(&buf)?,
+        environ: procargs2_env(&buf).unwrap_or_default().to_vec(),
+    })
+}
+
 fn procargs2_argv_start(rest: &[u8]) -> Option<usize> {
     let exec_end = rest.iter().position(|&byte| byte == 0)?;
     let mut pos = exec_end;

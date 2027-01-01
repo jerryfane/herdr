@@ -888,6 +888,9 @@ fn current_model_tracks_selection_role_branch_and_clear() {
     session.user("Work");
     session.push(json!({"type": "model_change", "role": "smol", "model": "provider/helper"}));
     assert_eq!(session.newest().model.unwrap().id, "primary");
+    // omp's `/model PROVIDER/ID` switches this session only.
+    session.push(json!({"type": "model_change", "role": "temporary", "model": "other/session"}));
+    assert_eq!(session.newest().model.unwrap().id, "session");
     session.push(json!({"type": "model_change", "role": "default", "model": "other/selected"}));
     assert_eq!(
         session.newest().model,

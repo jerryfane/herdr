@@ -1234,6 +1234,22 @@ pub(crate) fn is_pane_shell_process_name(name: &str) -> bool {
     )
 }
 
+/// How a running process was started.
+#[cfg(unix)]
+pub(crate) struct ProcessStart {
+    /// The file it runs.
+    pub(crate) program: std::path::PathBuf,
+    /// Its command line, program name first.
+    pub(crate) argv: Vec<String>,
+    /// Its `NAME=value` records, each ended by NUL; empty when unreadable.
+    pub(crate) environ: Vec<u8>,
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+pub(crate) fn process_start(_pid: u32) -> Option<ProcessStart> {
+    None
+}
+
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn process_agent_hint(_pid: u32) -> Option<crate::detect::Agent> {
     None

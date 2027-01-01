@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 pub mod accounts;
+pub mod agent_commands;
 pub mod agents;
 pub mod commands;
 pub mod common;
@@ -32,6 +33,7 @@ pub mod workspaces;
 pub mod worktrees;
 
 pub use accounts::*;
+pub use agent_commands::*;
 pub use agents::*;
 pub use commands::*;
 pub use common::*;
@@ -206,6 +208,8 @@ operations::define_operations! {
     AgentAnswer(AgentAnswerParams) => "agent.answer", true, false;
     AgentAnswerForm(AgentAnswerFormParams) => "agent.answer_form", true, false;
     AgentDismissAsk(AgentDismissAskParams) => "agent.dismiss_ask", true, false;
+    AgentCommandsList(AgentCommandsListParams) => "agent.commands.list", false, false;
+    AgentCommandsRun(AgentCommandsRunParams) => "agent.commands.run", true, false;
     AgentRestart(AgentRestartParams) => "agent.restart", false, false;
     AgentTransferSession(AgentTransferSessionParams) => "agent.transfer_session", false, false;
     AgentSigninOptions(AgentTarget) => "agent.signin.options", false, false;

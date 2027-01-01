@@ -236,6 +236,7 @@ mod tests {
             "agent.answer",
             "agent.answer_form",
             "agent.dismiss_ask",
+            "agent.commands.run",
             "pane.split",
             "pane.swap",
             "pane.move",

@@ -39,6 +39,8 @@ pub(crate) use output_ring::{
     clamp_max_frame_bytes, OutputDrain, OutputRing, OutputSnapshot, OutputWait,
     OUTPUT_RING_CAPACITY_BYTES,
 };
+#[cfg(unix)]
+pub(crate) use terminal::InputFrame;
 pub(crate) use terminal::{HistoryCursorExpired, HistoryPage};
 
 use self::agent_detection::{
@@ -4704,6 +4706,14 @@ impl PaneRuntime {
         let terminal = Arc::clone(&self.terminal);
         let detection_content_seq = Arc::clone(&self.detection_content_seq);
         Box::new(move || Self::sample_composer_frame(&terminal, &detection_content_seq))
+    }
+
+    /// Reads the live screen with colours and cursor from any thread; `None`
+    /// while a frame is being drawn.
+    #[cfg(unix)]
+    pub(crate) fn input_frame_sampler(&self) -> Box<dyn Fn() -> Option<InputFrame> + Send + Sync> {
+        let terminal = Arc::clone(&self.terminal);
+        Box::new(move || terminal.ghostty.input_frame())
     }
 
     fn sample_composer_frame(
