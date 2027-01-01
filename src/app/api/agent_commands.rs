@@ -73,9 +73,9 @@ impl App {
         let id = request.id;
         let job = match request.method {
             Method::AgentCommandsList(params) => self.list_job(&id, &params).map(Job::List),
-            Method::AgentCommandsRun(params) => self
-                .run_job(&id, params)
-                .map(|job| Job::Run(Box::new(job))),
+            Method::AgentCommandsRun(params) => {
+                self.run_job(&id, params).map(|job| Job::Run(Box::new(job)))
+            }
             _ => return,
         };
         let job = match job {
