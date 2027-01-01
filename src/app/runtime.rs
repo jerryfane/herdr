@@ -215,8 +215,9 @@ impl App {
         })
     }
 
-    /// Whether the agent this terminal is being restarted from still saves under
-    /// `config_home`, where an earlier swap took its session from.
+    /// Whether the agent this terminal is being restarted from still saves in
+    /// `config_home` itself, where an earlier swap took its session from. One
+    /// account's home may lie inside another's, so a path below it is not enough.
     pub(crate) fn stopping_agent_saves_under(
         &self,
         terminal_id: &crate::terminal::TerminalId,
@@ -224,7 +225,8 @@ impl App {
     ) -> bool {
         self.pane_of_terminal(terminal_id)
             .and_then(|pane_id| self.relaunch_stops.get(&pane_id)?.session_copy.as_ref())
-            .is_some_and(|copy| copy.source.starts_with(config_home))
+            // `<config_home>/projects/<slug>/<id>.jsonl`
+            .is_some_and(|copy| copy.source.ancestors().nth(3) == Some(config_home))
     }
 
     pub(crate) fn shutdown_detached_terminal_runtimes(&mut self) {
