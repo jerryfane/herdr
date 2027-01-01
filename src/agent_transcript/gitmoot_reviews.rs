@@ -335,9 +335,14 @@ impl Cli {
         if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
             // Apart, so that the deadline below also bounds a gitmoot that does
             // not read: ending it closes the pipe and with it this thread.
-            crate::thread_spawn::spawn_named("gitmoot-input", move || {
+            let writer = crate::thread_spawn::spawn_named("gitmoot-input", move || {
                 let _ = stdin.write_all(&input);
-            })?;
+            });
+            if let Err(error) = writer {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
+            }
         }
         let (drained, errors) = match drain(stdout).and_then(|out| Ok((out, drain(stderr)?))) {
             Ok(pipes) => pipes,
