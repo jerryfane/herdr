@@ -507,6 +507,7 @@ pub(crate) fn default_capabilities() -> Option<ServerCapabilities> {
         agent_transcript_ci: true,
         // Counted off the main thread from omp and agy sessions.
         agent_background_work: true,
+        agent_signin: true,
         gram_reply: true,
         agent_prompt_expected_occupant: true,
         #[cfg(unix)]
@@ -2435,6 +2436,14 @@ fn handle_principal_connection_with_input(
             let response = answer_agent(request_id.clone(), params, api_tx);
             finish_wait_response(&mut stream, Some(response), &request_id, method, changes_ui)
         }
+        Method::AgentSigninOptions(_)
+        | Method::AgentSigninStart(_)
+        | Method::AgentSigninSubmit(_)
+        | Method::AgentSigninStatus(_)
+        | Method::AgentSigninCancel(_) => {
+            let response = crate::api::signin::handle(request_id.clone(), request.method, api_tx);
+            finish_wait_response(&mut stream, Some(response), &request_id, method, changes_ui)
+        }
         Method::AgentAnswerForm(params) => {
             let response = answer_agent_form(request_id.clone(), params, api_tx);
             finish_wait_response(&mut stream, Some(response), &request_id, method, changes_ui)
@@ -2577,6 +2586,13 @@ fn routable_target_mut(method: &mut Method) -> Option<&mut String> {
         // transcripts and changes harness identity, so an alias-shaped target
         // must not silently gain federation filesystem authority.
         Method::AgentTransferSession(_) => None,
+        // A sign-in is local-only too: a key must not pass through another
+        // server.
+        Method::AgentSigninOptions(_)
+        | Method::AgentSigninStart(_)
+        | Method::AgentSigninSubmit(_)
+        | Method::AgentSigninStatus(_)
+        | Method::AgentSigninCancel(_) => None,
         Method::PaneRead(params) => Some(&mut params.pane_id),
         Method::PaneHistory(params) => Some(&mut params.pane_id),
         Method::PaneTurns(params) => Some(&mut params.pane_id),
@@ -5139,6 +5155,7 @@ mod tests {
                 agent_transcript_review: false,
                 agent_transcript_ci: false,
                 agent_background_work: false,
+                agent_signin: false,
                 gram_reply: false,
                 agent_prompt_expected_occupant: false,
                 guest_folder_share: false,
@@ -6892,6 +6909,11 @@ mod federation_tests {
             ("agent.start", Denied),
             ("agent.restart", AllowedAt(Admin)),
             ("agent.transfer_session", Denied),
+            ("agent.signin.options", Denied),
+            ("agent.signin.start", Denied),
+            ("agent.signin.submit", Denied),
+            ("agent.signin.status", Denied),
+            ("agent.signin.cancel", Denied),
             ("accounts.list", AllowedAt(Observe)),
             ("accounts.create", Denied),
             ("accounts.remove", Denied),

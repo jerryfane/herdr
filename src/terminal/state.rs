@@ -636,7 +636,7 @@ impl TerminalState {
             state: AgentState::Unknown,
             input_pending: false,
             input_prompt_kind: None,
-            setup_required: None,
+            screen_setup: None,
             composer_write: None,
             prompt_submit_abandoned: None,
             displaced_submit_unknown: false,

@@ -268,6 +268,11 @@ fn apply_pane_launch_env(cmd: &mut CommandBuilder, launch_env: &PaneLaunchEnv, s
     }
     cmd.env(crate::HERDR_ENV_VAR, crate::HERDR_ENV_VALUE);
     crate::integration::apply_pane_base_env(cmd);
+    // omp opens with its defaults instead of its full-screen setup. A missing
+    // sign-in is then reported as `setup_required` and done with `agent.signin.*`.
+    if cmd.get_env("OMP_SKIP_SETUP").is_none() {
+        cmd.env("OMP_SKIP_SETUP", "1");
+    }
     crate::platform::apply_pane_runtime_marker(cmd);
     match &launch_env.identity {
         PaneLaunchIdentity::Inherit => {

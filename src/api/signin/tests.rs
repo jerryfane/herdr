@@ -1,0 +1,192 @@
+//! Runs the sign-in against a script that prints what omp's login prints.
+#![cfg(unix)]
+
+use std::os::unix::fs::PermissionsExt as _;
+
+use super::*;
+use crate::api::schema::AgentSigninInputKind;
+
+const OMP: &str = r#"#!/bin/sh
+case "$*" in
+"auth-broker list --json")
+  echo '[{"id":"deepseek","name":"DeepSeek"},{"id":"kimi-code","name":"Kimi"},{"id":"openai-codex-device","name":"ChatGPT"},{"id":"anthropic","name":"Anthropic"}]' ;;
+"config get auth.broker.url --json")
+  echo "{\"key\":\"auth.broker.url\",\"value\":\"$TEST_BROKER\"}" ;;
+"auth-broker login anthropic")
+  printf '\nOpen this URL in your browser:\nhttps://ai.test/authorize?client_id=x&redirect_uri=http%%3A%%2F%%2Flocalhost%%3A54545%%2Fcallback&state=s\n\nWaiting for you to finish in the browser\nPaste the address from your browser (or the code it shows): '
+  read -r value
+  printf 'Paste the address from your browser (or the code it shows): '
+  read -r value
+  printf '111 |   throw new OAuthError(text);\n            ^\nOAuthError: token exchange failed: 400 {"code":"abcdefgh-1234","address":"%s"}\n       code: "invalid_grant"\n' "$value" >&2
+  exit 1 ;;
+"auth-broker login deepseek" | "login deepseek")
+  printf '\nOpen this URL in your browser:\nhttps://ai.test/keys\n\nPaste your DeepSeek Code API key (sk-...): '
+  read -r value
+  printf '%s %s' "$1" "$value" > "$TEST_DIR/received"
+  echo; echo "Credentials saved to $TEST_DIR/agent.db" ;;
+"auth-broker login openai-codex-device")
+  printf '\nOpen this URL in your browser:\nhttps://ai.test/device\nEnter code: ABCD-12345\n\nWaiting for browser authorization\n'
+  while [ ! -e "$TEST_DIR/approved" ]; do sleep 0.05; done
+  echo "Credentials saved to $TEST_DIR/agent.db" ;;
+*) exit 2 ;;
+esac
+"#;
+
+struct TestDir(PathBuf);
+
+impl TestDir {
+    fn new() -> Self {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "herdr-signin-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Sign-ins replace each other, so tests that start one take turns.
+static TURN: Mutex<()> = Mutex::new(());
+
+fn login(broker: &str) -> (TestDir, Login) {
+    let dir = TestDir::new();
+    let program = dir.path().join("omp");
+    std::fs::write(&program, OMP).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let env = vec![
+        ("PATH".into(), std::env::var_os("PATH").unwrap_or_default()),
+        ("TEST_DIR".into(), dir.path().into()),
+        ("TEST_BROKER".into(), broker.into()),
+    ];
+    let login = Login {
+        program,
+        env,
+        cwd: None,
+    };
+    (dir, login)
+}
+
+fn begin(login: &Login, provider: &str) -> (AgentSignin, Arc<Session>) {
+    let signin = start(login, "term".to_owned(), provider.to_owned()).unwrap();
+    let session = running("term", &signin.id).unwrap();
+    (signin, session)
+}
+
+#[test]
+fn the_usual_services_come_first_with_what_they_ask_for() {
+    let (_dir, login) = login("");
+    let listed: Vec<_> = login
+        .providers()
+        .unwrap()
+        .into_iter()
+        .map(|provider| (provider.id, provider.kind, provider.suggested))
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            ("anthropic".to_owned(), AgentSigninKind::Browser, true),
+            (
+                "openai-codex-device".to_owned(),
+                AgentSigninKind::Code,
+                true
+            ),
+            ("deepseek".to_owned(), AgentSigninKind::Key, false),
+            ("kimi-code".to_owned(), AgentSigninKind::Code, false),
+        ]
+    );
+}
+
+#[test]
+fn a_refused_address_fails_without_repeating_it() {
+    let _turn = lock(&TURN);
+    let (_dir, login) = login("");
+    let (signin, session) = begin(&login, "anthropic");
+    assert_eq!(signin.state, AgentSigninState::Waiting);
+    assert_eq!(
+        signin.input.map(|input| input.kind),
+        Some(AgentSigninInputKind::Code)
+    );
+    let callback = signin.callback.unwrap();
+    assert_eq!(
+        (callback.port, callback.path.as_str()),
+        (54545, "/callback")
+    );
+
+    let asked = session.submit("not an address").unwrap();
+    assert!(asked.input.unwrap().retry);
+
+    let ended = session
+        .submit("http://localhost:54545/callback?code=abcdefgh-1234&state=s")
+        .unwrap();
+    assert_eq!(ended.state, AgentSigninState::Failed);
+    let error = ended.error.unwrap();
+    assert_eq!(error.code, AgentSigninErrorCode::Rejected);
+    let detail = error.detail.unwrap();
+    assert!(detail.starts_with("token exchange failed: 400"), "{detail}");
+    assert!(!detail.contains("abcdefgh-1234"), "{detail}");
+}
+
+#[test]
+fn a_key_reaches_omp_and_nothing_else() {
+    let _turn = lock(&TURN);
+    // With a remote broker only `omp login` stores where the agent reads.
+    for (broker, command) in [("", "auth-broker"), ("https://broker.test", "login")] {
+        let (dir, login) = login(broker);
+        let (signin, session) = begin(&login, "deepseek");
+        assert_eq!(
+            signin.input.map(|input| input.kind),
+            Some(AgentSigninInputKind::Key)
+        );
+        let ended = session.submit(" sk-test-0123456789 ").unwrap();
+        assert_eq!(ended.state, AgentSigninState::Done);
+        assert!(!format!("{ended:?}").contains("sk-test"));
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("received")).unwrap(),
+            format!("{command} sk-test-0123456789")
+        );
+        assert_eq!(
+            session.submit("again").unwrap_err().code,
+            "signin_input_not_expected"
+        );
+    }
+}
+
+#[test]
+fn a_device_code_is_shown_and_finishes_by_itself() {
+    let _turn = lock(&TURN);
+    let (dir, login) = login("");
+    let (signin, session) = begin(&login, "openai-codex-device");
+    assert_eq!(signin.state, AgentSigninState::Waiting);
+    assert_eq!(signin.url.as_deref(), Some("https://ai.test/device"));
+    assert_eq!(signin.user_code.as_deref(), Some("ABCD-12345"));
+    assert_eq!(signin.input, None);
+
+    std::fs::write(dir.path().join("approved"), "").unwrap();
+    session.wait(Instant::now() + Duration::from_secs(10), |_| false);
+    assert_eq!(session.view().state, AgentSigninState::Done);
+}
+
+#[test]
+fn a_new_sign_in_ends_the_one_it_replaces() {
+    let _turn = lock(&TURN);
+    let (_dir, login) = login("");
+    let (_, first) = begin(&login, "openai-codex-device");
+    let (second, _) = begin(&login, "anthropic");
+    assert_eq!(
+        first.view().error.map(|error| error.code),
+        Some(AgentSigninErrorCode::Cancelled)
+    );
+    assert_eq!(second.state, AgentSigninState::Waiting);
+}

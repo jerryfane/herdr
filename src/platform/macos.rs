@@ -1066,11 +1066,16 @@ fn process_argv(pid: u32) -> Option<Vec<String>> {
 
 /// Read a Herdr agent identity hint from a process environment.
 pub fn process_agent_hint(pid: u32) -> Option<crate::detect::Agent> {
+    super::parse_agent_env_hint(&process_environ_block(pid)?)
+}
+
+/// A process's NUL-separated environment block.
+pub(super) fn process_environ_block(pid: u32) -> Option<Vec<u8>> {
     if pid == 0 {
         return None;
     }
     let buf = kern_procargs2(pid)?;
-    super::parse_agent_env_hint(procargs2_env(&buf)?)
+    procargs2_env(&buf).map(<[u8]>::to_vec)
 }
 
 fn procargs2_argv_start(rest: &[u8]) -> Option<usize> {
