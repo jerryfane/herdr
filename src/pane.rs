@@ -5411,7 +5411,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("herdr-stop-close-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let script = r#"(trap 'sleep 1; echo saved > "$1/saved"; exit 0' HUP
-            echo "$BASHPID" > "$1/pid.new"; mv "$1/pid.new" "$1/pid"
+            sh -c 'echo "$PPID"' > "$1/pid.new"; mv "$1/pid.new" "$1/pid"
             while :; do sleep 0.05; done); sleep 60"#;
         let argv = ["bash", "-c", script, "pane", dir.to_str().unwrap()].map(String::from);
         let (events, mut exits) = crate::events::app_event_channel(64);
