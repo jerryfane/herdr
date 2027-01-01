@@ -42,14 +42,8 @@ fn a_sign_in_shows_soon_and_a_list_is_kept_for_minutes() {
     assert_eq!(get(&["big-1", "small-1"]), 2);
 }
 
-#[test]
-fn an_omp_without_a_sign_in_still_lists_its_commands() {
-    // Like omp 19.8: no model to use ends it, a named one does not.
-    let script = r#"case "$*" in *--model*) ;; *) exit 1;; esac
-        echo '{"type":"response","id":"commands","success":true,"data":{"commands":[{"name":"plan"}]}}'
-        echo '{"type":"response","id":"models","success":true,"data":{"models":[]}}'
-        cat >/dev/null"#;
-    let omp = Omp {
+fn omp_script(script: &str) -> Omp {
+    Omp {
         key: Key {
             program: "/bin/sh".into(),
             modified: None,
@@ -58,10 +52,69 @@ fn an_omp_without_a_sign_in_still_lists_its_commands() {
             folder: "/".into(),
         },
         env: vec![("PATH".into(), "/usr/bin:/bin".into())],
-    };
+    }
+}
+
+#[test]
+fn an_omp_without_a_sign_in_still_lists_its_commands() {
+    // Like omp 19.8: no model to use ends it, a named one does not.
+    let omp = omp_script(
+        r#"case "$*" in *--model*) ;; *) exit 1;; esac
+        echo '{"type":"response","id":"commands","success":true,"data":{"commands":[{"name":"plan"}]}}'
+        echo '{"type":"response","id":"models","success":true,"data":{"models":[]}}'
+        cat >/dev/null"#,
+    );
     let catalog = omp.ask().unwrap();
     assert!(catalog.find("/plan").is_some());
     assert!(catalog.models.is_empty());
+}
+
+#[test]
+fn a_model_list_over_the_line_limit_comes_in_pieces() {
+    // Like omp 19.8 with many services: asked for version 2 it splits the
+    // answer, otherwise it refuses it.
+    let omp = omp_script(
+        r#"read -r first
+        echo '{"type":"response","id":"commands","success":true,"data":{"commands":[{"name":"plan"}]}}'
+        case "$first" in
+        *negotiate_protocol*'"protocolVersion":2'*)
+            echo '{"type":"response","id":"protocol","success":true,"data":{"protocolVersion":2}}'
+            text='{"type":"response","id":"models","success":true,"data":{"models":[{"provider":"pretend","id":"big-1","name":"Größe"},{"provider":"pretend","id":"small-1"}]}}'
+            # Cut inside the "ö".
+            a=$(printf %s "$text" | head -c 112 | base64 | tr -d '\n')
+            b=$(printf %s "$text" | tail -c +113 | base64 | tr -d '\n')
+            echo '{"type":"rpc_chunk","chunkId":"rpc-1","index":0,"count":2,"byteLength":1,"data":"'"$a"'"}'
+            echo '{"type":"rpc_chunk","chunkId":"rpc-1","index":1,"count":2,"byteLength":1,"data":"'"$b"'"}';;
+        *) echo '{"type":"response","id":"models","success":false,"error":"RPC response exceeded the transport limit"}';;
+        esac
+        cat >/dev/null"#,
+    );
+    let catalog = omp.ask().unwrap();
+    assert!(catalog.find("/plan").is_some());
+    assert_eq!(catalog.models.len(), 2);
+    assert_eq!(catalog.models[0].name, "Größe");
+}
+
+#[test]
+fn an_omp_without_version_2_still_lists_everything() {
+    let omp = omp_script(
+        r#"echo '{"type":"response","id":"protocol","success":false,"error":"Unknown command: negotiate_protocol"}'
+        echo '{"type":"response","id":"commands","success":true,"data":{"commands":[{"name":"plan"}]}}'
+        echo '{"type":"response","id":"models","success":true,"data":{"models":[{"provider":"pretend","id":"big-1"}]}}'
+        cat >/dev/null"#,
+    );
+    assert_eq!(omp.ask().unwrap().models.len(), 1);
+}
+
+#[test]
+fn pieces_out_of_order_are_no_answer() {
+    let piece = |index: u32| {
+        format!(r#"{{"type":"rpc_chunk","index":{index},"count":3,"data":"e30="}}"#).into_bytes()
+    };
+    let mut pieces = Pieces::default();
+    assert!(pieces.whole(&piece(0)).is_none());
+    assert!(pieces.whole(&piece(2)).is_none());
+    assert!(pieces.whole(&piece(2)).is_none());
 }
 
 #[test]
