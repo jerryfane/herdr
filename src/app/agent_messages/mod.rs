@@ -50,6 +50,7 @@ pub(crate) fn work_soon() -> bool {
 
 /// Before the agents of the last run come back, which is before gitmoot was
 /// asked: messages that worked then are expected to work again.
+#[cfg(not(test))]
 pub(crate) fn expect(config: &crate::config::AgentMessagesConfig) {
     if config.enabled && !cfg!(windows) && status().is_none() && worked_file().exists() {
         set_status(AgentMessagesStatus {
