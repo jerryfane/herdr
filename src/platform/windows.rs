@@ -319,6 +319,11 @@ pub(crate) fn host_shutdown_in_progress() -> bool {
     unsafe { GetSystemMetrics(SM_SHUTTINGDOWN) != 0 }
 }
 
+/// A named pipe reports the end only once everything before it was read.
+pub(crate) fn local_stream_hung_up(_stream: &crate::ipc::LocalStream) -> bool {
+    false
+}
+
 pub(crate) struct RemoteBridgeWake;
 
 impl RemoteBridgeWake {

@@ -93,6 +93,17 @@ impl App {
         session_copy: Option<SessionCopy>,
     ) {
         let Some(agent_pid) = self.running_agent_pid(terminal_id) else {
+            // Swapped again while the agent of the first swap still stops: what it
+            // saves last, where it runs, goes to the newest account.
+            let stop = self
+                .pane_of_terminal(terminal_id)
+                .and_then(|pane_id| self.relaunch_stops.get_mut(&pane_id));
+            if let (Some(copy), Some(stop)) = (session_copy, stop) {
+                match &mut stop.session_copy {
+                    Some(first) => first.target = copy.target,
+                    none => *none = Some(copy),
+                }
+            }
             self.shutdown_terminal_runtime(terminal_id.clone());
             return;
         };
@@ -114,8 +125,10 @@ impl App {
         runtime.shutdown_gracefully_in_background(vec![agent_pid], grace);
     }
 
-    /// The agent stopped for a relaunch is gone: the relaunch may start.
+    /// The agent stopped for a relaunch is gone: the relaunch may start. Should its
+    /// pane still report an exit, that is now a retired runtime's.
     pub(crate) fn finish_relaunch_stop(&mut self, pane_id: crate::layout::PaneId) {
+        self.expected_pane_exit_epochs.remove(&pane_id);
         if let Some(copy) = self
             .relaunch_stops
             .remove(&pane_id)
@@ -145,9 +158,7 @@ impl App {
                 "a restarted agent's pane did not report its exit in time; relaunching"
             );
             self.finish_relaunch_stop(pane_id);
-            // Its exit, if it ever comes, is now a retired runtime's.
-            self.expected_pane_exit_epochs.remove(&pane_id);
-            changed |= self.resume_pending_agent_for_pane(pane_id).changed();
+            changed |= self.relaunch_agent_or_shell(pane_id);
         }
         changed
     }
@@ -183,18 +194,37 @@ impl App {
             registry.unregister_terminal(terminal_id);
         }
         let runtime = self.terminal_runtimes.remove(terminal_id)?;
-        let pane_id = self.state.workspaces.iter().find_map(|workspace| {
-            workspace.tabs.iter().find_map(|tab| {
-                tab.panes.iter().find_map(|(pane_id, pane)| {
-                    (&pane.attached_terminal_id == terminal_id).then_some(*pane_id)
-                })
-            })
-        });
+        let pane_id = self.pane_of_terminal(terminal_id);
         if let Some(pane_id) = pane_id {
             self.expected_pane_exit_epochs
                 .insert(pane_id, runtime.epoch());
         }
         Some((runtime, pane_id))
+    }
+
+    fn pane_of_terminal(
+        &self,
+        terminal_id: &crate::terminal::TerminalId,
+    ) -> Option<crate::layout::PaneId> {
+        self.state.workspaces.iter().find_map(|workspace| {
+            workspace.tabs.iter().find_map(|tab| {
+                tab.panes.iter().find_map(|(pane_id, pane)| {
+                    (&pane.attached_terminal_id == terminal_id).then_some(*pane_id)
+                })
+            })
+        })
+    }
+
+    /// Whether the agent this terminal is being restarted from still saves under
+    /// `config_home`, where an earlier swap took its session from.
+    pub(crate) fn stopping_agent_saves_under(
+        &self,
+        terminal_id: &crate::terminal::TerminalId,
+        config_home: &std::path::Path,
+    ) -> bool {
+        self.pane_of_terminal(terminal_id)
+            .and_then(|pane_id| self.relaunch_stops.get(&pane_id)?.session_copy.as_ref())
+            .is_some_and(|copy| copy.source.starts_with(config_home))
     }
 
     pub(crate) fn shutdown_detached_terminal_runtimes(&mut self) {
