@@ -335,7 +335,14 @@ fn ready(screen: &str, change: impl FnOnce(&mut TerminalState)) -> bool {
 
 fn omp_reports(state: AgentState, seq: u64) -> impl FnOnce(&mut TerminalState) {
     move |terminal| {
-        terminal.set_hook_authority("herdr:omp".into(), "omp".into(), state, None, Some(seq));
+        terminal.set_hook_authority_with_session_ref(
+            "herdr:omp".into(),
+            "omp".into(),
+            state,
+            None,
+            crate::agent_resume::AgentSessionRef::id("sess-omp"),
+            Some(seq),
+        );
     }
 }
 
