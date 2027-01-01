@@ -9,7 +9,7 @@ use crate::api::schema::AgentSigninInputKind;
 const OMP: &str = r#"#!/bin/sh
 case "$*" in
 "auth-broker list --json")
-  echo '[{"id":"deepseek","name":"DeepSeek"},{"id":"kimi-code","name":"Kimi"},{"id":"openai-codex-device","name":"ChatGPT"},{"id":"anthropic","name":"Anthropic"}]' ;;
+  echo '[{"id":"deepseek","name":"DeepSeek"},{"id":"google","name":"Google"},{"id":"kimi-code","name":"Kimi"},{"id":"openai-codex-device","name":"ChatGPT"},{"id":"anthropic","name":"Anthropic"}]' ;;
 "config get auth.broker.url --json")
   echo "{\"key\":\"auth.broker.url\",\"value\":\"$TEST_BROKER\"}" ;;
 "auth-broker login anthropic")
@@ -23,6 +23,11 @@ case "$*" in
   printf '\nOpen this URL in your browser:\nhttps://ai.test/keys\n\nPaste your DeepSeek Code API key (sk-...): '
   read -r value
   printf '%s %s' "$1" "$value" > "$TEST_DIR/received"
+  echo; echo "Credentials saved to $TEST_DIR/agent.db" ;;
+"auth-broker login google")
+  printf '\nPaste your Google API key: '
+  read -r value
+  printf '%s' "$value" > "$TEST_DIR/received"
   echo; echo "Credentials saved to $TEST_DIR/agent.db" ;;
 "auth-broker login openai-codex-device")
   printf '\nOpen this URL in your browser:\nhttps://ai.test/device\nEnter code: ABCD-12345\n\nWaiting for browser authorization\n'
@@ -102,6 +107,7 @@ fn the_usual_services_come_first_with_what_they_ask_for() {
                 AgentSigninKind::Code,
                 true
             ),
+            ("google".to_owned(), AgentSigninKind::Key, true),
             ("deepseek".to_owned(), AgentSigninKind::Key, false),
             ("kimi-code".to_owned(), AgentSigninKind::Code, false),
         ]
@@ -189,4 +195,90 @@ fn a_new_sign_in_ends_the_one_it_replaces() {
         Some(AgentSigninErrorCode::Cancelled)
     );
     assert_eq!(second.state, AgentSigninState::Waiting);
+}
+
+fn fake_curl(dir: &TestDir, response: &str) -> Command {
+    let program = dir.path().join("curl");
+    std::fs::write(
+        &program,
+        "#!/bin/sh\nprintf '%s' \"$*\" > \"$TEST_DIR/curl-argv\"\ncat > \"$TEST_DIR/curl-stdin\"\nprintf '%s' \"$TEST_CURL_RESPONSE\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut command = crate::noninteractive_process::command(&program);
+    command
+        .env("TEST_DIR", dir.path())
+        .env("TEST_CURL_RESPONSE", response);
+    command
+}
+
+#[test]
+fn google_key_check_only_refuses_definite_rejections() {
+    let invalid_key = r#"{"error":{"code":400,"message":"API key not valid.","status":"INVALID_ARGUMENT","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"API_KEY_INVALID"}]}}"#;
+    let other_400 = r#"{"error":{"code":400,"message":"bad request","status":"INVALID_ARGUMENT","details":[{"reason":"BAD_REQUEST"}]}}"#;
+    assert!(google_key_is_refused(400, invalid_key));
+    assert!(!google_key_is_refused(400, other_400));
+    assert!(!google_key_is_refused(400, ""));
+    assert!(google_key_is_refused(401, ""));
+    assert!(google_key_is_refused(401, r#"{"error":{"code":401}}"#));
+    assert!(!google_key_is_refused(403, invalid_key));
+    assert!(!google_key_is_refused(429, ""));
+    assert!(!google_key_is_refused(500, ""));
+    assert!(!google_key_is_refused(200, r#"{"models":[]}"#));
+    assert!(!google_key_is_refused(0, ""));
+}
+
+#[test]
+fn a_refused_google_key_fails_without_reaching_omp() {
+    let _turn = lock(&TURN);
+    let (dir, login) = login("");
+    let (signin, session) = begin(&login, "google");
+    assert_eq!(
+        signin.input.map(|input| input.kind),
+        Some(AgentSigninInputKind::Key)
+    );
+
+    let refused =
+        r#"{"error":{"code":400,"details":[{"reason":"API_KEY_INVALID"}]}}"#.to_owned() + "\n400";
+    let ended = session
+        .submit_with(" AIza-wrong-key ", || fake_curl(&dir, &refused))
+        .unwrap();
+    assert_eq!(ended.state, AgentSigninState::Failed);
+    assert_eq!(
+        ended.error,
+        Some(AgentSigninError {
+            code: AgentSigninErrorCode::Rejected,
+            detail: None,
+        })
+    );
+    assert!(!format!("{ended:?}").contains("AIza-wrong-key"));
+    assert!(!dir.path().join("received").exists());
+
+    let argv = std::fs::read_to_string(dir.path().join("curl-argv")).unwrap();
+    assert!(!argv.contains("AIza-wrong-key"), "{argv}");
+    let stdin = std::fs::read_to_string(dir.path().join("curl-stdin")).unwrap();
+    assert!(
+        stdin.contains(&format!("url = \"{GOOGLE_MODELS_URL}\"")),
+        "{stdin}"
+    );
+    assert!(
+        stdin.contains("header = \"x-goog-api-key: AIza-wrong-key\""),
+        "{stdin}"
+    );
+}
+
+#[test]
+fn an_inconclusive_google_check_still_reaches_omp() {
+    let _turn = lock(&TURN);
+    let (dir, login) = login("");
+    let (_signin, session) = begin(&login, "google");
+
+    let ended = session
+        .submit_with(" AIza-maybe-key ", || fake_curl(&dir, "\n500"))
+        .unwrap();
+    assert_eq!(ended.state, AgentSigninState::Done);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("received")).unwrap(),
+        "AIza-maybe-key"
+    );
 }
