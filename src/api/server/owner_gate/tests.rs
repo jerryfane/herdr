@@ -923,12 +923,12 @@ fn terminal_scope_runs_the_owner_shell_chat_scope_never_does() {
         json!({"id": "16", "method": "server.update_status", "params": {}}),
         json!({"id": "17", "method": "agent.unarchive", "params": {"target": "nobody"}}),
         json!({"id": "18", "method": "agent.transfer_session", "params": {"target": "nobody", "to": "claude"}}),
-        json!({"id": "1e", "method": "agent.signin.options", "params": {"target": "nobody"}}),
         json!({"id": "19", "method": "pane.process_info", "params": {"pane_id": "w9:p9"}}),
         // An empty label is refused by the handler, so it reached guest.update.
         json!({"id": "1a", "method": "guest.update", "params": {"machine_label": ""}}),
         // Relabel and share_gram in one call are refused: one write per call.
         json!({"id": "1b", "method": "guest.update", "params": {"guest_id": "g", "share_gram": true, "machine_label": "Mac"}}),
+        json!({"id": "1e", "method": "agent.signin.options", "params": {"target": "nobody"}}),
     ];
     let replies = codes(&harness, OwnerScope::Terminal, &terminal_ok);
     for (request, code) in terminal_ok.iter().zip(&replies) {
