@@ -512,7 +512,7 @@ pub enum AppEvent {
         /// Runtime that produced this detector observation. `None` is reserved
         /// for synthetic/test events targeting the current runtime.
         runtime_epoch: Option<u64>,
-        kind: Option<crate::detect::InputPromptKind>,
+        prompt: Option<crate::detect::InputPrompt>,
     },
     /// Hook-authoritative agent state was reported for a pane.
     HookStateReported {
@@ -536,6 +536,8 @@ pub enum AppEvent {
         stop_reason: Option<crate::api::schema::AgentStopReason>,
         /// The provider wait that holds the current run.
         provider_wait: Option<crate::terminal::ProviderWait>,
+        /// The sign-in or setup the agent reports it needs first.
+        setup_required: Option<crate::detect::SetupReason>,
         heartbeat: bool,
     },
     /// Agent session identity was reported without state authority.

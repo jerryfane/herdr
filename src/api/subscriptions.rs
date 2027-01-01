@@ -213,6 +213,7 @@ struct PaneStatusSnapshot {
     stop_reason: Option<crate::api::schema::AgentStopReason>,
     provider_wait: Option<crate::api::schema::AgentProviderWait>,
     provider_reset_unix_ms: Option<u64>,
+    setup_required: Option<crate::api::schema::AgentSetupRequired>,
 }
 
 impl PaneStatusSnapshot {
@@ -224,6 +225,7 @@ impl PaneStatusSnapshot {
             stop_reason: pane.stop_reason,
             provider_wait: pane.provider_wait,
             provider_reset_unix_ms: pane.provider_reset_unix_ms,
+            setup_required: pane.setup_required,
         }
     }
 
@@ -239,6 +241,7 @@ impl PaneStatusSnapshot {
             stop_reason: event.stop_reason,
             provider_wait: event.provider_wait,
             provider_reset_unix_ms: event.provider_reset_unix_ms,
+            setup_required: event.setup_required,
         }
     }
 }
@@ -253,6 +256,7 @@ fn status_event_from_pane(pane: PaneInfo) -> PaneAgentStatusChangedEvent {
         stop_reason: pane.stop_reason,
         provider_wait: pane.provider_wait,
         provider_reset_unix_ms: pane.provider_reset_unix_ms,
+        setup_required: pane.setup_required,
         agent: pane.agent,
         title: pane.title,
         display_agent: pane.display_agent,
@@ -275,6 +279,7 @@ pub(super) fn status_event_from_hub(event: &EventEnvelope) -> Option<PaneAgentSt
         stop_reason,
         provider_wait,
         provider_reset_unix_ms,
+        setup_required,
         agent,
         title,
         display_agent,
@@ -294,6 +299,7 @@ pub(super) fn status_event_from_hub(event: &EventEnvelope) -> Option<PaneAgentSt
         stop_reason: *stop_reason,
         provider_wait: *provider_wait,
         provider_reset_unix_ms: *provider_reset_unix_ms,
+        setup_required: *setup_required,
         agent: agent.clone(),
         title: title.clone(),
         display_agent: display_agent.clone(),
@@ -1154,6 +1160,7 @@ mod tests {
                 stop_reason: None,
                 provider_wait: None,
                 provider_reset_unix_ms: None,
+                setup_required: None,
                 agent: Some("pi".into()),
                 title: title.map(str::to_string),
                 display_agent: None,
@@ -1188,6 +1195,7 @@ mod tests {
                 stop_reason: None,
                 provider_wait: None,
                 provider_reset_unix_ms: None,
+                setup_required: None,
                 agent: Some("pi".into()),
                 title: None,
                 display_agent: None,
@@ -1220,6 +1228,7 @@ mod tests {
             stop_reason: None,
             provider_wait: None,
             provider_reset_unix_ms: None,
+            setup_required: None,
             composer: Default::default(),
             state_labels: HashMap::new(),
             tokens: HashMap::new(),
@@ -1347,6 +1356,7 @@ mod tests {
                         stop_reason: None,
                         provider_wait: None,
                         provider_reset_unix_ms: None,
+                        setup_required: None,
                         agent: Some("pi".into()),
                         title: Some("stale initial snapshot".into()),
                         display_agent: None,
@@ -1533,6 +1543,7 @@ mod tests {
                 stop_reason: None,
                 provider_wait: None,
                 provider_reset_unix_ms: None,
+                setup_required: None,
                 agent: Some("pi".into()),
                 title: None,
                 display_agent: None,
@@ -1583,6 +1594,7 @@ mod tests {
                 stop_reason: None,
                 provider_wait: None,
                 provider_reset_unix_ms: None,
+                setup_required: None,
                 agent: Some("pi".into()),
                 title: None,
                 display_agent: None,
@@ -1639,6 +1651,7 @@ mod tests {
                 stop_reason: None,
                 provider_wait: None,
                 provider_reset_unix_ms: None,
+                setup_required: None,
                 agent: Some("pi".into()),
                 title: Some("short lived".into()),
                 display_agent: None,
@@ -1804,6 +1817,7 @@ mod tests {
                 stop_reason: None,
                 provider_wait: None,
                 provider_reset_unix_ms: None,
+                setup_required: None,
                 agent: None,
                 title: None,
                 display_agent: None,

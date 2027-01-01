@@ -951,6 +951,61 @@ fields. No answer ends the wait: the run goes on by itself after the reset, and
 without the fields clears them. Of the official integrations, only omp reports
 it.
 
+An agent that needs a sign-in or a step of its first-run setup cannot take a
+message. `agent.get`, `agent.list`, `pane.get`, `pane.list` and
+`pane.agent_status_changed` then carry `setup_required: {"reason": "sign_in"}`,
+or `"setup"` for any other setup step; treat an unknown reason like `"setup"`.
+The agent is `blocked` while the field is present, and `agent.prompt` answers
+`agent_blocked` without writing anything. The field is absent otherwise.
+Terminal input still reaches the pane, so the step can be finished there.
+
+Herdr knows this for omp only. It reads omp's setup and sign-in screens, with or
+without the integration. The integration also reports a login that is missing at
+any later time: signed out, removed, or expired and refused on renewal. It clears
+the field within seconds after a sign-in, even one from another omp process such
+as `omp login`, and then picks omp's default model if the session has none. An
+API key that the provider no longer accepts still counts as a login. Another
+reporter can send `setup_required` in `pane.report_agent`; its next accepted
+report without the field clears it.
+
+A server with the `agent_signin` capability can sign an omp agent in without its
+terminal, at any time. `agent.signin.options {"target"}` lists the AI services.
+`agent.signin.start {"target", "provider"}` runs omp's own login with the
+environment of that agent and answers with what the user has to do:
+
+```json
+{
+  "type": "agent_signin",
+  "signin": {
+    "id": "signin-18a6c0de",
+    "provider": "anthropic",
+    "state": "waiting",
+    "url": "https://claude.ai/oauth/authorize?...",
+    "input": { "kind": "code", "prompt": "Paste the address from your browser (or the code it shows)" },
+    "callback": { "port": 54545, "path": "/callback" }
+  }
+}
+```
+
+Open `url` on the user's device. If `user_code` is present, the user types it on
+that page and nothing comes back. If `input` is present, send what it asks for
+with `agent.signin.submit {"target", "signin_id", "value"}`. With `callback` the
+page ends on `localhost`, where omp listens on the server; on any other device
+that page does not load, and its full address is the value to submit.
+An `input` also takes an empty value: omp then uses its default, skips the step
+or refuses it. The `kind` of a service is a hint for drawing the list; one that
+Herdr does not know is listed as `key`.
+`agent.signin.status {"target"}` returns the same object until `state` is `done`
+or `failed`, and `agent.signin.cancel {"target", "signin_id"}` ends it. One
+sign-in runs at a time on a server: a new one cancels the last one, and an
+unfinished one ends after 15 minutes.
+
+omp stores the login. Herdr does not store, log or return what was submitted.
+The methods need terminal access; other servers, guests and sandboxed agents
+cannot call them. In Herdr panes omp starts without its full-screen setup, with
+its defaults. Set `OMP_SKIP_SETUP=` in the pane's launch environment to get the
+setup back.
+
 Herdr tracks heartbeats only for these built-in `agent` values: `pi`, `omp`,
 `mastracode`, `opencode`, `kilo` and `kimi`. The `source` must be `herdr:`
 followed by the matching agent name (for example, `herdr:omp` with `omp`).

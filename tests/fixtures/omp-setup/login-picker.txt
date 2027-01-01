@@ -1,0 +1,31 @@
+
+                                            ████████████
+                                               ██  ██       ▄▀▀▄ █▀▄▀▄ █▀▀▄
+                                               ██  ██       ▀▄▄▀ █ █ █ █▄▄▀
+                                               ▒▒  ██                  █
+                                                   ██       v19.8.14
+
+                          Tip: `/force read` pins the next turn to one specific tool when the
+                                        model keeps reaching for the wrong one
+
+ Warning: No default model selected. Use /login, set an API key environment variable, or select a local model with
+ /model or --model.
+
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Update Available
+ New version 19.9.1 is available. Run: omp update
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+╭─ Select provider to login ──────────────────────────────────────────────────────────────────────────────────────────╮
+│ ❯ Stencil                                                                                                         █ │
+│   Google (Google AI Ultra plan or Gemini API key)                                                                 │ │
+│   OpenAI (ChatGPT Plus/Pro subscription)                                                                          │ │
+│   Anthropic (Claude Pro/Max)                                                                                      │ │
+│   Z.AI / Zhipu (GLM Coding Plan)                                                                                  │ │
+│   Kimi (Kimi Code or Moonshot API)                                                                                │ │
+│   OpenRouter                                                                                                      │ │
+│   GitHub Copilot                                                                                                  │ │
+│   Cursor (Claude, GPT, etc.)                                                                                      │ │
+│   Devin (sign in, CLI credentials or Windsurf Enterprise)                                                         │ │
+│ Type to search                                                                                                      │
+╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯

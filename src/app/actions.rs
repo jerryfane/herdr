@@ -183,6 +183,7 @@ pub struct PaneStateUpdate {
     pub previous_input_prompt_kind: Option<crate::detect::InputPromptKind>,
     pub previous_stop_reason: Option<crate::api::schema::AgentStopReason>,
     pub previous_provider_wait: Option<crate::terminal::ProviderWait>,
+    pub previous_setup_required: Option<crate::detect::SetupReason>,
     pub agent_label: Option<String>,
     pub known_agent: Option<Agent>,
     pub state: AgentState,
@@ -192,6 +193,7 @@ pub struct PaneStateUpdate {
     pub input_prompt_kind: Option<crate::detect::InputPromptKind>,
     pub stop_reason: Option<crate::api::schema::AgentStopReason>,
     pub provider_wait: Option<crate::terminal::ProviderWait>,
+    pub setup_required: Option<crate::detect::SetupReason>,
     pub agent_name_changed: bool,
     pub compacting_changed: bool,
     pub agent_released: bool,
@@ -325,13 +327,14 @@ impl AppState {
                     .get_mut(&terminal_id)?
                     .expire_agent_metadata_at(scheduled_deadline, now)?;
                 let change = mutation.effective_state_change?;
-                let (input_pending, input_prompt_kind, stop_reason, provider_wait) =
+                let (input_pending, input_prompt_kind, stop_reason, provider_wait, setup_required) =
                     self.terminals.get(&terminal_id).map(|terminal| {
                         (
                             terminal.input_pending,
                             terminal.input_prompt_kind,
                             terminal.stop_reason(),
                             terminal.provider_wait(),
+                            terminal.setup_required(),
                         )
                     })?;
                 let (turn, turn_epoch) = self
@@ -353,6 +356,7 @@ impl AppState {
                     previous_input_prompt_kind: input_prompt_kind,
                     previous_stop_reason: stop_reason,
                     previous_provider_wait: provider_wait,
+                    previous_setup_required: setup_required,
                     agent_label: change.agent_label.clone(),
                     known_agent: change.known_agent,
                     state: change.state,
@@ -362,6 +366,7 @@ impl AppState {
                     input_prompt_kind,
                     stop_reason,
                     provider_wait,
+                    setup_required,
                     agent_name_changed: false,
                     compacting_changed: false,
                     agent_released: false,
@@ -1593,8 +1598,10 @@ impl AppState {
                 })
                 .into_iter()
                 .collect(),
-            AppEvent::InputStateChanged { pane_id, kind, .. } => self
-                .update_terminal_input_state(pane_id, kind)
+            AppEvent::InputStateChanged {
+                pane_id, prompt, ..
+            } => self
+                .update_terminal_input_state(pane_id, prompt)
                 .into_iter()
                 .collect(),
             AppEvent::HookStateReported {
@@ -1611,6 +1618,7 @@ impl AppState {
                 compacting,
                 stop_reason,
                 provider_wait,
+                setup_required,
                 heartbeat,
             } => {
                 let native_state_only =
@@ -1630,6 +1638,7 @@ impl AppState {
                             message,
                             stop_reason,
                             provider_wait,
+                            setup_required,
                             heartbeat.then(current_unix_ms),
                             session_ref,
                             seq,
@@ -1917,6 +1926,8 @@ impl AppState {
             previous_input_prompt_kind,
             previous_stop_reason,
             previous_provider_wait,
+            previous_setup_required,
+            setup_outside_run,
             suppress_acquisition_completion,
             completion_reset,
         ) = {
@@ -1928,6 +1939,8 @@ impl AppState {
             let previous_input_prompt_kind = terminal.input_prompt_kind;
             let previous_stop_reason = terminal.stop_reason();
             let previous_provider_wait = terminal.provider_wait();
+            let previous_setup_required = terminal.setup_required();
+            let setup_outside_run = terminal.setup_outside_run;
             let had_completion = terminal.last_agent_completion_seq.is_some() || !previous_seen;
             let resume_revision = terminal.reported_resume_revision();
             let mutation = update(terminal);
@@ -1956,6 +1969,9 @@ impl AppState {
                 || compacting_changed
                 || terminal.stop_reason() != previous_stop_reason
                 || terminal.provider_wait() != previous_provider_wait
+                || terminal.setup_required() != previous_setup_required
+                || terminal.input_pending != previous_input_pending
+                || terminal.input_prompt_kind != previous_input_prompt_kind
                 || (completion_reset && had_completion))
                 .then(|| terminal.unchanged_effective_state_change_at(now));
             (
@@ -1969,6 +1985,8 @@ impl AppState {
                 previous_input_prompt_kind,
                 previous_stop_reason,
                 previous_provider_wait,
+                previous_setup_required,
+                setup_outside_run,
                 suppress_acquisition_completion,
                 completion_reset,
             )
@@ -1985,7 +2003,10 @@ impl AppState {
         let agent_released = mutation.agent_released;
         let change = mutation.effective_state_change.or(unchanged_change)?;
         let mut completed_turn = None;
+        // Leaving a setup or sign-in ends no turn, unless a run was under it.
+        let left_setup = setup_outside_run && change.state == AgentState::Idle;
         let suppress_completion = force_suppress_completion
+            || left_setup
             || (change.state == AgentState::Idle && suppress_acquisition_completion);
         if change.previous_state != change.state {
             self.next_agent_state_change_seq += 1;
@@ -2022,7 +2043,8 @@ impl AppState {
                         previous_status_since_ms,
                     ));
                 }
-                if is_background_completion_transition(change.previous_state, change.state)
+                if !left_setup
+                    && is_background_completion_transition(change.previous_state, change.state)
                     && (change.previous_agent_label.is_some() || change.agent_label.is_some())
                 {
                     completed_turn = Some(terminal.record_completed_turn_at(
@@ -2084,6 +2106,7 @@ impl AppState {
             previous_input_prompt_kind,
             previous_stop_reason,
             previous_provider_wait,
+            previous_setup_required,
             agent_label: if agent_released {
                 change.previous_agent_label.clone()
             } else {
@@ -2101,6 +2124,7 @@ impl AppState {
             input_prompt_kind: self.terminals[&terminal_id].input_prompt_kind,
             stop_reason: self.terminals[&terminal_id].stop_reason(),
             provider_wait: self.terminals[&terminal_id].provider_wait(),
+            setup_required: self.terminals[&terminal_id].setup_required(),
             agent_name_changed,
             compacting_changed,
             agent_released,
@@ -2116,7 +2140,7 @@ impl AppState {
     fn update_terminal_input_state(
         &mut self,
         pane_id: PaneId,
-        kind: Option<crate::detect::InputPromptKind>,
+        prompt: Option<crate::detect::InputPrompt>,
     ) -> Option<PaneStateUpdate> {
         let ws_idx = self
             .workspaces
@@ -2136,13 +2160,19 @@ impl AppState {
             input_prompt_kind,
             stop_reason,
             provider_wait,
+            setup_required,
             turn,
             turn_epoch,
         ) = {
             let terminal = self.terminals.get_mut(&terminal_id)?;
             let previous_input_pending = terminal.input_pending;
             let previous_input_prompt_kind = terminal.input_prompt_kind;
-            if !terminal.set_input_prompt_kind(kind) {
+            if terminal.screen_setup != prompt.and_then(|prompt| prompt.setup_required) {
+                return self.update_terminal_state(pane_id, |terminal| {
+                    Some(terminal.set_setup_prompt_at(prompt, now))
+                });
+            }
+            if !terminal.set_input_prompt_kind(prompt.map(|prompt| prompt.kind)) {
                 return None;
             }
             (
@@ -2153,6 +2183,7 @@ impl AppState {
                 terminal.input_prompt_kind,
                 terminal.stop_reason(),
                 terminal.provider_wait(),
+                terminal.setup_required(),
                 terminal.turn,
                 terminal.turn_epoch,
             )
@@ -2170,6 +2201,7 @@ impl AppState {
             previous_input_prompt_kind,
             previous_stop_reason: stop_reason,
             previous_provider_wait: provider_wait,
+            previous_setup_required: setup_required,
             agent_label: change.agent_label.clone(),
             known_agent: change.known_agent,
             state: change.state,
@@ -2180,6 +2212,7 @@ impl AppState {
             input_prompt_kind,
             stop_reason,
             provider_wait,
+            setup_required,
             agent_name_changed: false,
             compacting_changed: false,
             agent_released: false,
@@ -3800,6 +3833,7 @@ mod tests {
                 compacting: None,
                 stop_reason: None,
                 provider_wait: None,
+                setup_required: None,
                 heartbeat: false,
             });
             if seq == 2 {
@@ -4193,6 +4227,7 @@ mod tests {
             compacting: None,
             stop_reason: None,
             provider_wait: None,
+            setup_required: None,
             heartbeat: false,
         });
         state.handle_app_event(AppEvent::AgentResumeReported {
@@ -4318,6 +4353,7 @@ mod tests {
                 compacting: None,
                 stop_reason: None,
                 provider_wait: None,
+                setup_required: None,
                 heartbeat: false,
             });
             assert_eq!(state.terminals[&terminal_id].reported_background_jobs, jobs);
@@ -4369,6 +4405,7 @@ mod tests {
             compacting: None,
             stop_reason: None,
             provider_wait: None,
+            setup_required: None,
             heartbeat: false,
         });
 
@@ -4482,6 +4519,7 @@ mod tests {
             compacting: None,
             stop_reason: None,
             provider_wait: None,
+            setup_required: None,
             heartbeat: false,
         });
         assert!(!state.terminals[&terminal_id].self_reported_agent_active());
@@ -4518,6 +4556,7 @@ mod tests {
             compacting: None,
             stop_reason: None,
             provider_wait: None,
+            setup_required: None,
             heartbeat: false,
         });
 
@@ -4564,6 +4603,7 @@ mod tests {
             compacting: None,
             stop_reason: None,
             provider_wait: None,
+            setup_required: None,
             heartbeat: false,
         });
         state.handle_app_event(AppEvent::StateChanged {
@@ -4621,6 +4661,7 @@ mod tests {
             compacting: None,
             stop_reason: None,
             provider_wait: None,
+            setup_required: None,
             heartbeat: false,
         });
         let terminal = state.terminals.get(&terminal_id).unwrap();
@@ -4740,6 +4781,7 @@ mod tests {
             compacting: None,
             stop_reason: None,
             provider_wait: None,
+            setup_required: None,
             heartbeat: false,
         });
 
@@ -4771,6 +4813,7 @@ mod tests {
             compacting: None,
             stop_reason: None,
             provider_wait: None,
+            setup_required: None,
             heartbeat: false,
         });
         assert_eq!(first_updates.len(), 1);
@@ -4790,6 +4833,7 @@ mod tests {
             compacting: None,
             stop_reason: None,
             provider_wait: None,
+            setup_required: None,
             heartbeat: false,
         });
 

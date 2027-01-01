@@ -268,6 +268,11 @@ fn apply_pane_launch_env(cmd: &mut CommandBuilder, launch_env: &PaneLaunchEnv, s
     }
     cmd.env(crate::HERDR_ENV_VAR, crate::HERDR_ENV_VALUE);
     crate::integration::apply_pane_base_env(cmd);
+    // omp opens with its defaults instead of its full-screen setup. A missing
+    // sign-in is then reported as `setup_required` and done with `agent.signin.*`.
+    if cmd.get_env("OMP_SKIP_SETUP").is_none() {
+        cmd.env("OMP_SKIP_SETUP", "1");
+    }
     crate::platform::apply_pane_runtime_marker(cmd);
     match &launch_env.identity {
         PaneLaunchIdentity::Inherit => {
@@ -377,13 +382,13 @@ async fn publish_input_state_changed_event(
     state_events: crate::events::AppEventSender,
     pane_id: PaneId,
     runtime_epoch: u64,
-    kind: Option<crate::detect::InputPromptKind>,
+    prompt: Option<crate::detect::InputPrompt>,
 ) {
     if let Err(err) = state_events
         .send(AppEvent::InputStateChanged {
             pane_id,
             runtime_epoch: Some(runtime_epoch),
-            kind,
+            prompt,
         })
         .await
     {

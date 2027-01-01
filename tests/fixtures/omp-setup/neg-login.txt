@@ -1,0 +1,40 @@
+
+ Initiating device authorization…
+
+ Open this URL in your browser:
+ https://auth.openai.com/codex/device
+ Enter code: ABCD-EFGHI
+
+ Waiting for browser authorization (code: ABCD-EFGHI)…
+
+-----------------------------------------------------------------------------------------------------------------------
+
+-----------------------------------------------------------------------------------------------------------------------
+ $ cat chat-openai-browser
+
+ │ Waiting for you to finish in the browser…
+ │
+ │
+ │
+ │ If sign-in didn’t finish, paste the address from your browser (or the code it shows), then press ⏎:
+ │
+ │ >
+ │
+ │ (⎋ to cancel)
+ │
+ ╰────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ ─╯
+ https://auth.openai.com/oauth/authorize?client_id=example&response_type=code&redirect_uri=http%3
+ A%
+ 2F%2Flocalhost%3A1455%2Fauth%2Fcallback&scope=openid+profile+email+offline_access+api.connectors.read+api.connectors.
+ in
+ voke&code_challenge=example&code_challenge_method=S256&state=example
+ bc
+ 5674f5b599&id_token_add_organizations=true&codex_cli_simplified_flow=true&originator=omp
+
+
+ … 17 more lines (Ctrl+O to expand)
+-----------------------------------------------------------------------------------------------------------------------
+
+ pi > [M] no-model > [T] example-home/w > ctx: 13K/? [A] >----------------------------------------------------------
+╰─

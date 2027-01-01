@@ -18,6 +18,7 @@ use super::plugins::{
 };
 use super::server::{AgentMessagesStatus, ServerCapabilities};
 use super::session::SessionSnapshot;
+use super::signin::{AgentSignin, AgentSigninProvider};
 use super::tabs::TabInfo;
 use super::topics::{AgentTopicInfo, AgentTopicSendMode, AgentTopicSuggestionInfo};
 use super::transcript::{
@@ -127,6 +128,17 @@ pub enum ResponseResult {
     },
     AgentAnswer {
         status: AgentAnswerStatus,
+    },
+    /// `agent.signin.options`: the AI services the agent can sign in to, the
+    /// usual choices first.
+    AgentSigninOptions {
+        providers: Vec<AgentSigninProvider>,
+    },
+    /// `agent.signin.start`, `.submit`, `.status` and `.cancel`. Without
+    /// `signin` no sign-in runs for this agent.
+    AgentSignin {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signin: Option<AgentSignin>,
     },
     /// `agent.answer_form`: `answered` once the tool result matched the
     /// typed answers; `answers` is the result's `details.answers` (empty when

@@ -1,0 +1,87 @@
+id = "omp"
+version = "2026.10.30.1"
+min_engine_version = 8
+updated_at = "2026-10-30T00:00:00Z"
+aliases = ["herdr:omp"]
+
+# Only screens that cannot take a chat message are listed here. Each gate is
+# anchored to the end of the screen: in a chat, omp draws its input line there,
+# so a message that quotes one of these screens does not match.
+
+# The sign-in step of the first-run setup, with its key hints on the last row.
+[[input_rules]]
+id = "omp_setup_sign_in"
+priority = 420
+region = "whole_recent"
+kind = "select"
+setup_required = "sign_in"
+regex = [
+  '\A\s*█+ *\n(?: *[█▒]+(?: +[█▒]+)? *\n)+ +omp *\n(?: +(?:Setup step|Step) [^\n]*\n)?\s*Sign in to your ',
+  '\n *\S[^\n]* select · \S[^\n]*\s*\z',
+]
+
+# Every other setup step. A pane too low for the key hints shows the head alone.
+[[input_rules]]
+id = "omp_setup_step"
+priority = 410
+region = "whole_recent"
+kind = "select"
+setup_required = "setup"
+regex = ['\A\s*█+ *\n(?: *[█▒]+(?: +[█▒]+)? *\n)+ +omp *\n']
+any = [
+  { regex = ['\n *\S[^\n]* select · \S[^\n]*\s*\z'] },
+  { regex = ['omp *\n +(?:Setup step|Step) \d+ of \d+\s*\z'] },
+]
+
+# The animation before the first setup step: any key ends it.
+[[input_rules]]
+id = "omp_setup_splash"
+priority = 400
+region = "whole_recent"
+kind = "unknown"
+setup_required = "setup"
+regex = ['[░▒▓]{2}[\s\S]*\n +press \S+ to skip\s*\z']
+
+# `/login` in a chat: the provider list replaces the input line.
+[[input_rules]]
+id = "omp_login_picker"
+priority = 390
+region = "whole_recent"
+kind = "select"
+setup_required = "sign_in"
+regex = [
+  '(?:\A|\n) *[╭+][─-] (?:Select provider to login|Select pr[^\n]*…|Anthropic|Cloudflare|CoralBricks|Devin|Fireworks|GitLab Duo|Google|Kimi|Meta|MiniMax|Ollama|OpenAI|OpenCode|Qwen|SiliconFlow|SingularityAPI|Xiaomi MiMo|Z\.AI|xAI) ?[─-]+[╮+] *\n(?: *[│|][^\n]*[│|] *\n)+ *[╰+][─-]+[╯+]\s*\z',
+]
+
+# A running sign-in in a chat: its box, then the link, and no input line.
+[[input_rules]]
+id = "omp_login_dialog"
+priority = 380
+region = "whole_recent"
+kind = "unknown"
+setup_required = "sign_in"
+any = [
+  { regex = ['\n *Starting sign-in: [^…]+…\s*\n *[╭+][─-] [^\n]*[╮+] *\n(?: *[│|][^\n]*[│|] *\n)* *[│|][^\n]*(?:to open|to cancel|authorization)[^\n]*[│|] *\n(?: *[│|][^\n]*[│|] *\n)* *[╰+][─-]+[╯+] *(?:\nhttps?://\S+ *(?:\n[\w%&=?.~:/+#-]+ *)*)?\s*\z'] },
+  { regex = ['\n *[│|] \S+click to open [^\n]*\n(?: *[│|][^\n]*[│|] *\n)+ *[╰+][─-]+[╯+] *\nhttps?://\S+ *(?:\n[\w%&=?.~:/+#-]+ *)*\s*\z'] },
+]
+
+# `omp login` as a command: its numbered provider list.
+[[input_rules]]
+id = "omp_login_command_picker"
+priority = 370
+region = "bottom_non_empty_lines(4)"
+kind = "free_text"
+setup_required = "sign_in"
+regex = ['\A *\d+\. [^\n]+\n[\s\S]*\nEnter number \(1-\d+\):[^\n]*\s*\z']
+
+# `omp login PROVIDER`: waiting for the browser, a code or a key.
+[[input_rules]]
+id = "omp_login_command"
+priority = 360
+region = "whole_recent"
+kind = "free_text"
+setup_required = "sign_in"
+regex = [
+  '(?:\A|\n)Open this URL in your browser:\nhttps?://\S',
+  '\n(?:[^\n]*…|Paste [^\n]*(?:\n[^\n]+){0,2})\s*\z',
+]

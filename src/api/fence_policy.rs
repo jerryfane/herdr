@@ -198,6 +198,8 @@ mod tests {
             "agent.restart",
             "agent.topics.set_enabled",
             "agent.transfer_session",
+            "agent.signin.start",
+            "agent.signin.submit",
             "accounts.create",
             "integration.install",
             "layout.apply",
