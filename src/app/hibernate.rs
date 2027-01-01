@@ -50,6 +50,7 @@ const WAKE_ATTEMPTS: u8 = WAKE_RETRY_DELAYS.len() as u8 + 1;
 /// exit: the hang-up, terminate and kill steps that follow the grace, and the
 /// exit's way back to the app. See [`drain_timeout`].
 const DRAIN_MARGIN: Duration = Duration::from_secs(20);
+const _: () = assert!(crate::pane::STOP_AFTER_GRACE.as_millis() < DRAIN_MARGIN.as_millis());
 /// How long after a wake gave up a writer is told so instead of starting
 /// another wake, so the writer's own retries cannot restart it.
 const WAKE_FAILURE_HOLD: Duration = Duration::from_secs(30);
@@ -102,7 +103,7 @@ pub(crate) struct WakeBlocked {
 /// How long a stopping terminal may take to report its exit before its
 /// processes are killed and the pane counts as hibernated anyway: the
 /// agent's whole stop grace, then [`DRAIN_MARGIN`].
-pub(super) fn drain_timeout(stop_grace: Duration) -> Duration {
+fn drain_timeout(stop_grace: Duration) -> Duration {
     stop_grace.saturating_add(DRAIN_MARGIN)
 }
 
@@ -397,6 +398,13 @@ impl App {
         }
     }
 
+    /// The configured stop grace, and when a stop begun at `now` with it must have
+    /// reported its exit.
+    pub(super) fn stop_grace_and_deadline(&self, now: Instant) -> (Duration, Instant) {
+        let grace = Duration::from_secs(u64::from(self.hibernate_config.stop_grace_seconds));
+        (grace, now + drain_timeout(grace))
+    }
+
     /// The agent pid an explicit `pane.hibernate` or a restart stops first, if one
     /// is found.
     pub(super) fn running_agent_pid(&self, terminal_id: &TerminalId) -> Option<u32> {
@@ -487,13 +495,12 @@ impl App {
             terminal.revision = terminal.revision.saturating_add(1);
         }
         self.hibernate_sweep.input_marks.remove(terminal_id);
-        let grace = Duration::from_secs(u64::from(self.hibernate_config.stop_grace_seconds));
-        let now = Instant::now();
+        let (grace, deadline) = self.stop_grace_and_deadline(Instant::now());
         let watched: Vec<u32> = shell_pid.into_iter().chain(agent_pid).collect();
         self.hibernate_sweep.draining.insert(
             terminal_id.clone(),
             DrainWatch {
-                deadline: now.checked_add(drain_timeout(grace)).unwrap_or(now),
+                deadline,
                 shell_pid,
                 agent_pid,
                 _hold: crate::platform::hold_processes(&watched),

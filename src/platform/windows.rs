@@ -2952,6 +2952,9 @@ fn started_after_parent(parent: &WindowsProcessEntry, child: &WindowsProcessEntr
 /// nothing about the pane.
 pub const SESSION_OUTLIVES_SHELL: bool = false;
 
+/// See [`signal_processes`]: only closing the pane's terminal asks.
+pub const TERMINATE_ASKS_TO_EXIT: bool = false;
+
 /// Open handles to processes. Windows gives the id of a process to another one only when
 /// the first has ended and its last handle is closed, so while this lives the ids mean
 /// the same processes.

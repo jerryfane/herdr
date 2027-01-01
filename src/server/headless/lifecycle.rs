@@ -57,6 +57,7 @@ impl HeadlessServer {
             return Err(io::Error::new(io::ErrorKind::Unsupported, refusal));
         }
         info!(?supervision, "live handoff allowed");
+        self.app.wait_for_relaunch_stops();
         // The replacement loads the prompt log from disk while it restores (the
         // session itself travels in the manifest), and this server saves
         // nothing once the handoff commits: write every change now, before

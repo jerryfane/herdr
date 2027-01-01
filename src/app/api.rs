@@ -369,7 +369,7 @@ impl App {
             && self.expected_pane_exit_epochs.get(&pane_id).copied() == runtime_epoch
         {
             self.expected_pane_exit_epochs.remove(&pane_id);
-            self.relaunch_stops.remove(&pane_id);
+            self.finish_relaunch_stop(pane_id);
         }
     }
 

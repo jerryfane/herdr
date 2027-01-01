@@ -1779,6 +1779,9 @@ pub struct PaneRuntime {
     persistence_cwd: Mutex<Option<std::path::PathBuf>>,
     cwd_process_exited: Arc<AtomicBool>,
     child_wait_completed: Option<Arc<AtomicBool>>,
+    /// Held by a graceful stop: the shell's exit is reported only once it is free, so
+    /// a pane never reports its end before the agent's own.
+    exit_report_gate: Arc<Mutex<()>>,
     kitty_keyboard_flags: Arc<AtomicU16>,
     content_seq: Arc<AtomicU64>,
     content_write_lock: Arc<Mutex<()>>,
@@ -2519,6 +2522,11 @@ impl Drop for PaneRuntime {
 /// How long an agent killed after its stop grace may take to disappear.
 const AGENT_KILL_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// The longest a graceful stop takes once its grace is over: the kill wait, then the
+/// three steps of [`shutdown_pane_processes`].
+pub(crate) const STOP_AFTER_GRACE: std::time::Duration =
+    std::time::Duration::from_millis(AGENT_KILL_WAIT.as_millis() as u64 + 3 * 250);
+
 fn process_alive_for_shutdown(
     pid: u32,
     child_pid: u32,
@@ -3037,40 +3045,81 @@ fn publish_reported_cwd(
 }
 
 impl PaneRuntime {
-    /// Ask `agent_pids` to exit with SIGTERM and give them up to `grace`, then kill
-    /// the ones still running, before the normal session shutdown (HUP, TERM, KILL).
-    /// The pane's exit is reported by that shutdown, so it follows the agent's own:
-    /// whoever relaunches the agent on it finds the session released. Blocks for up
-    /// to `grace` plus the kill and the shutdown's own escalation, so callers run it
-    /// off the event loop.
-    pub fn shutdown_after_grace(mut self, agent_pids: &[u32], grace: std::time::Duration) {
+    /// Ask `agent_pids` to exit and give them up to `grace`, then kill the ones still
+    /// running and end the rest of the session. The pane's exit is reported only after
+    /// that, so whoever relaunches the agent on it finds the session released. Blocks
+    /// for up to `grace` plus [`STOP_AFTER_GRACE`], so callers run it off the event loop.
+    pub fn shutdown_after_grace(self, agent_pids: &[u32], grace: std::time::Duration) {
+        self.shutdown_after_asking(agent_pids, grace, crate::platform::TERMINATE_ASKS_TO_EXIT);
+    }
+
+    /// `ask_by_signal`: ask with SIGTERM and keep the terminal open meanwhile; else
+    /// close the terminal first, which is the request where no signal is one.
+    fn shutdown_after_asking(
+        mut self,
+        agent_pids: &[u32],
+        grace: std::time::Duration,
+        ask_by_signal: bool,
+    ) {
         if let Some(handle) = self.detect_handle.take() {
             handle.abort();
         }
-        if !agent_pids.is_empty() && !grace.is_zero() {
-            crate::platform::signal_processes(agent_pids, crate::platform::Signal::Terminate);
-            let wait_for_agent = |timeout| {
-                wait_for_processes_to_exit(
-                    agent_pids,
-                    self.child_pid.load(Ordering::Acquire),
-                    self.child_wait_completed.as_deref(),
-                    timeout,
-                )
-            };
-            let exited = wait_for_agent(grace);
-            info!(
-                pane = self.pane_id.raw(),
-                pids = ?agent_pids,
-                exited,
-                "agent stop grace period ended"
-            );
-            if !exited {
-                crate::platform::signal_processes(agent_pids, crate::platform::Signal::Kill);
-                // A killed agent with a large memory takes a while to disappear.
-                wait_for_agent(AGENT_KILL_WAIT);
-            }
+        if agent_pids.is_empty() {
+            self.shutdown();
+            return;
         }
-        self.shutdown();
+        let gate = self.exit_report_gate.clone();
+        let _exit_report_held = gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if grace.is_zero() {
+            self.shutdown();
+            return;
+        }
+
+        let child_pid = self.child_pid.load(Ordering::Acquire);
+        // The pane's processes may only be found through its shell, which can end with
+        // the terminal, so they are listed before it closes.
+        let session = (!ask_by_signal).then(|| crate::platform::hold_session(child_pid));
+        if ask_by_signal {
+            crate::platform::signal_processes(agent_pids, crate::platform::Signal::Terminate);
+        } else {
+            self.io.shutdown();
+        }
+        let wait_for_agent = |timeout| {
+            wait_for_processes_to_exit(
+                agent_pids,
+                child_pid,
+                self.child_wait_completed.as_deref(),
+                timeout,
+            )
+        };
+        let exited = wait_for_agent(grace);
+        info!(
+            pane = self.pane_id.raw(),
+            pids = ?agent_pids,
+            exited,
+            "agent stop grace period ended"
+        );
+        if !exited {
+            crate::platform::signal_processes(agent_pids, crate::platform::Signal::Kill);
+            // A killed agent with a large memory takes a while to disappear.
+            wait_for_agent(AGENT_KILL_WAIT);
+        }
+        let Some((pids, _hold)) = session else {
+            self.shutdown();
+            return;
+        };
+        self.compression.abort();
+        if child_pid != 0 {
+            shutdown_pane_processes(
+                self.pane_id,
+                child_pid,
+                pids,
+                self.child_wait_completed.as_deref(),
+            );
+        }
+        self.preserve_processes_on_drop = true;
     }
 
     pub fn shutdown(mut self) {
@@ -3560,6 +3609,7 @@ impl PaneRuntime {
             persistence_cwd: Mutex::new(None),
             cwd_process_exited,
             child_wait_completed: None,
+            exit_report_gate: Arc::default(),
             kitty_keyboard_flags,
             content_seq,
             content_write_lock,
@@ -3639,6 +3689,7 @@ impl PaneRuntime {
         #[cfg(unix)]
         let foreground_cwd_cache = Arc::new(Mutex::new(ForegroundCwdCache::default()));
         let child_wait_completed = Arc::new(AtomicBool::new(false));
+        let exit_report_gate = Arc::new(Mutex::new(()));
         let content_seq = Arc::new(AtomicU64::new(0));
         let detection_content_seq = Arc::new(AtomicU64::new(0));
         let full_lifecycle_authority_active = Arc::new(AtomicBool::new(false));
@@ -3647,6 +3698,7 @@ impl PaneRuntime {
         {
             let child_pid = child_pid.clone();
             let child_wait_completed = child_wait_completed.clone();
+            let exit_report_gate = exit_report_gate.clone();
             let events = events.clone();
             let rt = tokio::runtime::Handle::current();
             let mut child = spawned.child;
@@ -3668,6 +3720,8 @@ impl PaneRuntime {
                     }
                 };
                 child_wait_completed.store(true, Ordering::Release);
+                // A graceful stop in progress still waits for the agent.
+                drop(exit_report_gate.lock());
                 // Use blocking send — PaneDied is critical, must not be dropped
                 if let Err(e) = rt.block_on(events.send(AppEvent::PaneDied {
                     pane_id,
@@ -4277,6 +4331,7 @@ impl PaneRuntime {
             persistence_cwd: Mutex::new(None),
             cwd_process_exited: child_wait_completed.clone(),
             child_wait_completed: Some(child_wait_completed),
+            exit_report_gate,
             kitty_keyboard_flags,
             content_seq,
             content_write_lock,
@@ -5321,6 +5376,7 @@ impl PaneRuntime {
                 persistence_cwd: Mutex::new(None),
                 cwd_process_exited: Arc::new(AtomicBool::new(false)),
                 child_wait_completed: None,
+                exit_report_gate: Arc::default(),
                 kitty_keyboard_flags: Arc::new(AtomicU16::new(0)),
                 content_seq: Arc::new(AtomicU64::new(0)),
                 content_write_lock: Arc::new(Mutex::new(())),
@@ -5346,6 +5402,65 @@ impl PaneRuntime {
 mod tests {
     use super::*;
     use std::ffi::OsStr;
+
+    /// The stop where no signal asks a process to end, as on Windows: closing the
+    /// terminal has to come first, and ends the shell long before the agent.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stop_that_asks_by_closing_the_terminal_reports_the_exit_after_the_agent_saved() {
+        let dir = std::env::temp_dir().join(format!("herdr-stop-close-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = r#"(trap 'sleep 1; echo saved > "$1/saved"; exit 0' HUP
+            echo "$BASHPID" > "$1/pid.new"; mv "$1/pid.new" "$1/pid"
+            while :; do sleep 0.05; done); sleep 60"#;
+        let argv = ["bash", "-c", script, "pane", dir.to_str().unwrap()].map(String::from);
+        let (events, mut exits) = crate::events::app_event_channel(64);
+        let runtime = PaneRuntime::spawn_argv_command(
+            PaneId::alloc(),
+            24,
+            80,
+            dir.clone(),
+            &argv,
+            &PaneLaunchEnv::default(),
+            AgentDetection::Disabled,
+            0,
+            crate::terminal_theme::TerminalTheme::default(),
+            None,
+            events,
+            Arc::new(Notify::new()),
+            Arc::new(RenderSignal::default()),
+        )
+        .unwrap();
+        let agent_pid: u32 = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            loop {
+                if let Ok(pid) = std::fs::read_to_string(dir.join("pid")) {
+                    return pid.trim().parse().unwrap();
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the agent starts");
+
+        crate::thread_spawn::spawn(move || {
+            runtime.shutdown_after_asking(&[agent_pid], std::time::Duration::from_secs(10), false)
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            while !matches!(
+                exits.recv().await.expect("event channel is open"),
+                AppEvent::PaneDied { .. }
+            ) {}
+        })
+        .await
+        .expect("the pane reports its exit");
+
+        assert!(
+            dir.join("saved").exists(),
+            "the pane reported its exit while the agent was still saving"
+        );
+        assert!(!crate::platform::process_exists(agent_pid));
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[tokio::test]
     async fn unidentified_text_cache_tracks_runtime_mutations_not_viewport_scroll() {
@@ -6896,6 +7011,7 @@ mod tests {
             #[cfg(unix)]
             foreground_cwd_cache: Arc::new(Mutex::new(ForegroundCwdCache::default())),
             child_wait_completed: None,
+            exit_report_gate: Arc::default(),
             kitty_keyboard_flags: Arc::new(AtomicU16::new(0)),
             content_seq: Arc::new(AtomicU64::new(0)),
             content_write_lock: Arc::new(Mutex::new(())),
@@ -6942,6 +7058,7 @@ mod tests {
             #[cfg(unix)]
             foreground_cwd_cache: Arc::new(Mutex::new(ForegroundCwdCache::default())),
             child_wait_completed: None,
+            exit_report_gate: Arc::default(),
             kitty_keyboard_flags: Arc::new(AtomicU16::new(0)),
             content_seq: Arc::new(AtomicU64::new(0)),
             content_write_lock: Arc::new(Mutex::new(())),

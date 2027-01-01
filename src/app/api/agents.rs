@@ -1494,21 +1494,26 @@ impl App {
         // `--resume` under the new account can't find it and the seat breaks into a dead state (this
         // silently killed a coordinator). On any failure FAIL-LOUD: return an error and leave the agent
         // exactly as it is — never arm the resume / kill the runtime into a broken swap.
+        // What the agent still saves while it stops is copied once it is gone.
+        let mut session_copy = None;
         if params.account.is_some() {
-            if let Err(reason) = migrate_session_for_account_swap(
+            match migrate_session_for_account_swap(
                 &self.loaded_accounts,
                 &agent,
                 &session_ref,
                 remembered_account.as_deref(),
                 selected_account.as_deref(),
             ) {
-                return Err(encode_error(
-                    id,
-                    "session_migrate_failed",
-                    format!(
-                        "couldn't move this agent's session to the new account: {reason}; the agent was left on its current account"
-                    ),
-                ));
+                Ok(copy) => session_copy = copy,
+                Err(reason) => {
+                    return Err(encode_error(
+                        id,
+                        "session_migrate_failed",
+                        format!(
+                            "couldn't move this agent's session to the new account: {reason}; the agent was left on its current account"
+                        ),
+                    ));
+                }
             }
         }
 
@@ -1547,7 +1552,7 @@ impl App {
                 None => terminal.pending_launch_env.clear(),
             }
         }
-        self.stop_terminal_runtime_for_relaunch(&terminal_id);
+        self.stop_terminal_runtime_for_relaunch(&terminal_id, session_copy);
         Ok(agent_info)
     }
 
@@ -3775,8 +3780,8 @@ fn session_backup_suffix() -> String {
 }
 
 /// Copy an agent's session transcript from its current account's config-home into the target's, so a
-/// `--resume` under the target account can find it. `Ok(())` on success or when no copy is needed (same
-/// config-home, or a Path-kind ref that is not config-home-relative). `Err(reason)` means FAIL-LOUD: the
+/// `--resume` under the target account can find it. `Ok` holds the copy that was made, or `None` when none
+/// is needed (same config-home, or a Path-kind ref that is not config-home-relative). `Err(reason)` means FAIL-LOUD: the
 /// caller must NOT tear the agent down — leave it on its current account.
 fn migrate_session_for_account_swap(
     accounts: &[crate::config::AccountConfig],
@@ -3784,24 +3789,24 @@ fn migrate_session_for_account_swap(
     session_ref: &crate::agent_resume::AgentSessionRef,
     current_account: Option<&str>,
     target_account: Option<&str>,
-) -> Result<(), String> {
+) -> Result<Option<crate::app::runtime::SessionCopy>, String> {
     // Path-kind sessions (pi/omp) are absolute files, not config-home-relative — an account swap does not
     // relocate them; nothing to copy.
     if session_ref.kind == crate::agent_resume::AgentSessionRefKind::Path {
-        return Ok(());
+        return Ok(None);
     }
     // Id-kind: only claude's on-disk session layout is known. Leave other harnesses (codex/kimi/…) on
     // the pre-existing swap behaviour rather than block a swap that may already work for them — adding
     // their per-harness locators here is a follow-up (H3).
     if kind != "claude" {
-        return Ok(());
+        return Ok(None);
     }
     let current = resolve_config_home(accounts, current_account, kind)
         .ok_or_else(|| "couldn't resolve the current account's config-home".to_string())?;
     let target = resolve_config_home(accounts, target_account, kind)
         .ok_or_else(|| "couldn't resolve the target account's config-home".to_string())?;
     if current == target {
-        return Ok(());
+        return Ok(None);
     }
 
     let id = session_ref.value.as_str();
@@ -3832,7 +3837,10 @@ fn migrate_session_for_account_swap(
         .map_err(|err| format!("couldn't create the target project dir: {err}"))?;
     std::fs::copy(&source, &target_file)
         .map_err(|err| format!("couldn't copy the session file: {err}"))?;
-    Ok(())
+    Ok(Some(crate::app::runtime::SessionCopy {
+        source,
+        target: target_file,
+    }))
 }
 
 fn groups_result(groups: crate::api::schema::AgentGroups) -> ResponseResult {
@@ -8294,12 +8302,58 @@ How is Antigravity doing this session? (optional)
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// A stop whose exit never arrives must not leave the pane without its agent.
+    /// An account swap copies the transcript before the stop, so it would miss what
+    /// the agent writes while it stops. A live handoff has to wait for the same exit:
+    /// the replacement server relaunches the agent at once.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_handoff_waits_for_the_restarted_agent_and_its_last_words_reach_the_new_account() {
+        let mut app = app_with_agent();
+        let dir = swap_temp_root("restart-swap");
+        let (source, target) = (dir.join("old.jsonl"), dir.join("new.jsonl"));
+        std::fs::write(&source, "line1\n").unwrap();
+        std::fs::write(&target, "line1\n").unwrap();
+        let (_, _, agent_pid) = run_claude_script(
+            &mut app,
+            &dir,
+            "trap '' HUP\n\
+             trap 'sleep 1; echo final >> \"$1/old.jsonl\"; exit 0' TERM\n\
+             : > \"$1/ready\"\n\
+             while :; do sleep 0.05; done\n",
+        )
+        .await;
+        let terminal_id = app.state.terminals.keys().next().unwrap().clone();
+        for terminal in app.state.terminals.values_mut() {
+            terminal.respawn_shell_on_exit = true;
+        }
+
+        app.stop_terminal_runtime_for_relaunch(
+            &terminal_id,
+            Some(crate::app::runtime::SessionCopy {
+                source,
+                target: target.clone(),
+            }),
+        );
+        app.wait_for_relaunch_stops();
+
+        assert!(!crate::platform::process_exists(agent_pid));
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "line1\nfinal\n");
+
+        // Without a handoff the pane's exit does the same.
+        std::fs::write(&target, "line1\n").unwrap();
+        let exit = next_pane_exit(&mut app).await;
+        app.handle_internal_event(exit);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "line1\nfinal\n");
+        super::super::test_support::shutdown_test_runtimes(&mut app);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A stop whose exit never arrives must not leave the pane without its agent,
+    /// also on a server no client is attached to.
     #[tokio::test]
-    async fn a_restart_whose_exit_never_comes_is_relaunched_by_the_scheduler() {
+    async fn a_restart_whose_exit_never_comes_is_relaunched_without_a_client() {
         let mut app = app_with_agent();
         let pane_id = app.state.workspaces[0].tabs[0].root_pane;
-        app.state.view.terminal_area = ratatui::layout::Rect::new(0, 0, 80, 24);
         for terminal in app.state.terminals.values_mut() {
             terminal.arm_restart(crate::agent_resume::AgentResumePlan {
                 agent: "claude".into(),
@@ -8310,13 +8364,20 @@ How is Antigravity doing this session? (optional)
         }
         let now = std::time::Instant::now();
         let until = now + std::time::Duration::from_secs(30);
-        app.relaunch_stops.insert(pane_id, until);
+        app.relaunch_stops.insert(
+            pane_id,
+            crate::app::runtime::RelaunchStop {
+                until,
+                agent_pid: 0,
+                session_copy: None,
+            },
+        );
 
-        app.sync_pending_agent_resume_deadline(now);
-        assert!(!app.pending_agent_resume_due(until - std::time::Duration::from_secs(1)));
-        assert!(app.pending_agent_resume_due(until));
-        app.start_pending_agent_resumes(until, true);
+        assert!(!app.expire_relaunch_stops(until - std::time::Duration::from_secs(1)));
+        assert_eq!(app.next_relaunch_stop_deadline(), Some(until));
+        app.expire_relaunch_stops(until);
 
+        assert!(app.relaunch_stops.is_empty());
         assert!(app
             .state
             .terminals

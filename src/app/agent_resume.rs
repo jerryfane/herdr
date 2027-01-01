@@ -192,6 +192,10 @@ impl App {
                     let Some(pane) = tab.panes.get(&info.id) else {
                         continue;
                     };
+                    // The agent being stopped for it still holds the session.
+                    if self.relaunch_stops.contains_key(&info.id) {
+                        continue;
+                    }
                     if self
                         .terminal_runtimes
                         .get(&pane.attached_terminal_id)
@@ -218,11 +222,7 @@ impl App {
                         plan,
                         rows: info.inner_rect.height,
                         cols: info.inner_rect.width,
-                        // Nor before the agent being stopped for it is gone.
-                        retry_at: terminal
-                            .restore_dir_wait
-                            .and_then(|wait| wait.retry_at())
-                            .max(self.relaunch_stops.get(&info.id).copied()),
+                        retry_at: terminal.restore_dir_wait.and_then(|wait| wait.retry_at()),
                     });
                 }
             }
@@ -297,11 +297,7 @@ impl App {
         };
         // The agent being stopped for this relaunch still holds its session; its exit
         // starts the relaunch.
-        if self
-            .relaunch_stops
-            .get(&pane_id)
-            .is_some_and(|until| Instant::now() < *until)
-        {
+        if self.relaunch_stops.contains_key(&pane_id) {
             return AgentResumeStart::Deferred;
         }
 
