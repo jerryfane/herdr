@@ -46,10 +46,16 @@ pub fn configure_from_args(args: &[String]) -> Result<Vec<String>, String> {
             return Ok(args.to_vec());
         }
         let Some(name) = args.get(3) else {
-            return Err("usage: herdr session attach <name>".to_string());
+            return Err(format!(
+                "usage: {} session attach <name>",
+                crate::brand::cli_name()
+            ));
         };
         if args.len() != 4 {
-            return Err("usage: herdr session attach <name>".to_string());
+            return Err(format!(
+                "usage: {} session attach <name>",
+                crate::brand::cli_name()
+            ));
         }
         apply_explicit_name(name)?;
         return Ok(cleaned);
@@ -175,9 +181,10 @@ fn valid_session_key(key: &str) -> Option<String> {
 }
 
 pub fn local_attach_command() -> String {
+    let cli = crate::brand::cli_name();
     match active_name() {
-        Some(name) => format!("herdr session attach {name}"),
-        None => "herdr".to_string(),
+        Some(name) => format!("{cli} session attach {name}"),
+        None => cli.to_string(),
     }
 }
 
@@ -186,16 +193,20 @@ pub fn local_stop_command() -> String {
 }
 
 pub fn stop_command_for(name: Option<&str>) -> String {
+    let cli = crate::brand::cli_name();
     match name {
-        Some(name) => format!("herdr session stop {name}"),
-        None => "herdr server stop".to_string(),
+        Some(name) => format!("{cli} session stop {name}"),
+        None => format!("{cli} server stop"),
     }
 }
 
 pub fn restart_after_update_guidance(stop_command: &str, attach_command: Option<&str>) -> String {
     let restart = match attach_command {
         Some(command) => format!("Run `{stop_command}`, then run `{command}` again."),
-        None => format!("Run `{stop_command}`, then restart Herdr with the same socket override."),
+        None => format!(
+            "Run `{stop_command}`, then restart {} with the same socket override.",
+            crate::brand::PRODUCT_NAME
+        ),
     };
     format!(
         "Stop the old server to use the new version.\nStopping exits pane processes.\n{restart}"
@@ -207,9 +218,10 @@ pub fn active_restart_after_update_guidance() -> String {
         if let Ok(socket_path) = std::env::var(crate::api::SOCKET_PATH_ENV_VAR) {
             return restart_after_update_guidance(
                 &format!(
-                    "{}={} herdr server stop",
+                    "{}={} {} server stop",
                     crate::api::SOCKET_PATH_ENV_VAR,
-                    socket_path
+                    socket_path,
+                    crate::brand::cli_name()
                 ),
                 None,
             );
@@ -1295,7 +1307,7 @@ mod tests {
 
         assert_eq!(
             active_restart_after_update_guidance(),
-            "Stop the old server to use the new version.\nStopping exits pane processes.\nRun `HERDR_SOCKET_PATH=/tmp/custom-herdr.sock herdr server stop`, then restart Herdr with the same socket override."
+            "Stop the old server to use the new version.\nStopping exits pane processes.\nRun `HERDR_SOCKET_PATH=/tmp/custom-herdr.sock herdr server stop`, then restart herdrup with the same socket override."
         );
 
         std::env::remove_var(crate::api::SOCKET_PATH_ENV_VAR);

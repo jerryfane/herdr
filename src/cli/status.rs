@@ -34,12 +34,16 @@ fn parse_status_args(args: &[String]) -> Option<(StatusScope, bool)> {
     match args.first().map(|arg| arg.as_str()) {
         None => Some((StatusScope::Full, false)),
         Some("--json") if args.len() == 1 => Some((StatusScope::Full, true)),
-        Some("server") => {
-            parse_status_scope_args(args, StatusScope::Server, "herdr status server [--json]")
-        }
-        Some("client") => {
-            parse_status_scope_args(args, StatusScope::Client, "herdr status client [--json]")
-        }
+        Some("server") => parse_status_scope_args(
+            args,
+            StatusScope::Server,
+            &format!("{} status server [--json]", crate::brand::cli_name()),
+        ),
+        Some("client") => parse_status_scope_args(
+            args,
+            StatusScope::Client,
+            &format!("{} status client [--json]", crate::brand::cli_name()),
+        ),
         Some("help" | "--help" | "-h") => {
             if args.len() > 1 {
                 print_status_help();
@@ -403,10 +407,11 @@ fn current_exe_label() -> String {
 }
 
 fn print_status_help() {
-    eprintln!("herdr status commands:");
-    eprintln!("  herdr status [--json]         show local client and running server status");
-    eprintln!("  herdr status server [--json]  show running server status");
-    eprintln!("  herdr status client [--json]  show local client binary status");
+    let cli = crate::brand::cli_name();
+    eprintln!("{cli} status commands:");
+    eprintln!("  {cli} status [--json]         show local client and running server status");
+    eprintln!("  {cli} status server [--json]  show running server status");
+    eprintln!("  {cli} status client [--json]  show local client binary status");
 }
 
 #[cfg(test)]

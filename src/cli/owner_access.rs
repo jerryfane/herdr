@@ -4,20 +4,25 @@ use crate::api::schema::{
     OwnerAccessRemoveParams, OwnerAccessRenewParams, OwnerScope,
 };
 
-const HELP: &str = "Usage:
-  herdr owner-access info
-  herdr owner-access list
-  herdr owner-access add --device-pub KEY --device-name NAME --scope chat|terminal --ttl SECS --statement JWS --approved-by NAME
-  herdr owner-access renew <grant-id> --ttl SECS [--scope chat|terminal]
-  herdr owner-access remove <grant-id> | --device-pub KEY | --fingerprint FINGERPRINT
+fn help_text() -> String {
+    let cli = crate::brand::cli_name();
+    format!(
+        "Usage:
+  {cli} owner-access info
+  {cli} owner-access list
+  {cli} owner-access add --device-pub KEY --device-name NAME --scope chat|terminal --ttl SECS --statement JWS --approved-by NAME
+  {cli} owner-access renew <grant-id> --ttl SECS [--scope chat|terminal]
+  {cli} owner-access remove <grant-id> | --device-pub KEY | --fingerprint FINGERPRINT
 
-Allow your own browsers on this machine through the HerdrUp guest relay.
-Each grant names one browser key, is bound to the HerdrUp account of the
+Allow your own browsers on this machine through the herdrup guest relay.
+Each grant names one browser key, is bound to the herdrup account of the
 device that approved it (--statement is that device's account statement for
 this machine), and lasts 1 hour to 30 days (--ttl 3600 to 2592000). Terminal
 access is a shell on this machine. While a grant is live the relay link is up.
-info prints this machine's relay id and public key. HerdrUp runs these for you
-when you approve a browser.";
+info prints this machine's relay id and public key. herdrup runs these for you
+when you approve a browser."
+    )
+}
 
 pub(super) fn run_owner_access_command(args: &[String]) -> std::io::Result<i32> {
     let result = match args.first().map(String::as_str) {
@@ -27,7 +32,7 @@ pub(super) fn run_owner_access_command(args: &[String]) -> std::io::Result<i32> 
         Some("renew") => renew(&args[1..]),
         Some("remove") => remove(&args[1..]),
         Some("help" | "--help" | "-h") => {
-            println!("{HELP}");
+            println!("{}", help_text());
             return Ok(0);
         }
         _ => Err(String::new()),
@@ -38,7 +43,7 @@ pub(super) fn run_owner_access_command(args: &[String]) -> std::io::Result<i32> 
             if !message.is_empty() {
                 eprintln!("{message}");
             }
-            eprintln!("{HELP}");
+            eprintln!("{}", help_text());
             Ok(2)
         }
     }

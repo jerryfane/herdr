@@ -162,11 +162,13 @@ impl fmt::Display for TailscaleDetectionError {
         match self {
             Self::CliNotFound => write!(
                 f,
-                "could not find the Tailscale CLI. Install and open Tailscale, connect it, then run `herdr pair` again."
+                "could not find the Tailscale CLI. Install and open Tailscale, connect it, then run `{} pair` again.",
+                crate::brand::cli_name()
             ),
             Self::Unavailable => write!(
                 f,
-                "Tailscale was found but could not report a usable IPv4 address. Open Tailscale, make sure it is connected, then run `herdr pair` again."
+                "Tailscale was found but could not report a usable IPv4 address. Open Tailscale, make sure it is connected, then run `{} pair` again.",
+                crate::brand::cli_name()
             ),
             Self::InvalidOutput => write!(
                 f,

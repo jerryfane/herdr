@@ -55,7 +55,7 @@ fn api_schema(args: &[String]) -> std::io::Result<i32> {
 
 fn api_snapshot(args: &[String]) -> std::io::Result<i32> {
     if !args.is_empty() {
-        eprintln!("usage: herdr api snapshot");
+        eprintln!("usage: {} api snapshot", crate::brand::cli_name());
         return Ok(2);
     }
 
@@ -88,8 +88,10 @@ fn schema_summary_text() -> std::io::Result<String> {
         .collect();
     schemas.sort();
 
+    let cli = crate::brand::cli_name();
     Ok(format!(
-        "Herdr API schema\nprotocol: {}\nschema_version: {}\nschemas: {}\n\nUse `herdr api schema --json` to print the full schema.\nUse `herdr api schema --output PATH` to write it to a file.\n",
+        "{} API schema\nprotocol: {}\nschema_version: {}\nschemas: {}\n\nUse `{cli} api schema --json` to print the full schema.\nUse `{cli} api schema --output PATH` to write it to a file.\n",
+        crate::brand::PRODUCT_NAME,
         protocol,
         schema_version,
         schemas.join(", ")
@@ -97,13 +99,17 @@ fn schema_summary_text() -> std::io::Result<String> {
 }
 
 fn print_api_help() {
-    eprintln!("herdr api commands:");
-    eprintln!("  herdr api snapshot");
-    eprintln!("  herdr api schema [--json | --output PATH]");
+    let cli = crate::brand::cli_name();
+    eprintln!("{cli} api commands:");
+    eprintln!("  {cli} api snapshot");
+    eprintln!("  {cli} api schema [--json | --output PATH]");
 }
 
 fn print_api_schema_help() {
-    eprintln!("usage: herdr api schema [--json | --output PATH]");
+    eprintln!(
+        "usage: {} api schema [--json | --output PATH]",
+        crate::brand::cli_name()
+    );
 }
 
 #[cfg(test)]
@@ -111,7 +117,7 @@ mod tests {
     #[test]
     fn schema_summary_text_stays_human_sized() {
         let text = super::schema_summary_text().unwrap();
-        assert!(text.contains("Herdr API schema"));
+        assert!(text.contains("herdrup API schema"));
         assert!(text.contains("Use `herdr api schema --json`"));
         assert!(text.len() < 400);
     }

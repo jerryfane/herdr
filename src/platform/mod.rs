@@ -1196,7 +1196,7 @@ fn managed_unix_powershell_resume_shell_command(
         launch.push_str(&quote_powershell_arg(arg));
     }
     let launch_error = format!(
-        "[Console]::Error.WriteLine(('Herdr could not launch executable ' + {program} + ': ' + $_.Exception.Message))"
+        "[Console]::Error.WriteLine(('herdrup could not launch executable ' + {program} + ': ' + $_.Exception.Message))"
     );
     if replace_shell {
         Some(format!(

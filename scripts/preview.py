@@ -28,6 +28,17 @@ EXPECTED_ASSET_NAMES = {
     "windows-x86_64": "herdr-windows-x86_64.zip",
 }
 
+GITMOOT_RELEASE_ROOT = "https://github.com/gitmoot/gitmoot/releases/download"
+GITMOOT_ASSET_NAMES = {
+    "linux-x86_64": "gitmoot_linux_amd64",
+    "linux-aarch64": "gitmoot_linux_arm64",
+    "macos-x86_64": "gitmoot_darwin_amd64",
+    "macos-aarch64": "gitmoot_darwin_arm64",
+}
+GITMOOT_VERSION_PATTERN = re.compile(r"v[0-9][A-Za-z0-9._-]*")
+# What omp's installer takes as --ref for a binary install.
+OMP_VERSION_PATTERN = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?")
+
 MANIFEST_SCHEMA_VERSION = 2
 SHA256_PATTERN = re.compile(r"[0-9a-fA-F]{64}")
 FULL_COMMIT_PATTERN = re.compile(r"[0-9a-f]{40}")
@@ -134,7 +145,7 @@ def asset_objects(
     sizes: dict[str, Any],
 ) -> dict[str, dict[str, Any]]:
     assets: dict[str, dict[str, Any]] = {}
-    for target in ASSET_TARGETS:
+    for target in urls:
         sha = shas.get(target)
         if not isinstance(sha, str) or not SHA256_PATTERN.fullmatch(sha):
             raise ValueError(f"{target} requires a SHA-256 digest")
@@ -146,6 +157,41 @@ def asset_objects(
             entry["format"] = "zip"
         assets[target] = entry
     return assets
+
+
+def companions_part(pins: dict[str, Any] | None) -> dict[str, Any]:
+    """The manifest's `companions`, from distribution/companions.json.
+
+    The pins are {"gitmoot": {"version": "v1.2.3", "assets": {target: {"sha256", "size"}}}}
+    with every target of GITMOOT_ASSET_NAMES, and {"omp": {"version": "v1.2.3"}}, whose
+    installer checks its own signed release. Each is optional.
+    """
+    pins = pins or {}
+    companions = {}
+    if "gitmoot" in pins:
+        companions["gitmoot"] = gitmoot_part(pins["gitmoot"])
+    if "omp" in pins:
+        version = pins["omp"].get("version")
+        if not isinstance(version, str) or not OMP_VERSION_PATTERN.fullmatch(version):
+            raise ValueError("the omp pin needs a release tag such as v1.2.3 as version")
+        companions["omp"] = {"version": version}
+    return companions
+
+
+def gitmoot_part(pin: dict[str, Any]) -> dict[str, Any]:
+    version = pin.get("version")
+    if not isinstance(version, str) or not GITMOOT_VERSION_PATTERN.fullmatch(version):
+        raise ValueError("the gitmoot pin needs a release tag such as v1.2.3 as version")
+    pinned = {target: pin.get("assets", {}).get(target, {}) for target in GITMOOT_ASSET_NAMES}
+    assets = asset_objects(
+        {
+            target: f"{GITMOOT_RELEASE_ROOT}/{version}/{name}"
+            for target, name in GITMOOT_ASSET_NAMES.items()
+        },
+        {target: asset.get("sha256") for target, asset in pinned.items()},
+        {target: asset.get("size") for target, asset in pinned.items()},
+    )
+    return {"version": version, "assets": assets}
 
 
 def build_manifest(
@@ -163,6 +209,7 @@ def build_manifest(
     sizes: dict[str, Any],
     retain: int,
     endpoint_generation: int | None = None,
+    companion_pins: dict[str, Any] | None = None,
 ) -> str:
     if isinstance(commit_time, bool) or not isinstance(commit_time, int) or commit_time <= 0:
         raise ValueError("commit_time must be positive unix seconds")
@@ -207,6 +254,9 @@ def build_manifest(
         "assets": assets,
         "builds": ordered_builds,
     }
+    companions = companions_part(companion_pins)
+    if companions:
+        manifest["companions"] = companions
     return json.dumps(manifest, indent=2) + "\n"
 
 
@@ -341,6 +391,7 @@ def cmd_manifest(args: argparse.Namespace) -> int:
         sizes=read_target_map(Path(args.size_file), "size"),
         retain=args.retain,
         endpoint_generation=args.endpoint_generation,
+        companion_pins=read_json(Path(args.companions)),
     )
     Path(args.output).write_text(content, encoding="utf-8")
     return 0
@@ -399,6 +450,11 @@ def main(argv: list[str] | None = None) -> int:
     manifest.add_argument("--notes", required=True)
     manifest.add_argument("--sha-file", required=True, help="JSON object: target -> sha256 hex")
     manifest.add_argument("--size-file", required=True, help="JSON object: target -> asset byte size")
+    manifest.add_argument(
+        "--companions",
+        default="distribution/companions.json",
+        help="JSON pins of the Gitmoot and omp releases this build was tested with (may be missing)",
+    )
     manifest.add_argument("--retain", type=int, default=30)
     manifest.set_defaults(func=cmd_manifest)
 
