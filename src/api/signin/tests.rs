@@ -4,7 +4,7 @@
 use std::os::unix::fs::PermissionsExt as _;
 
 use super::*;
-use crate::api::schema::AgentSigninInputKind;
+use crate::api::schema::{AgentSigninInput, AgentSigninInputKind};
 
 const OMP: &str = r#"#!/bin/sh
 case "$*" in
@@ -362,5 +362,156 @@ fn an_inconclusive_google_check_still_reaches_omp() {
     assert_eq!(
         std::fs::read_to_string(dir.path().join("received")).unwrap(),
         "AIza-maybe-key"
+    );
+}
+
+#[test]
+fn multiline_kiro_menus_keep_their_heading_and_choices() {
+    // Exact output from omp v19.9.1:
+    // `packages/ai/src/registry/oauth/prompts/kiro-login-method.md` via
+    // `packages/ai/src/registry/oauth/kiro.ts:354` and `oauth-terminal.ts:186`.
+    let menu = concat!(
+        "Select Kiro login method\n",
+        "1. Identity Center (your AWS organization)\n",
+        "2. Builder ID (a personal, free account)\n",
+        "3. API key (ksk_…)\n",
+        "4. Google\n",
+        "5. GitHub (1): ",
+    );
+    let screen = Screen::read("", menu);
+    assert_eq!(
+        screen.input,
+        Some(AgentSigninInput {
+            kind: AgentSigninInputKind::Text,
+            prompt: concat!(
+                "Select Kiro login method\n",
+                "1. Identity Center (your AWS organization)\n",
+                "2. Builder ID (a personal, free account)\n",
+                "3. API key (ksk_…)\n",
+                "4. Google\n",
+                "5. GitHub (1)",
+            )
+            .to_owned(),
+            retry: false,
+        })
+    );
+
+    // Profile selection arrives after the device-code URL and progress line
+    // (`kiro.ts:176-177,218-219`, `prompts/kiro-profile-select.md`): neither
+    // the URL block nor the progress line may leak into the prompt.
+    let profile_after = concat!(
+        "\nOpen this URL in your browser:\n",
+        "https://device.sso.us-east-1.amazonaws.com/\n",
+        "Confirm code ABCD-1234\n\n",
+        "Waiting for device authorization...\n",
+        "Select a Kiro profile:\n",
+        "1. Personal (us-east-1)\n",
+        "2. eu-central-1 (1): ",
+    );
+    let profile_screen = Screen::read("", profile_after);
+    assert_eq!(
+        profile_screen.url.as_deref(),
+        Some("https://device.sso.us-east-1.amazonaws.com/")
+    );
+    assert_eq!(profile_screen.user_code.as_deref(), Some("ABCD-1234"));
+    assert_eq!(
+        profile_screen.input,
+        Some(AgentSigninInput {
+            kind: AgentSigninInputKind::Text,
+            prompt: concat!(
+                "Select a Kiro profile:\n",
+                "1. Personal (us-east-1)\n",
+                "2. eu-central-1 (1)",
+            )
+            .to_owned(),
+            retry: false,
+        })
+    );
+}
+
+#[test]
+fn antigravity_risk_warning_is_kept_and_later_progress_is_not() {
+    // Exact output from omp v19.9.1:
+    // `packages/ai/src/auth/oauth.ts:93` with `rules/auth/antigravity-cli.kdl:6,9`
+    // via `oauth-terminal.ts:186`.
+    let warning = concat!(
+        "⚠ Antigravity CLI (Gemini, Claude, GPT-OSS): use at your own risk\n\n",
+        "Google explicitly supports ACP-compatible editors, but its guidance on third-party coding agents is inconsistent. This provider uses the official agy CLI over ACP with your Antigravity login.\n\n",
+        "Type \"yes\" to accept the risk and continue (yes): ",
+    );
+    let screen = Screen::read("", warning);
+    assert_eq!(
+        screen.input,
+        Some(AgentSigninInput {
+            kind: AgentSigninInputKind::Text,
+            prompt: concat!(
+                "⚠ Antigravity CLI (Gemini, Claude, GPT-OSS): use at your own risk\n\n",
+                "Google explicitly supports ACP-compatible editors, but its guidance on third-party coding agents is inconsistent. This provider uses the official agy CLI over ACP with your Antigravity login.\n\n",
+                "Type \"yes\" to accept the risk and continue (yes)",
+            )
+            .to_owned(),
+            retry: false,
+        })
+    );
+
+    // After accepting, `antigravity-cli.ts:156,216-222` prints progress, URL,
+    // instructions, and a one-line paste prompt.
+    let before = format!("{warning}\n");
+    let after = concat!(
+        "Preparing the Antigravity CLI...\n\n",
+        "Open this URL in your browser:\n",
+        "https://accounts.google.com/o/oauth2/v2/auth?client_id=x\n",
+        "Sign in with Google, then paste the authorization code or the callback URL.\n\n",
+        "Paste the address from your browser (or the code it shows): ",
+    );
+    let next = Screen::read(&before, after);
+    assert_eq!(
+        next.url.as_deref(),
+        Some("https://accounts.google.com/o/oauth2/v2/auth?client_id=x")
+    );
+    assert_eq!(
+        next.input,
+        Some(AgentSigninInput {
+            kind: AgentSigninInputKind::Code,
+            prompt: "Paste the address from your browser (or the code it shows)".to_owned(),
+            retry: false,
+        })
+    );
+
+    let at_once = Screen::read("", &format!("{warning}Starting...\nYour project: "));
+    assert_eq!(
+        at_once.input.map(|input| input.prompt).as_deref(),
+        Some("Your project"),
+        "an answered warning is no part of the next question"
+    );
+}
+
+#[test]
+fn progress_lines_before_a_one_line_question_stay_out_of_the_prompt() {
+    let perplexity = concat!(
+        "Fetching Perplexity CSRF token...\n",
+        "Sending login code to your email...\n",
+        "Enter the code sent to your email: ",
+    );
+    assert_eq!(
+        Screen::read("", perplexity).input,
+        Some(AgentSigninInput {
+            kind: AgentSigninInputKind::Code,
+            prompt: "Enter the code sent to your email".to_owned(),
+            retry: false,
+        })
+    );
+
+    let alibaba = concat!(
+        "Validating API key...\n",
+        "Optional quota reporting: reload the Token Plan page. Paste the complete Cookie value here, or press Enter to skip. (name=value; name=value; ...): ",
+    );
+    assert_eq!(
+        Screen::read("", alibaba).input,
+        Some(AgentSigninInput {
+            kind: AgentSigninInputKind::Text,
+            prompt: "Optional quota reporting: reload the Token Plan page. Paste the complete Cookie value here, or press Enter to skip. (name=value; name=value; ...)".to_owned(),
+            retry: false,
+        })
     );
 }

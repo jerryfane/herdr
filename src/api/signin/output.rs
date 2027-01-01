@@ -1,4 +1,4 @@
-//! What omp's login prints on a pipe (omp 19.8, `cli/oauth-terminal.ts`).
+//! What omp's login prints on a pipe (omp 19.9, `cli/oauth-terminal.ts`).
 
 use crate::api::schema::{AgentSigninCallback, AgentSigninInput, AgentSigninInputKind};
 
@@ -66,12 +66,19 @@ fn page(text: &str) -> (Option<String>, Option<String>) {
 
 /// A question ends the output, without a line break.
 fn input(text: &str) -> Option<AgentSigninInput> {
-    let prompt = text
-        .rsplit('\n')
-        .next()?
-        .strip_suffix(": ")?
-        .trim()
-        .to_owned();
+    let body = text.strip_suffix(": ")?;
+    let lines: Vec<&str> = body.split('\n').map(str::trim).collect();
+    let tail = after_auth_block(&lines);
+    let last = *tail.last()?;
+    // Progress lines printed before a question are free text, so only keep
+    // earlier lines when they form one of omp's multi-line questions: a
+    // numbered choice list (Kiro) or a `⚠ ` risk warning (Antigravity).
+    let prompt = if let Some(start) = numbered_menu_start(tail).or_else(|| risk_warning_start(tail))
+    {
+        tail[start..].join("\n")
+    } else {
+        last.to_owned()
+    };
     let words = prompt.to_ascii_lowercase();
     // A question may name a key or code without asking for it ("Select …
     // Token Plan region"), so only its beginning tells. Anything unclear is
@@ -90,6 +97,57 @@ fn input(text: &str) -> Option<AgentSigninInput> {
         prompt,
         retry: false,
     })
+}
+
+/// Drops any `Open this URL in your browser:` block and everything before it,
+/// so a URL or its instructions never become part of a question.
+fn after_auth_block<'a>(lines: &'a [&'a str]) -> &'a [&'a str] {
+    let Some(heading) = lines.iter().rposition(|line| *line == URL_HEADING) else {
+        return lines;
+    };
+    let tail = &lines[heading + 1..];
+    match tail.iter().position(|line| line.is_empty()) {
+        Some(blank) => &tail[blank + 1..],
+        // No blank line ended the URL block, so only the final line is safe.
+        None => lines.last().map_or(&[], std::slice::from_ref),
+    }
+}
+
+/// A numbered menu ends on item `n >= 2` preceded by `1..n` and its heading.
+fn numbered_menu_start(lines: &[&str]) -> Option<usize> {
+    let mut at = lines.len().checked_sub(1)?;
+    let mut expected = numbered_item(lines[at])?;
+    if expected < 2 {
+        return None;
+    }
+    while expected > 1 {
+        expected -= 1;
+        at = at.checked_sub(1)?;
+        if numbered_item(lines[at]) != Some(expected) {
+            return None;
+        }
+    }
+    if at > 0 && !lines[at - 1].is_empty() {
+        at -= 1;
+    }
+    Some(at)
+}
+
+fn numbered_item(line: &str) -> Option<usize> {
+    let (digits, rest) = line.split_once(". ")?;
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) || rest.is_empty() {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+/// A provider's risk warning starts with `⚠ ` and ends in its own question
+/// (`packages/ai/src/auth/oauth.ts`). A later question is not part of it.
+fn risk_warning_start(lines: &[&str]) -> Option<usize> {
+    lines
+        .last()
+        .filter(|line| line.starts_with("Type \"yes\""))?;
+    lines.iter().rposition(|line| line.starts_with("⚠ "))
 }
 
 pub(super) fn is_stored(text: &str) -> bool {
