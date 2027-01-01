@@ -12,30 +12,35 @@ use crate::api::client::ApiClient;
 use crate::api::schema::{EmptyParams, Method, Request, ResponseResult};
 use crate::client::endpoint::{EndpointCatalog, ProfileId, MAX_LABEL_BYTES};
 
-const HELP: &str = "Usage:
-  herdr machine list [--json]
-  herdr machine status [<label-or-id>] [--json]
-  herdr machine reconnect <label-or-id>
-  herdr machine add <ssh-target> [--label <label>] [--remote-session <name>]
-  herdr machine rename <profile-id> --label <label>
-  herdr machine grant <profile-id> <agent-terminal-id> --observe|--interact [--observe-peer ID] [--interact-peer ID]
-  herdr machine revoke <profile-id> <agent-terminal-id>
-  herdr machine remove <profile-id>
-  herdr machine enable <profile-id>
-  herdr machine disable <profile-id>
-  herdr machine federate <label-or-id> [--migrate-all-legacy]
-  herdr machine unfederate <label-or-id>
+fn help_text() -> String {
+    let cli = crate::brand::cli_name();
+    format!(
+        "Usage:
+  {cli} machine list [--json]
+  {cli} machine status [<label-or-id>] [--json]
+  {cli} machine reconnect <label-or-id>
+  {cli} machine add <ssh-target> [--label <label>] [--remote-session <name>]
+  {cli} machine rename <profile-id> --label <label>
+  {cli} machine grant <profile-id> <agent-terminal-id> --observe|--interact [--observe-peer ID] [--interact-peer ID]
+  {cli} machine revoke <profile-id> <agent-terminal-id>
+  {cli} machine remove <profile-id>
+  {cli} machine enable <profile-id>
+  {cli} machine disable <profile-id>
+  {cli} machine federate <label-or-id> [--migrate-all-legacy]
+  {cli} machine unfederate <label-or-id>
 
-Add prepares the remote Herdr installation and starts its server before saving.
+Add prepares the remote herdrup installation and starts its server before saving.
 Missing or incompatible installations require approval in an interactive terminal.
-Changes apply automatically to open local Herdr clients.
+Changes apply automatically to open local herdrup clients.
 Removing or disabling a machine leaves its remote sessions running.
-Saved machines contain only a label, SSH target, explicit Herdr session, and enabled state.
+Saved machines contain only a label, SSH target, explicit herdrup session, and enabled state.
 Reverse grants are OFF by default. Set federation.reverse_coordinator_machine_id
 on the trusted remote to this coordinator's install id; SSH streamlocal -R must
 be permitted. Same-user processes on that remote can spoof a granted pane id.
 Grants are not process isolation and never confer Gram/admin/server powers.
-SSH credentials and key material remain owned by OpenSSH.";
+SSH credentials and key material remain owned by OpenSSH."
+    )
+}
 
 #[derive(Serialize)]
 struct MachineListRow<'a> {
@@ -64,11 +69,11 @@ pub(super) fn run_machine_command(args: &[String]) -> std::io::Result<i32> {
         Some("federate") => federate(&args[1..]),
         Some("unfederate") => unfederate(&args[1..]),
         Some("help" | "--help" | "-h") => {
-            println!("{HELP}");
+            println!("{}", help_text());
             Ok(0)
         }
         _ => {
-            eprintln!("{HELP}");
+            eprintln!("{}", help_text());
             Ok(2)
         }
     }
@@ -76,7 +81,7 @@ pub(super) fn run_machine_command(args: &[String]) -> std::io::Result<i32> {
 
 fn grant(args: &[String]) -> std::io::Result<i32> {
     let [profile, terminal_id, options @ ..] = args else {
-        eprintln!("{HELP}");
+        eprintln!("{}", help_text());
         return Ok(2);
     };
     let profile_id = match ProfileId::parse(profile.clone()) {
@@ -204,7 +209,7 @@ fn grant(args: &[String]) -> std::io::Result<i32> {
 
 fn revoke(args: &[String]) -> std::io::Result<i32> {
     let [profile, terminal_id] = args else {
-        eprintln!("{HELP}");
+        eprintln!("{}", help_text());
         return Ok(2);
     };
     let profile_id = match ProfileId::parse(profile.clone()) {
@@ -240,7 +245,10 @@ fn reload_grants() -> std::io::Result<i32> {
     }) {
         Ok(response) => super::print_response(&response),
         Err(error) => {
-            eprintln!("grant saved, but coordinator reload failed: {error}; run `herdr server reload-config` before relying on this change");
+            eprintln!(
+                "grant saved, but coordinator reload failed: {error}; run `{} server reload-config` before relying on this change",
+                crate::brand::cli_name()
+            );
             Ok(1)
         }
     }
@@ -321,7 +329,7 @@ fn list(args: &[String]) -> std::io::Result<i32> {
         [] => false,
         [flag] if flag == "--json" => true,
         _ => {
-            eprintln!("usage: herdr machine list [--json]");
+            eprintln!("usage: {} machine list [--json]", crate::brand::cli_name());
             return Ok(2);
         }
     };
@@ -387,7 +395,10 @@ fn status(args: &[String]) -> std::io::Result<i32> {
         } else if !arg.starts_with('-') && selector.is_none() {
             selector = Some(arg.as_str());
         } else {
-            eprintln!("usage: herdr machine status [<label-or-id>] [--json]");
+            eprintln!(
+                "usage: {} machine status [<label-or-id>] [--json]",
+                crate::brand::cli_name()
+            );
             return Ok(2);
         }
     }
@@ -428,8 +439,12 @@ fn status(args: &[String]) -> std::io::Result<i32> {
             .map(|machine| {
                 let mut value = serde_json::to_value(machine).map_err(std::io::Error::other)?;
                 if machine.saved_state == crate::api::schema::SavedMachineState::Untrusted {
-                    value["next_action"] =
-                        format!("herdr machine federate {}", machine.profile_id).into();
+                    value["next_action"] = format!(
+                        "{} machine federate {}",
+                        crate::brand::cli_name(),
+                        machine.profile_id
+                    )
+                    .into();
                 }
                 Ok::<_, std::io::Error>(value)
             })
@@ -505,7 +520,11 @@ fn print_coordinator_status(machine: &crate::api::schema::CoordinatorMachineStat
         println!("  last error: {}", format!("{error:?}").to_lowercase());
     }
     if machine.saved_state == crate::api::schema::SavedMachineState::Untrusted {
-        println!("  next: herdr machine federate {}", machine.profile_id);
+        println!(
+            "  next: {} machine federate {}",
+            crate::brand::cli_name(),
+            machine.profile_id
+        );
     }
     if machine.stale {
         println!("  cached federation data is stale");
@@ -553,7 +572,10 @@ fn machine_list_rows<'a>(
 fn reconnect(args: &[String]) -> std::io::Result<i32> {
     use std::io::IsTerminal;
     let [selector] = args else {
-        eprintln!("usage: herdr machine reconnect <label-or-id>");
+        eprintln!(
+            "usage: {} machine reconnect <label-or-id>",
+            crate::brand::cli_name()
+        );
         return Ok(2);
     };
     let catalog = load_catalog()?;
@@ -565,7 +587,10 @@ fn reconnect(args: &[String]) -> std::io::Result<i32> {
         }
     };
     if !std::io::stdin().is_terminal() {
-        eprintln!("reconnect requires an interactive terminal; use herdr machine status for noninteractive checks");
+        eprintln!(
+            "reconnect requires an interactive terminal; use {} machine status for noninteractive checks",
+            crate::brand::cli_name()
+        );
         return Ok(2);
     }
     let mut authentication = crate::remote::ssh_authentication_command(&profile.target)?;
@@ -575,7 +600,7 @@ fn reconnect(args: &[String]) -> std::io::Result<i32> {
     }
     crate::remote::check_saved_ssh(&profile.target, &profile.session)?;
     println!(
-        "Machine {} is reachable. Open Herdr clients retry within 30 seconds.",
+        "Machine {} is reachable. Open herdrup clients retry within 30 seconds.",
         profile.id
     );
     Ok(0)
@@ -625,8 +650,10 @@ fn parse_add_args(args: &[String]) -> Result<AddArgs, String> {
         }
     }
     let target = target.ok_or_else(|| {
-        "usage: herdr machine add <ssh-target> [--label <label>] [--remote-session <name>]"
-            .to_owned()
+        format!(
+            "usage: {} machine add <ssh-target> [--label <label>] [--remote-session <name>]",
+            crate::brand::cli_name()
+        )
     })?;
     Ok(AddArgs {
         target,
@@ -760,7 +787,7 @@ fn add(args: &[String]) -> std::io::Result<i32> {
             .store(&metadata);
     }
     println!("Saved SSH machine {id}. Remote server is ready.");
-    println!("Open Herdr clients connect automatically.");
+    println!("Open herdrup clients connect automatically.");
     Ok(0)
 }
 
@@ -844,11 +871,17 @@ fn render_remote_session_picker(
 fn rename(args: &[String]) -> std::io::Result<i32> {
     let args = super::expand_equals_args(args, &["--label"]);
     let [raw_id, flag, label] = args.as_slice() else {
-        eprintln!("usage: herdr machine rename <profile-id> --label <label>");
+        eprintln!(
+            "usage: {} machine rename <profile-id> --label <label>",
+            crate::brand::cli_name()
+        );
         return Ok(2);
     };
     if flag != "--label" {
-        eprintln!("usage: herdr machine rename <profile-id> --label <label>");
+        eprintln!(
+            "usage: {} machine rename <profile-id> --label <label>",
+            crate::brand::cli_name()
+        );
         return Ok(2);
     }
     let id = match ProfileId::parse(raw_id.clone()) {
@@ -876,7 +909,11 @@ fn rename(args: &[String]) -> std::io::Result<i32> {
 }
 
 fn remove(args: &[String]) -> std::io::Result<i32> {
-    let Some(id) = one_profile_id(args, "usage: herdr machine remove <profile-id>")? else {
+    let usage = format!(
+        "usage: {} machine remove <profile-id>",
+        crate::brand::cli_name()
+    );
+    let Some(id) = one_profile_id(args, &usage)? else {
         return Ok(2);
     };
     let mut catalog = load_catalog()?;
@@ -910,7 +947,10 @@ fn remove(args: &[String]) -> std::io::Result<i32> {
 
 fn set_enabled(args: &[String], enabled: bool) -> std::io::Result<i32> {
     let action = if enabled { "enable" } else { "disable" };
-    let usage = format!("usage: herdr machine {action} <profile-id>");
+    let usage = format!(
+        "usage: {} machine {action} <profile-id>",
+        crate::brand::cli_name()
+    );
     let Some(id) = one_profile_id(args, &usage)? else {
         return Ok(2);
     };

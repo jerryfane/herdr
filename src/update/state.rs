@@ -313,8 +313,9 @@ fn status_from(state: &UpdateState, running: bool) -> Option<UpdateAttempt> {
     if attempt.outcome.is_none() && !running {
         attempt.outcome = Some(UpdateOutcome::NeedsAttention);
         attempt.message = Some(format!(
-            "the update attempt stopped before finishing ({}); run `herdr status server` and check {}",
+            "the update attempt stopped before finishing ({}); run `{} status server` and check {}",
             attempt.message.as_deref().unwrap_or("no detail recorded"),
+            crate::brand::cli_name(),
             UpdateDirs::current().guard_log().display()
         ));
     }
@@ -373,7 +374,7 @@ fn settle_restart_later(
         if let Some(record) = state.attempt.as_mut() {
             record.public.outcome = Some(UpdateOutcome::Updated);
             record.public.message = Some(format!(
-                "build {} took over when herdr restarted",
+                "build {} took over when herdrup restarted",
                 record.public.build_id
             ));
             changed = true;
@@ -451,7 +452,7 @@ fn install_path_for(exe: PathBuf, dirs: &UpdateDirs) -> io::Result<PathBuf> {
             io::Error::new(
                 io::ErrorKind::NotFound,
                 format!(
-                    "herdr runs from {} but no update attempt recorded its install path",
+                    "herdrup runs from {} but no update attempt recorded its install path",
                     exe.display()
                 ),
             )

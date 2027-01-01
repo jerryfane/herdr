@@ -106,7 +106,8 @@ fn refused(id: String, method: &str, why: &str) -> String {
         id,
         "fence_refused",
         format!(
-            "refused by pane fence: {method} {why}. A fenced pane may act only on its own pane and agent; see herdr fence explain"
+            "refused by pane fence: {method} {why}. A fenced pane may act only on its own pane and agent; see {} fence explain",
+            crate::brand::cli_name()
         ),
     )
 }

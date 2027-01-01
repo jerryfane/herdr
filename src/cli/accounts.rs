@@ -39,7 +39,7 @@ fn run_list(args: &[String]) -> std::io::Result<i32> {
         None => false,
         Some("--json") if args.len() == 1 => true,
         _ => {
-            eprintln!("usage: herdr accounts list [--json]");
+            eprintln!("usage: {} accounts list [--json]", crate::brand::cli_name());
             return Ok(2);
         }
     };
@@ -117,7 +117,10 @@ fn run_prepare(args: &[String]) -> std::io::Result<i32> {
     }
 
     let Some(id) = id else {
-        eprintln!("usage: herdr accounts prepare <id> [--trust <dir>]...");
+        eprintln!(
+            "usage: {} accounts prepare <id> [--trust <dir>]...",
+            crate::brand::cli_name()
+        );
         return Ok(2);
     };
 
@@ -334,8 +337,9 @@ fn print_table(rows: &[AccountRow]) {
 }
 
 fn print_help() {
-    println!("usage: herdr accounts list [--json]");
-    println!("       herdr accounts prepare <id> [--trust <dir>]...");
+    let cli = crate::brand::cli_name();
+    println!("usage: {cli} accounts list [--json]");
+    println!("       {cli} accounts prepare <id> [--trust <dir>]...");
     println!();
     println!("list     List the configured [[accounts]] and the launch env each one injects.");
     println!("         Reads config.toml directly — no running daemon required. Definitions");

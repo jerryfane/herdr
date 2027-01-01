@@ -340,7 +340,11 @@ pub(crate) fn lan_pairing_help() -> &'static str {
 }
 
 pub(crate) fn ssh_pairing_setup_hint() -> &'static str {
-    "Enable the SSH server, then run `herdr pair` again."
+    if crate::brand::cli_name() == crate::brand::PRODUCT_NAME {
+        "Enable the SSH server, then run `herdrup pair` again."
+    } else {
+        "Enable the SSH server, then run `herdr pair` again."
+    }
 }
 
 /// Unsupported platform stub.

@@ -179,9 +179,12 @@ impl ClientShellState {
         };
         let code = machine_diagnostic_code(profile_id);
         let command = if crate::remote::ssh_error_requires_authentication(error) {
-            format!("herdr machine reconnect {profile_id}")
+            format!(
+                "{} machine reconnect {profile_id}",
+                crate::brand::cli_name()
+            )
         } else {
-            format!("herdr machine status {profile_id}")
+            format!("{} machine status {profile_id}", crate::brand::cli_name())
         };
         // A requested retry can report its diagnostic, but must not replace another notice.
         if self

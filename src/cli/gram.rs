@@ -782,7 +782,10 @@ fn gram_relay_status(args: &[String]) -> std::io::Result<i32> {
         [] => false,
         [flag] if flag == "--json" => true,
         _ => {
-            eprintln!("usage: herdr gram relay-status [--json]");
+            eprintln!(
+                "usage: {} gram relay-status [--json]",
+                crate::brand::cli_name()
+            );
             return Ok(2);
         }
     };
@@ -916,7 +919,10 @@ fn parse_send_args(args: &[String]) -> Result<(String, Option<String>, Option<St
         }
     }
     if text.is_none() && file.is_none() {
-        return Err("usage: herdr gram send <text> [--from LABEL] [--file PATH]".into());
+        return Err(format!(
+            "usage: {} gram send <text> [--from LABEL] [--file PATH]",
+            crate::brand::cli_name()
+        ));
     }
     Ok((text.unwrap_or_default(), from, file))
 }
@@ -965,11 +971,13 @@ fn parse_get_file_args(args: &[String]) -> Result<GetFileArgs, String> {
             }
         }
     }
-    let usage =
-        "usage: herdr gram get-file <id> (-o PATH | --no-clobber) [--no-clobber] [--reveal]";
-    let id = id.ok_or(usage)?;
+    let usage = format!(
+        "usage: {} gram get-file <id> (-o PATH | --no-clobber) [--no-clobber] [--reveal]",
+        crate::brand::cli_name()
+    );
+    let id = id.ok_or_else(|| usage.clone())?;
     if out.is_none() && !no_clobber {
-        return Err(usage.into());
+        return Err(usage);
     }
     Ok(GetFileArgs {
         id,
@@ -1036,9 +1044,10 @@ fn parse_post_args(args: &[String]) -> Result<PostArgs, String> {
             }
         }
     }
-    let text = text.ok_or(
-        "usage: herdr gram post <text> [--to AGENT] [--reply-to ID] [--notify | --no-notify]",
-    )?;
+    let text = text.ok_or(format!(
+        "usage: {} gram post <text> [--to AGENT] [--reply-to ID] [--notify | --no-notify]",
+        crate::brand::cli_name()
+    ))?;
     Ok(PostArgs {
         text,
         to,
@@ -1240,7 +1249,12 @@ fn parse_grab_args(args: &[String]) -> Result<(String, Option<String>), String> 
             }
         }
     }
-    let id = id.ok_or("usage: herdr gram grab <id> [--as LABEL]")?;
+    let id = id.ok_or_else(|| {
+        format!(
+            "usage: {} gram grab <id> [--as LABEL]",
+            crate::brand::cli_name()
+        )
+    })?;
     Ok((id, grabbed_by))
 }
 
@@ -1267,14 +1281,22 @@ fn parse_delete_args(args: &[String]) -> Result<(String, bool), String> {
             }
         }
     }
-    let id = id.ok_or("usage: herdr gram delete <id> [--owner]")?;
+    let id = id.ok_or_else(|| {
+        format!(
+            "usage: {} gram delete <id> [--owner]",
+            crate::brand::cli_name()
+        )
+    })?;
     Ok((id, owner))
 }
 
 fn parse_single_id(args: &[String], subcommand: &str) -> Result<String, String> {
     match args {
         [id] if !is_flag(id) => Ok(id.clone()),
-        _ => Err(format!("usage: herdr gram {subcommand} <id>")),
+        _ => Err(format!(
+            "usage: {} gram {subcommand} <id>",
+            crate::brand::cli_name()
+        )),
     }
 }
 
@@ -1283,21 +1305,22 @@ fn is_flag(value: &str) -> bool {
 }
 
 fn print_gram_help() {
-    eprintln!("herdr gram commands:");
+    let cli = crate::brand::cli_name();
+    eprintln!("{cli} gram commands:");
     eprintln!(
-        "  herdr gram send <text> [--from LABEL] [--file PATH]   message the owner (push-notified)"
+        "  {cli} gram send <text> [--from LABEL] [--file PATH]   message the owner (push-notified)"
     );
-    eprintln!("  herdr gram list [--queue] [--unread] [--owner] [--reveal] [--limit N]   list messages (--owner: read as the owner; --limit: newest N only)");
-    eprintln!("  herdr gram grab <id> [--as LABEL]        claim a shared queue item");
-    eprintln!("  herdr gram get-file <id> -o PATH         download a message's attached file");
-    eprintln!("  herdr gram relay-path <COORDINATOR_MACHINE_ID>   remote SSH socket path");
-    eprintln!("  herdr gram relay-status [--json]               effective relay consent and state");
+    eprintln!("  {cli} gram list [--queue] [--unread] [--owner] [--reveal] [--limit N]   list messages (--owner: read as the owner; --limit: newest N only)");
+    eprintln!("  {cli} gram grab <id> [--as LABEL]        claim a shared queue item");
+    eprintln!("  {cli} gram get-file <id> -o PATH         download a message's attached file");
+    eprintln!("  {cli} gram relay-path <COORDINATOR_MACHINE_ID>   remote SSH socket path");
+    eprintln!("  {cli} gram relay-status [--json]               effective relay consent and state");
     eprintln!(
-        "  herdr gram post <text> [--to AGENT] [--reply-to ID] [--notify | --no-notify]   owner: post or reply"
+        "  {cli} gram post <text> [--to AGENT] [--reply-to ID] [--notify | --no-notify]   owner: post or reply"
     );
-    eprintln!("  herdr gram mark-read <id>                owner: mark an agent message read");
+    eprintln!("  {cli} gram mark-read <id>                owner: mark an agent message read");
     eprintln!(
-        "  herdr gram delete <id> [--owner]         delete a message (and any file) for good"
+        "  {cli} gram delete <id> [--owner]         delete a message (and any file) for good"
     );
     eprintln!();
     eprintln!("--from/--as override the attribution label (default: your agent name).");
@@ -1315,7 +1338,7 @@ fn print_gram_help() {
     );
     eprintln!("in the remote daemon's config.toml set");
     eprintln!("[gram_relay] coordinator_machine_id = \"<coordinator-machine-id>\"; then run");
-    eprintln!("`herdr server reload-config` on each and check `herdr gram relay-status`.");
+    eprintln!("`{cli} server reload-config` on each and check `{cli} gram relay-status`.");
     eprintln!("OpenSSH must allow StreamLocalForwarding and -R Unix sockets;");
     eprintln!("remote-to-coordinator SSH keys are NOT copied or required. This is trusted-machine");
     eprintln!("access: another same-user process on the trusted peer can claim a pane ID.");

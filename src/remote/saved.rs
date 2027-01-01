@@ -479,7 +479,8 @@ pub(crate) fn spawn_saved_reverse_forward(
 
 pub(crate) fn saved_ssh_bootstrap_command(target: &str, session: &str) -> String {
     format!(
-        "herdr --remote {} --session {}",
+        "{} --remote {} --session {}",
+        crate::brand::cli_name(),
         super::shell_quote(target),
         super::shell_quote(session)
     )
