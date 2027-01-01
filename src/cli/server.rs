@@ -4,7 +4,12 @@ use super::projection::{self, ParseError};
 use crate::api::schema::server::ServerLiveHandoffProjection;
 use crate::api::schema::{EmptyParams, Method, Request, ServerLiveHandoffParams};
 
-const SERVER_STOP_USAGE: &str = "usage: herdr server stop [--force] [--timeout <MS>]";
+fn server_stop_usage() -> String {
+    format!(
+        "usage: {} server stop [--force] [--timeout <MS>]",
+        crate::brand::cli_name()
+    )
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ServerStopOptions {
@@ -32,7 +37,7 @@ fn parse_server_stop_args(args: &[String]) -> Result<ServerStopOptions, String> 
                 timeout = crate::session::validate_stop_timeout_ms(timeout_ms)?;
                 index += 2;
             }
-            _ => return Err(SERVER_STOP_USAGE.to_string()),
+            _ => return Err(server_stop_usage()),
         }
     }
     Ok(ServerStopOptions { force, timeout })
@@ -80,8 +85,9 @@ fn server_stop(args: &[String]) -> std::io::Result<i32> {
         Ok(options) => options,
         Err(err) => {
             eprintln!("{err}");
-            if err != SERVER_STOP_USAGE {
-                eprintln!("{SERVER_STOP_USAGE}");
+            let usage = server_stop_usage();
+            if err != usage {
+                eprintln!("{usage}");
             }
             return Ok(2);
         }
@@ -108,7 +114,7 @@ fn server_stop(args: &[String]) -> std::io::Result<i32> {
 
 fn server_reload_config(args: &[String]) -> std::io::Result<i32> {
     if !args.is_empty() {
-        eprintln!("usage: herdr server reload-config");
+        eprintln!("usage: {} server reload-config", crate::brand::cli_name());
         return Ok(2);
     }
 
@@ -123,7 +129,10 @@ fn server_agent_manifests(args: &[String]) -> std::io::Result<i32> {
         [] => false,
         [flag] if flag == "--json" => true,
         _ => {
-            eprintln!("usage: herdr server agent-manifests [--json]");
+            eprintln!(
+                "usage: {} server agent-manifests [--json]",
+                crate::brand::cli_name()
+            );
             return Ok(2);
         }
     };
@@ -142,7 +151,10 @@ fn server_agent_manifests(args: &[String]) -> std::io::Result<i32> {
 
 fn server_reload_agent_manifests(args: &[String]) -> std::io::Result<i32> {
     if !args.is_empty() {
-        eprintln!("usage: herdr server reload-agent-manifests");
+        eprintln!(
+            "usage: {} server reload-agent-manifests",
+            crate::brand::cli_name()
+        );
         return Ok(2);
     }
 
@@ -157,7 +169,10 @@ fn server_update_agent_manifests(args: &[String]) -> std::io::Result<i32> {
         [] => false,
         [flag] if flag == "--json" => true,
         _ => {
-            eprintln!("usage: herdr server update-agent-manifests [--json]");
+            eprintln!(
+                "usage: {} server update-agent-manifests [--json]",
+                crate::brand::cli_name()
+            );
             return Ok(2);
         }
     };
@@ -315,23 +330,25 @@ fn server_live_handoff(args: &[String]) -> std::io::Result<i32> {
 
 fn parse_live_handoff_params(args: &[String]) -> Result<ServerLiveHandoffParams, ParseError> {
     projection::parse(
-        live_handoff_command().bin_name("herdr server live-handoff"),
+        live_handoff_command()
+            .bin_name(format!("{} server live-handoff", crate::brand::cli_name())),
         args,
         ServerLiveHandoffProjection::from_matches,
     )
 }
 
 fn print_server_help() {
-    eprintln!("herdr server commands:");
-    eprintln!("  herdr server                run as headless server");
+    let cli = crate::brand::cli_name();
+    eprintln!("{cli} server commands:");
+    eprintln!("  {cli} server                run as headless server");
     #[cfg(windows)]
-    eprintln!("  herdr server --allow-unelevated-clients  allow ordinary same-account clients to control an elevated server");
-    eprintln!("  herdr server stop [--force] [--timeout <MS>]  stop the running server via the API socket; --force also stops the server hosting this pane");
-    eprintln!("  herdr server live-handoff   hand off live panes to a new local server");
-    eprintln!("  herdr server reload-config  reload config.toml in the running server");
-    eprintln!("  herdr server agent-manifests [--json]  show agent detection manifest status");
-    eprintln!("  herdr server update-agent-manifests [--json]  fetch and reload agent detection manifests");
-    eprintln!("  herdr server reload-agent-manifests  reload agent detection manifests in the running server");
+    eprintln!("  {cli} server --allow-unelevated-clients  allow ordinary same-account clients to control an elevated server");
+    eprintln!("  {cli} server stop [--force] [--timeout <MS>]  stop the running server via the API socket; --force also stops the server hosting this pane");
+    eprintln!("  {cli} server live-handoff   hand off live panes to a new local server");
+    eprintln!("  {cli} server reload-config  reload config.toml in the running server");
+    eprintln!("  {cli} server agent-manifests [--json]  show agent detection manifest status");
+    eprintln!("  {cli} server update-agent-manifests [--json]  fetch and reload agent detection manifests");
+    eprintln!("  {cli} server reload-agent-manifests  reload agent detection manifests in the running server");
 }
 
 #[cfg(test)]

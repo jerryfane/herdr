@@ -104,7 +104,10 @@ pub(crate) fn run(args: &[String]) -> io::Result<i32> {
 }
 
 fn usage() -> i32 {
-    eprintln!("usage: herdr server update-guard --attempt <id> --lock-fd <fd>");
+    eprintln!(
+        "usage: {} server update-guard --attempt <id> --lock-fd <fd>",
+        crate::brand::cli_name()
+    );
     2
 }
 
@@ -223,7 +226,7 @@ impl Guard {
             Ok(()) => (
                 UpdateOutcome::DownloadedRestartRequired,
                 format!(
-                    "{} is installed at {}; it takes over when herdr restarts",
+                    "{} is installed at {}; it takes over when herdrup restarts",
                     self.record.public.to,
                     install.display()
                 ),
@@ -388,11 +391,14 @@ fn smoke_test(exe: &Path, manifest_commit: &str) -> Result<String, String> {
     parse_version_line(&output, manifest_commit)
 }
 
-/// `herdr <v> (<c>)`, where `c` is a prefix of the manifest's commit.
+/// `herdr <v> (<c>)` or `herdrup <v> (<c>)`, where `c` is a prefix of the manifest's commit.
 fn parse_version_line(output: &str, manifest_commit: &str) -> Result<String, String> {
     let line = output.trim();
-    let refuse = || format!("the new build reports `{line}`, not `herdr <version> (<commit>)`");
-    let rest = line.strip_prefix("herdr ").ok_or_else(refuse)?;
+    let refuse = || format!("the new build reports `{line}`, not `herdrup <version> (<commit>)`");
+    let rest = line
+        .strip_prefix("herdr ")
+        .or_else(|| line.strip_prefix("herdrup "))
+        .ok_or_else(refuse)?;
     let (version, commit) = rest.split_once(" (").ok_or_else(refuse)?;
     let commit = commit.strip_suffix(')').ok_or_else(refuse)?;
     if version.is_empty() || version.contains(char::is_whitespace) || commit.len() < 7 {

@@ -50,17 +50,33 @@ mod workspace;
 pub(crate) mod workspace_bindings;
 pub(crate) mod worktree;
 
-const TERMINAL_SESSION_OBSERVE_USAGE: &str =
-    "usage: herdr terminal session observe <target> [--cols N] [--rows N]";
-const TERMINAL_SESSION_CONTROL_USAGE: &str =
-    "usage: herdr terminal session control <target> [--takeover] [--cols N] [--rows N]";
-pub(crate) const AGENT_HELP_FOOTER: &str = concat!(
-    "Are you an AI? Use these resources ONLY IF your task specifically asks you to:\n",
-    "  Control Herdr panes, agents, or workspaces:\n",
-    "    SKIP if a Herdr skill is already in your context. Otherwise run: herdr --skill\n",
-    "  Help a human understand or set up Herdr, or debug a problem with it:\n",
-    "    read the source and docs: https://github.com/herdrdev/herdr",
-);
+fn terminal_session_observe_usage() -> String {
+    format!(
+        "usage: {} terminal session observe <target> [--cols N] [--rows N]",
+        crate::brand::cli_name()
+    )
+}
+
+fn terminal_session_control_usage() -> String {
+    format!(
+        "usage: {} terminal session control <target> [--takeover] [--cols N] [--rows N]",
+        crate::brand::cli_name()
+    )
+}
+
+pub(crate) fn agent_help_footer() -> String {
+    let cli = crate::brand::cli_name();
+    format!(
+        "Are you an AI? Use these resources ONLY IF your task specifically asks you to:\n\
+         \x20 Control {} panes, agents, or workspaces:\n\
+         \x20   SKIP if a {} skill is already in your context. Otherwise run: {cli} --skill\n\
+         \x20 Help a human understand or set up {}, or debug a problem with it:\n\
+         \x20   read the source and docs: https://github.com/herdrdev/herdr",
+        crate::brand::PRODUCT_NAME,
+        crate::brand::PRODUCT_NAME,
+        crate::brand::PRODUCT_NAME,
+    )
+}
 
 pub(crate) fn parse_token_assignment(raw: &str) -> Result<(String, Option<String>), String> {
     let Some((key, value)) = raw.split_once('=') else {
@@ -192,7 +208,10 @@ fn run_channel_command(args: &[String]) -> std::io::Result<i32> {
 
 fn channel_set(args: &[String]) -> std::io::Result<i32> {
     let Some(channel) = parse_channel_set_arg(args) else {
-        eprintln!("usage: herdr channel set <stable|preview>");
+        eprintln!(
+            "usage: {} channel set <stable|preview>",
+            crate::brand::cli_name()
+        );
         return Ok(2);
     };
 
@@ -236,7 +255,8 @@ fn channel_set(args: &[String]) -> std::io::Result<i32> {
     }
     std::fs::write(&path, updated)?;
     println!(
-        "Herdr update channel set to {channel} in {}.",
+        "{} update channel set to {channel} in {}.",
+        crate::brand::PRODUCT_NAME,
         path.display()
     );
 
@@ -253,7 +273,7 @@ fn channel_set(args: &[String]) -> std::io::Result<i32> {
     crate::platform::end_cli_output();
     if let Err(err) = crate::update::self_update(crate::update::SelfUpdateOptions::default()) {
         eprintln!("update failed: {err}");
-        eprintln!("Run `herdr update` to retry.");
+        eprintln!("Run `{} update` to retry.", crate::brand::cli_name());
         return Ok(1);
     }
 
@@ -295,9 +315,10 @@ fn channel_set_install_action(
 }
 
 fn print_channel_help() {
-    eprintln!("herdr channel commands:");
-    eprintln!("  herdr channel show                  print the configured update channel");
-    eprintln!("  herdr channel set <stable|preview>  choose the update channel");
+    let cli = crate::brand::cli_name();
+    eprintln!("{cli} channel commands:");
+    eprintln!("  {cli} channel show                  print the configured update channel");
+    eprintln!("  {cli} channel set <stable|preview>  choose the update channel");
 }
 
 fn run_config_command(args: &[String]) -> std::io::Result<i32> {
@@ -321,14 +342,15 @@ fn run_config_command(args: &[String]) -> std::io::Result<i32> {
 }
 
 fn config_check(args: &[String]) -> std::io::Result<i32> {
+    let cli = crate::brand::cli_name();
     match args {
         [] => {}
         [flag] if matches!(flag.as_str(), "help" | "--help" | "-h") => {
-            eprintln!("usage: herdr config check");
+            eprintln!("usage: {cli} config check");
             return Ok(0);
         }
         _ => {
-            eprintln!("usage: herdr config check");
+            eprintln!("usage: {cli} config check");
             return Ok(2);
         }
     }
@@ -348,7 +370,7 @@ fn config_check(args: &[String]) -> std::io::Result<i32> {
 
 fn config_reset_keys(args: &[String]) -> std::io::Result<i32> {
     if !args.is_empty() {
-        eprintln!("usage: herdr config reset-keys");
+        eprintln!("usage: {} config reset-keys", crate::brand::cli_name());
         return Ok(2);
     }
 
@@ -413,8 +435,15 @@ fn config_reset_keys(args: &[String]) -> std::io::Result<i32> {
         "Removed [keys], [keys.indexed], and [[keys.command]] from {}.",
         path.display()
     );
-    println!("Built-in v2 keybindings will apply after Herdr restarts or reloads config.");
-    println!("If a Herdr server is running, run `herdr server reload-config` to apply this now.");
+    println!(
+        "Built-in v2 keybindings will apply after {} restarts or reloads config.",
+        crate::brand::PRODUCT_NAME
+    );
+    println!(
+        "If a {} server is running, run `{} server reload-config` to apply this now.",
+        crate::brand::PRODUCT_NAME,
+        crate::brand::cli_name()
+    );
     println!(
         "To restore: cp {} {}",
         backup_path.display(),
@@ -479,19 +508,21 @@ fn run_session_command(args: &[String]) -> std::io::Result<i32> {
 }
 
 fn session_attach_help(args: &[String]) -> std::io::Result<i32> {
+    let cli = crate::brand::cli_name();
     if matches!(
         args.first().map(String::as_str),
         Some("help" | "--help" | "-h")
     ) {
-        eprintln!("usage: herdr session attach <name>");
+        eprintln!("usage: {cli} session attach <name>");
         return Ok(0);
     }
-    eprintln!("usage: herdr session attach <name>");
+    eprintln!("usage: {cli} session attach <name>");
     Ok(2)
 }
 
 fn session_list(args: &[String]) -> std::io::Result<i32> {
-    let json = match parse_session_json_only(args, "usage: herdr session list [--json]") {
+    let usage = format!("usage: {} session list [--json]", crate::brand::cli_name());
+    let json = match parse_session_json_only(args, &usage) {
         Ok(json) => json,
         Err(code) => return Ok(code),
     };
@@ -507,8 +538,12 @@ fn session_list(args: &[String]) -> std::io::Result<i32> {
     Ok(0)
 }
 
-const SESSION_STOP_USAGE: &str =
-    "usage: herdr session stop <name> [--json] [--force] [--timeout <MS>]";
+fn session_stop_usage() -> String {
+    format!(
+        "usage: {} session stop <name> [--json] [--force] [--timeout <MS>]",
+        crate::brand::cli_name()
+    )
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SessionStopOptions {
@@ -565,12 +600,12 @@ fn parse_session_stop_args(args: &[String]) -> Result<SessionStopOptions, String
             name = Some(arg.clone());
             index += 1;
         } else {
-            return Err(SESSION_STOP_USAGE.to_string());
+            return Err(session_stop_usage());
         }
     }
 
     let Some(name) = name else {
-        return Err(SESSION_STOP_USAGE.to_string());
+        return Err(session_stop_usage());
     };
     Ok(SessionStopOptions {
         name,
@@ -585,8 +620,9 @@ fn session_stop(args: &[String]) -> std::io::Result<i32> {
         Ok(options) => options,
         Err(err) => {
             eprintln!("{err}");
-            if err != SESSION_STOP_USAGE {
-                eprintln!("{SESSION_STOP_USAGE}");
+            let usage = session_stop_usage();
+            if err != usage {
+                eprintln!("{usage}");
             }
             return Ok(2);
         }
@@ -632,11 +668,14 @@ fn session_stop(args: &[String]) -> std::io::Result<i32> {
 }
 
 fn session_delete(args: &[String]) -> std::io::Result<i32> {
-    let (name, json) =
-        match parse_session_name_and_json(args, "usage: herdr session delete <name> [--json]") {
-            Ok(parsed) => parsed,
-            Err(code) => return Ok(code),
-        };
+    let usage = format!(
+        "usage: {} session delete <name> [--json]",
+        crate::brand::cli_name()
+    );
+    let (name, json) = match parse_session_name_and_json(args, &usage) {
+        Ok(parsed) => parsed,
+        Err(code) => return Ok(code),
+    };
 
     match crate::session::delete_session(&name) {
         Ok(session) => {
@@ -658,10 +697,11 @@ fn session_delete(args: &[String]) -> std::io::Result<i32> {
 }
 
 fn terminal_attach(args: &[String]) -> std::io::Result<i32> {
-    let (terminal_id, takeover) = match parse_attach_target(
-        args,
-        "usage: herdr terminal attach <terminal_id> [--takeover]",
-    ) {
+    let usage = format!(
+        "usage: {} terminal attach <terminal_id> [--takeover]",
+        crate::brand::cli_name()
+    );
+    let (terminal_id, takeover) = match parse_attach_target(args, &usage) {
         Ok(parsed) => parsed,
         Err(code) => return Ok(code),
     };
@@ -674,13 +714,13 @@ fn terminal_session(args: &[String]) -> std::io::Result<i32> {
         Some("control") => terminal_session_control(&args[1..]),
         Some("observe") => terminal_session_observe(&args[1..]),
         Some("help" | "--help" | "-h") => {
-            eprintln!("{TERMINAL_SESSION_CONTROL_USAGE}");
-            eprintln!("{TERMINAL_SESSION_OBSERVE_USAGE}");
+            eprintln!("{}", terminal_session_control_usage());
+            eprintln!("{}", terminal_session_observe_usage());
             Ok(0)
         }
         _ => {
-            eprintln!("{TERMINAL_SESSION_CONTROL_USAGE}");
-            eprintln!("{TERMINAL_SESSION_OBSERVE_USAGE}");
+            eprintln!("{}", terminal_session_control_usage());
+            eprintln!("{}", terminal_session_observe_usage());
             Ok(2)
         }
     }
@@ -689,7 +729,7 @@ fn terminal_session(args: &[String]) -> std::io::Result<i32> {
 fn terminal_session_control(args: &[String]) -> std::io::Result<i32> {
     let options = match parse_terminal_session_options(
         args,
-        TERMINAL_SESSION_CONTROL_USAGE,
+        &terminal_session_control_usage(),
         "control",
         true,
     )? {
@@ -709,7 +749,7 @@ fn terminal_session_control(args: &[String]) -> std::io::Result<i32> {
 fn terminal_session_observe(args: &[String]) -> std::io::Result<i32> {
     let options = match parse_terminal_session_options(
         args,
-        TERMINAL_SESSION_OBSERVE_USAGE,
+        &terminal_session_observe_usage(),
         "observe",
         false,
     )? {
@@ -1105,27 +1145,30 @@ fn print_session_error(code: &str, message: &str) {
 }
 
 fn print_config_help() {
-    eprintln!("herdr config commands:");
-    eprintln!("  herdr config check  validate config.toml and print diagnostics");
-    eprintln!("  herdr config reset-keys  back up config.toml and remove custom keybindings");
+    let cli = crate::brand::cli_name();
+    eprintln!("{cli} config commands:");
+    eprintln!("  {cli} config check  validate config.toml and print diagnostics");
+    eprintln!("  {cli} config reset-keys  back up config.toml and remove custom keybindings");
 }
 
 fn print_terminal_help() {
-    eprintln!("herdr terminal commands:");
-    eprintln!("  herdr terminal attach <terminal_id> [--takeover]");
-    eprintln!("  herdr terminal session control <target> [--takeover] [--cols N] [--rows N]");
-    eprintln!("  herdr terminal session observe <target> [--cols N] [--rows N]");
-    eprintln!("  herdr terminal title set <title>");
-    eprintln!("  herdr terminal title clear");
+    let cli = crate::brand::cli_name();
+    eprintln!("{cli} terminal commands:");
+    eprintln!("  {cli} terminal attach <terminal_id> [--takeover]");
+    eprintln!("  {cli} terminal session control <target> [--takeover] [--cols N] [--rows N]");
+    eprintln!("  {cli} terminal session observe <target> [--cols N] [--rows N]");
+    eprintln!("  {cli} terminal title set <title>");
+    eprintln!("  {cli} terminal title clear");
     eprintln!("  detach from direct attach with ctrl+b q; send literal ctrl+b with ctrl+b ctrl+b");
 }
 
 fn print_session_help() {
-    eprintln!("herdr session commands:");
-    eprintln!("  herdr session list [--json]");
-    eprintln!("  herdr session attach <name>");
-    eprintln!("  herdr session stop <name> [--json] [--force] [--timeout <MS>]");
-    eprintln!("  herdr session delete <name> [--json]");
+    let cli = crate::brand::cli_name();
+    eprintln!("{cli} session commands:");
+    eprintln!("  {cli} session list [--json]");
+    eprintln!("  {cli} session attach <name>");
+    eprintln!("  {cli} session stop <name> [--json] [--force] [--timeout <MS>]");
+    eprintln!("  {cli} session delete <name> [--json]");
     eprintln!("  use 'default' as <name> to target the default session for stop");
     eprintln!("  inside a pane, stop refuses the session hosting it unless --force is given");
 }

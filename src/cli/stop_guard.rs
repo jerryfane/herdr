@@ -102,7 +102,7 @@ fn refusal(host: &Host, socket_path: &Path, socket_source: &str, pane_id: &str) 
         ),
     };
     Some(format!(
-        "refusing to stop the herdr server at {} ({socket_source}): {reason}. Run this outside herdr or point it at another server; pass --force to stop this server anyway.",
+        "refusing to stop the herdrup server at {} ({socket_source}): {reason}. Run this outside herdrup or point it at another server; pass --force to stop this server anyway.",
         socket_path.display()
     ))
 }

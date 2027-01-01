@@ -452,6 +452,7 @@ fn leaf(name: &'static str, arguments: Vec<clap::Arg>, about: &'static str) -> C
 }
 
 pub(crate) fn command() -> Command {
+    let cli = crate::brand::cli_name();
     Command::new("agent")
         .about("Control and inspect agent panes")
         .subcommand_required(true)
@@ -459,61 +460,61 @@ pub(crate) fn command() -> Command {
         .subcommand(leaf("federated-list", FederatedListProjection::arguments(), "List coordinator and permitted peer agents via an explicit trusted-machine reverse grant")
             .after_help("Requires federation.reverse_coordinator_machine_id on this machine. Same-user processes can spoof a granted HERDR_PANE_ID; this is not per-process isolation."))
         .subcommand(leaf("federated-prompt", FederatedPromptProjection::arguments(), "Prompt an authorized coordinator or explicitly permitted peer agent")
-            .override_usage("herdr agent federated-prompt <TARGET> <TEXT> [--caller-pane ID]")
-            .after_help("TARGET is a terminal id from `herdr agent federated-list`."))
+            .override_usage(format!("{cli} agent federated-prompt <TARGET> <TEXT> [--caller-pane ID]"))
+            .after_help(format!("TARGET is a terminal id from `{cli} agent federated-list`.")))
         .subcommand(leaf("get", TargetProjection::arguments(), "Show an agent"))
         .subcommand(leaf("focus", TargetProjection::arguments(), "Focus an agent"))
         .subcommand(leaf("read", AgentReadProjection::arguments(), "Read agent terminal output")
-            .override_usage("herdr agent read <TARGET> [OPTIONS]"))
+            .override_usage(format!("{cli} agent read <TARGET> [OPTIONS]")))
         .subcommand(leaf("transcript", AgentTranscriptProjection::arguments(), "Read an omp agent's conversation as chat entries")
             .arg(json_no_op())
-            .override_usage("herdr agent transcript <TARGET> [--before CURSOR | --after CURSOR] [--limit TURNS] [--max-bytes BYTES] [--json]")
+            .override_usage(format!("{cli} agent transcript <TARGET> [--before CURSOR | --after CURSOR] [--limit TURNS] [--max-bytes BYTES] [--json]"))
             .after_help("Without --before or --after, returns the newest page. Pass a page's `before` to page older turns, or its `after` to fetch what changed since."))
         .subcommand(leaf("send-keys", AgentSendKeysProjection::arguments(), "Send key presses to an agent")
             .after_help("Use esc as the canonical Escape key name; escape is also accepted."))
         .subcommand(leaf("rename", AgentRenameProjection::arguments(), "Rename an agent")
-            .override_usage("herdr agent rename <TARGET> <NAME>|--clear [--expect-name NAME] [--expect-inactive]")
+            .override_usage(format!("{cli} agent rename <TARGET> <NAME>|--clear [--expect-name NAME] [--expect-inactive]"))
             .group(ArgGroup::new("rename").args(["name", "clear"]).required(true)))
         .subcommand(leaf("archive", ArchiveProjection::arguments(), "Archive an agent, closing its pane and preserving its session")
             .arg(json_no_op())
-            .override_usage("herdr agent archive <TARGET> [--reason TEXT] [--by WHO] [--parked-work FILE] [--force] [--json]"))
+            .override_usage(format!("{cli} agent archive <TARGET> [--reason TEXT] [--by WHO] [--parked-work FILE] [--force] [--json]")))
         .subcommand(leaf("unarchive", UnarchiveProjection::arguments(), "Reopen an archived agent, resuming its session")
             .arg(json_no_op())
-            .override_usage("herdr agent unarchive <TARGET> [--fresh] [--json]"))
+            .override_usage(format!("{cli} agent unarchive <TARGET> [--fresh] [--json]")))
         .subcommand(leaf("forget", ForgetProjection::arguments(), "Remove an archived agent's record")
             .arg(json_no_op()))
         .subcommand(leaf("wait", AgentWaitProjection::arguments(), "Wait until an agent reaches one of the requested states")
-            .override_usage("herdr agent wait <TARGET> [OPTIONS]")
+            .override_usage(format!("{cli} agent wait <TARGET> [OPTIONS]"))
             .after_help("Without --until, matches idle, done, or blocked. Use --until unknown explicitly when needed. Without --timeout, waits indefinitely."))
         .subcommand(avatar_command())
         .subcommand(leaf("prompt", AgentPromptProjection::arguments(), "Submit a prompt to an agent")
             .args(AgentPromptWaitProjection::arguments().into_iter().map(|arg| arg.requires("wait")))
-            .override_usage("herdr agent prompt <TARGET> <TEXT> [OPTIONS]")
-            .after_help(concat!(
-                "A blocked agent or visible modal rejects input before any PTY write. ",
-                "Otherwise Herdr writes text+Enter first. With --wait it observes ",
-                "submission and, if verified, the requested agent state. A proven ",
-                "submission returns delivery=submitted. If observation stalls or ",
-                "composer verification is unsupported, the response is agent_prompted ",
-                "with delivery=written_to_pty, not a confirmation of submission; ",
-                "do not resend without checking the pane. An attributed draft still ",
-                "visible after the observation deadline returns agent_prompt_unsubmitted. ",
-                "A timeout before the PTY write remains an error. Run ",
-                "`herdr server agent-manifests` to see active composer coverage. ",
-                "A settled agent's lifecycle advance or an observed composer clear ",
-                "confirms submission; an unrelated completion of an already-working ",
-                "agent does not. Without --timeout, the settled-state wait is indefinite."
+            .override_usage(format!("{cli} agent prompt <TARGET> <TEXT> [OPTIONS]"))
+            .after_help(format!(
+                "A blocked agent or visible modal rejects input before any PTY write. \
+                 Otherwise herdrup writes text+Enter first. With --wait it observes \
+                 submission and, if verified, the requested agent state. A proven \
+                 submission returns delivery=submitted. If observation stalls or \
+                 composer verification is unsupported, the response is agent_prompted \
+                 with delivery=written_to_pty, not a confirmation of submission; \
+                 do not resend without checking the pane. An attributed draft still \
+                 visible after the observation deadline returns agent_prompt_unsubmitted. \
+                 A timeout before the PTY write remains an error. Run \
+                 `{cli} server agent-manifests` to see active composer coverage. \
+                 A settled agent's lifecycle advance or an observed composer clear \
+                 confirms submission; an unrelated completion of an already-working \
+                 agent does not. Without --timeout, the settled-state wait is indefinite."
             )))
         .subcommand(leaf("start", AgentStartProjection::arguments(), "Start a supported interactive agent in an existing pane")
-            .override_usage("herdr agent start <NAME> --kind <KIND> --pane <ID> [OPTIONS] [-- [AGENT_ARG]...]")
-            .after_help("The pane must be at its interactive shell prompt. Success means the expected agent was detected in the same terminal and is ready for input.\n\nnext: herdr agent prompt <TARGET> <TEXT> --wait"))
+            .override_usage(format!("{cli} agent start <NAME> --kind <KIND> --pane <ID> [OPTIONS] [-- [AGENT_ARG]...]"))
+            .after_help(format!("The pane must be at its interactive shell prompt. Success means the expected agent was detected in the same terminal and is ready for input.\n\nnext: {cli} agent prompt <TARGET> <TEXT> --wait")))
         .subcommand(leaf("restart", RestartProjection::arguments(), "Restart an agent in place, resuming its session")
-            .override_usage("herdr agent restart <TARGET> [--account <ID>]"))
+            .override_usage(format!("{cli} agent restart <TARGET> [--account <ID>]")))
         .subcommand(leaf("transfer-session", TransferSessionProjection::arguments(), "Stage or confirm a Claude Code/Codex/OMP session transfer")
-            .override_usage("herdr agent transfer-session <TARGET> --to claude|codex|omp [OPTIONS]")
-            .after_help("Without --yes or --confirm, Herdr stages and verifies the destination, leaves the source running, and prints the transfer id for a later confirmation."))
+            .override_usage(format!("{cli} agent transfer-session <TARGET> --to claude|codex|omp [OPTIONS]"))
+            .after_help("Without --yes or --confirm, herdrup stages and verifies the destination, leaves the source running, and prints the transfer id for a later confirmation."))
         .subcommand(leaf("attach", AttachProjection::arguments(), "Attach directly to an agent terminal")
-            .override_usage("herdr agent attach <TARGET> [OPTIONS]"))
+            .override_usage(format!("{cli} agent attach <TARGET> [OPTIONS]")))
         .subcommand(leaf("explain", ExplainProjection::arguments(), "Explain agent detection state")
             .group(ArgGroup::new("explain_source").args(["target", "file"]).required(true)))
 }
@@ -582,15 +583,16 @@ pub(crate) struct AvatarGet {
 fn avatar_command() -> Command {
     use clap::Arg;
     let target = || Arg::new("target").value_name("TARGET").required(true);
+    let cli = crate::brand::cli_name();
     Command::new("avatar")
         .about("Show or change an agent's profile picture")
         .subcommand_required(true)
         .subcommand(
             Command::new("set")
                 .about("Pick a bundled mascot, upload a JPEG/PNG (at most 64 KiB), or clear")
-                .override_usage(
-                    "herdr agent avatar set <TARGET> --mascot <ID>|--image <FILE>|--clear",
-                )
+                .override_usage(format!(
+                    "{cli} agent avatar set <TARGET> --mascot <ID>|--image <FILE>|--clear"
+                ))
                 .arg(target())
                 .arg(Arg::new("mascot").long("mascot").value_name("ID"))
                 .arg(Arg::new("image").long("image").value_name("FILE"))
@@ -608,7 +610,9 @@ fn avatar_command() -> Command {
         .subcommand(
             Command::new("get")
                 .about("Save an agent's current image picture to a file")
-                .override_usage("herdr agent avatar get <TARGET> <SHA256> -o <FILE>")
+                .override_usage(format!(
+                    "{cli} agent avatar get <TARGET> <SHA256> -o <FILE>"
+                ))
                 .arg(target())
                 .arg(Arg::new("sha256").value_name("SHA256").required(true))
                 .arg(

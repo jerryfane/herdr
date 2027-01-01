@@ -1327,7 +1327,7 @@ fn managed_resume_powershell_script(argv: &[String], replace_shell: bool) -> Opt
     start.push_str(" -NoNewWindow -Wait -PassThru -ErrorAction Stop");
 
     let launch_error = format!(
-        "[Console]::Error.WriteLine(('Herdr could not launch executable ' + {} + ': ' + $_.Exception.Message))",
+        "[Console]::Error.WriteLine(('herdrup could not launch executable ' + {} + ': ' + $_.Exception.Message))",
         super::quote_powershell_arg(program),
     );
     if replace_shell {
@@ -3210,7 +3210,10 @@ pub(crate) fn tailscale_cli_candidates() -> Vec<super::TailscaleCliCandidate> {
 pub(crate) fn private_lan_ipv4() -> std::io::Result<Option<std::net::Ipv4Addr>> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
-        "LAN pairing is not available on Windows in this build. Connect Tailscale and run `herdr pair` without `--lan`.",
+        format!(
+            "LAN pairing is not available on Windows in this build. Connect Tailscale and run `{} pair` without `--lan`.",
+            crate::brand::cli_name()
+        ),
     ))
 }
 
@@ -3219,7 +3222,11 @@ pub(crate) fn lan_pairing_help() -> &'static str {
 }
 
 pub(crate) fn ssh_pairing_setup_hint() -> &'static str {
-    "Start the Windows OpenSSH Server service, then run `herdr pair` again."
+    if crate::brand::cli_name() == crate::brand::PRODUCT_NAME {
+        "Start the Windows OpenSSH Server service, then run `herdrup pair` again."
+    } else {
+        "Start the Windows OpenSSH Server service, then run `herdr pair` again."
+    }
 }
 
 pub fn read_clipboard_image() -> Option<ClipboardImage> {
@@ -4203,7 +4210,7 @@ mod tests {
         assert!(ordinary.contains("Microsoft.PowerShell.Management\\Start-Process"));
         assert!(ordinary.contains("-FilePath codex"));
         assert!(ordinary.contains("-ErrorAction Stop"));
-        assert!(ordinary.contains("Herdr could not launch executable"));
+        assert!(ordinary.contains("herdrup could not launch executable"));
         assert!(!ordinary.ends_with("exit $p.ExitCode"));
 
         let transfer = super::managed_resume_shell_command(&argv, "powershell.exe", true)

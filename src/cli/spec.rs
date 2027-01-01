@@ -6,14 +6,14 @@ mod completion;
 mod machine;
 
 pub(super) fn command() -> Command {
-    let command = Command::new("herdr")
+    let command = Command::new(crate::brand::cli_name())
         .about("terminal workspace manager for AI coding agents")
         .disable_help_flag(true)
         .disable_version_flag(true)
         .arg(help_flag())
         .arg(option("session", "NAME").help("Use or create a named persistent session"))
         .arg(option("machine", "LABEL-OR-ID").help("Run an API command on a saved SSH machine"))
-        .arg(option("remote", "TARGET").help("Attach through SSH to a remote Herdr server"))
+        .arg(option("remote", "TARGET").help("Attach through SSH to a remote herdrup server"))
         .arg(
             option("remote-keybindings", "MODE")
                 .value_parser(["local", "server"])
@@ -63,7 +63,7 @@ fn configure_help(command: Command, depth: usize) -> Command {
         command.disable_help_flag(false)
     };
     let command = if depth == 1 && command.has_subcommands() {
-        command.after_help(super::AGENT_HELP_FOOTER)
+        command.after_help(super::agent_help_footer())
     } else {
         command
     };
@@ -98,7 +98,7 @@ fn write_requested_help(
     let mut root = command();
     root.build();
     let mut selected = &mut root;
-    let mut path = vec!["herdr".to_string()];
+    let mut path = vec![crate::brand::cli_name().to_string()];
     for segment in &args[1..help_index] {
         if selected.find_subcommand(segment).is_none() {
             break;
@@ -265,7 +265,7 @@ fn notification_command() -> Command {
 
 fn gram_command() -> Command {
     Command::new("gram")
-        .about("Message the owner and pick up owner-queued work (Herdr app channel)")
+        .about("Message the owner and pick up owner-queued work (herdrup app channel)")
         .subcommand(
             Command::new("send")
                 .about("Send the owner a push-notified message")
@@ -336,7 +336,7 @@ fn gram_command() -> Command {
 fn guest_command() -> Command {
     let machine = || option("machine", "ALIAS").help("Run on this saved SSH machine");
     Command::new("guest")
-        .about("Share an agent or owner folder with an outside person through HerdrUp")
+        .about("Share an agent or owner folder with an outside person through herdrup")
         .subcommand(
             Command::new("invite")
                 .about("Create a single-use invite for one named, running agent or an owner folder")
@@ -404,7 +404,7 @@ fn owner_access_command() -> Command {
     };
     let ttl = || option("ttl", "SECS").help("Grant lifetime, 3600 to 2592000 (1 hour to 30 days)");
     Command::new("owner-access")
-        .about("Allow your own browsers on this machine through HerdrUp")
+        .about("Allow your own browsers on this machine through herdrup")
         .subcommand(
             Command::new("info").about("Show this machine's relay id, public key and relay link"),
         )
@@ -944,17 +944,18 @@ mod tests {
 
     #[test]
     fn agent_resources_appear_on_command_groups_but_not_leaf_commands() {
+        let footer = super::super::agent_help_footer();
         for group in ["agent", "pane", "workspace", "terminal"] {
             let help = long_help(&[group]);
             assert!(
-                help.contains(super::super::AGENT_HELP_FOOTER),
+                help.contains(&footer),
                 "herdr {group} is missing agent resources: {help}"
             );
         }
 
         let leaf = long_help(&["agent", "wait"]);
         assert!(
-            !leaf.contains(super::super::AGENT_HELP_FOOTER),
+            !leaf.contains(&footer),
             "leaf help should stay focused: {leaf}"
         );
     }

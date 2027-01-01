@@ -1049,7 +1049,11 @@ pub(crate) fn lan_pairing_help() -> &'static str {
 }
 
 pub(crate) fn ssh_pairing_setup_hint() -> &'static str {
-    "Start the SSH server (sshd), then run `herdr pair` again."
+    if crate::brand::cli_name() == crate::brand::PRODUCT_NAME {
+        "Start the SSH server (sshd), then run `herdrup pair` again."
+    } else {
+        "Start the SSH server (sshd), then run `herdr pair` again."
+    }
 }
 
 pub fn read_clipboard_image() -> Option<ClipboardImage> {
@@ -1180,7 +1184,10 @@ fn show_desktop_notification_with_command(
     }
 
     let mut cmd = command("notify-send");
-    cmd.arg("--app-name").arg("Herdr").arg("--").arg(title);
+    cmd.arg("--app-name")
+        .arg(crate::brand::PRODUCT_NAME)
+        .arg("--")
+        .arg(title);
     if let Some(body) = body.filter(|body| !body.is_empty()) {
         cmd.arg(body);
     }
@@ -2397,7 +2404,7 @@ mod tests {
         assert!(shown);
         let args = std::fs::read_to_string(&path).expect("args file");
         let _ = std::fs::remove_file(&path);
-        assert_eq!(args, "--app-name\nHerdr\n--\n-danger\nbody\n");
+        assert_eq!(args, "--app-name\nherdrup\n--\n-danger\nbody\n");
     }
 
     #[test]
