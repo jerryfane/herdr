@@ -126,6 +126,45 @@ class PreviewNotesTests(unittest.TestCase):
                         with self.assertRaisesRegex(ValueError, f"{target} requires a positive byte size"):
                             preview.build_manifest(**manifest_kwargs(output, sizes=sizes))
 
+    def test_companions_follow_the_pin_and_are_absent_without_one(self):
+        pinned = {
+            target: {"sha256": "ab" * 32, "size": 4096} for target in preview.GITMOOT_ASSET_NAMES
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "preview.json"
+
+            def companions(pins):
+                manifest = json.loads(
+                    preview.build_manifest(**manifest_kwargs(output, companion_pins=pins))
+                )
+                return manifest.get("companions")
+
+            self.assertIsNone(companions(None))
+            self.assertIsNone(companions({}))
+            gitmoot = companions({"gitmoot": {"version": "v1.2.3", "assets": pinned}})["gitmoot"]
+            self.assertEqual(gitmoot["version"], "v1.2.3")
+            self.assertEqual(
+                gitmoot["assets"]["macos-aarch64"],
+                {
+                    "url": "https://github.com/gitmoot/gitmoot/releases/download/v1.2.3/gitmoot_darwin_arm64",
+                    "sha256": "ab" * 32,
+                    "size": 4096,
+                },
+            )
+
+            incomplete = {**pinned, "linux-aarch64": {"size": 4096}}
+            for pin in (
+                {"version": "latest", "assets": pinned},
+                {"version": "v1.2.3", "assets": incomplete},
+                {"version": "v1.2.3"},
+            ):
+                with self.subTest(pin=pin), self.assertRaises(ValueError):
+                    companions({"gitmoot": pin})
+
+    def test_committed_companions_file_can_be_published(self):
+        pins = json.loads((Path(preview.__file__).parents[1] / "distribution/companions.json").read_text())
+        preview.companions_part(pins)
+
     def test_build_manifest_requires_commit_time(self):
         with tempfile.TemporaryDirectory() as tmp:
             for bad in (0, -5, "1780369200", None):

@@ -4,7 +4,8 @@
 //! publishes no stable release stream, so the stable channel refuses instead of
 //! falling back to upstream's herdr.dev manifest.
 //! Manual `herdr update` downloads and installs the binary.
-//! Background checks only surface availability and release notes.
+//! Background checks surface availability and release notes, and add what
+//! belongs beside the running build (`companion`).
 //! Uses `curl` as a subprocess for HTTP — no additional Rust HTTP dependencies.
 //! JSON parsing uses serde_json (already in deps for persistence).
 
@@ -26,6 +27,8 @@ use serde::{Deserialize, Deserializer};
 
 #[cfg(unix)]
 pub(crate) mod apply;
+#[cfg(unix)]
+mod companion;
 #[cfg(unix)]
 pub(crate) mod guard;
 mod keys;
@@ -241,6 +244,10 @@ struct PreviewManifest {
     endpoint_generation: Option<u32>,
     notes: String,
     assets: BTreeMap<String, AssetRef>,
+    /// Read only by `companion`, so a mistake in it never blocks herdr's update.
+    #[cfg(unix)]
+    #[serde(default)]
+    companions: serde_json::Value,
 }
 
 // ---------------------------------------------------------------------------
@@ -265,6 +272,18 @@ struct ReleaseInfo {
     #[cfg(windows)]
     package_format: String,
     notes_body: String,
+    #[cfg(unix)]
+    companions: serde_json::Value,
+}
+
+/// How this build relates to the one the manifest publishes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Standing {
+    /// The manifest's build is a different, newer commit.
+    UpdateAvailable,
+    /// This is the manifest's build.
+    Current,
+    Other,
 }
 
 impl ReleaseInfo {
@@ -350,12 +369,13 @@ fn release_info_from_preview_manifest(
         #[cfg(windows)]
         package_format: asset.package_format,
         notes_body,
+        #[cfg(unix)]
+        companions: manifest.companions.clone(),
     })
 }
 
-/// Check this fork's signed manifest for the configured channel. Returns the
-/// release only when it is a different, newer commit than this build.
-fn check_latest() -> Result<Option<ReleaseInfo>, String> {
+/// Check this fork's signed manifest for the configured channel.
+fn check_latest() -> Result<(ReleaseInfo, Standing), String> {
     let url = update_manifest_url(UpdateChannel::configured())?;
     let manifest = verify::fetch_signed_manifest(url).map_err(|err| err.to_string())?;
     let release = release_info_from_preview_manifest(&manifest).map_err(|err| err.to_string())?;
@@ -367,7 +387,14 @@ fn check_latest() -> Result<Option<ReleaseInfo>, String> {
             release.label()
         ));
     }
-    Ok(running.is_older_than(&manifest).then_some(release))
+    let standing = if running.is_older_than(&manifest) {
+        Standing::UpdateAvailable
+    } else if running.is_build(&manifest) {
+        Standing::Current
+    } else {
+        Standing::Other
+    };
+    Ok((release, standing))
 }
 
 // ---------------------------------------------------------------------------
@@ -454,7 +481,8 @@ impl Drop for DownloadedUpdate {
 /// Download a release to a prepared executable temp file without touching the running server.
 #[cfg(not(windows))]
 fn download_update(release: &ReleaseInfo) -> Result<DownloadedUpdate, String> {
-    let current_exe = env::current_exe().map_err(|e| format!("can't find current binary: {e}"))?;
+    let current_exe =
+        state::current_exe().map_err(|e| format!("can't find current binary: {e}"))?;
 
     let parent = current_exe.parent().ok_or("can't find binary directory")?;
 
@@ -1893,13 +1921,13 @@ pub fn self_update(options: SelfUpdateOptions) -> Result<Version, String> {
 
     let current = Version::current();
 
-    let release = match check_latest()? {
-        Some(r) => r,
-        None => {
-            eprintln!("already up to date ({})", crate::build_info::version());
-            return Ok(current);
-        }
-    };
+    let (release, standing) = check_latest()?;
+    if standing != Standing::UpdateAvailable {
+        eprintln!("already up to date ({})", crate::build_info::version());
+        #[cfg(unix)]
+        complete_current_install(&release, standing, |line| eprintln!("{line}"));
+        return Ok(current);
+    }
 
     if let Some(commit) = &release.commit {
         tracing::info!(commit = %commit, build_id = ?release.build_id, "selected preview update build");
@@ -1961,6 +1989,10 @@ pub fn self_update(options: SelfUpdateOptions) -> Result<Version, String> {
             server_update_decisions,
         )?;
         print_outdated_integration_notice_with_updated_binary(&updated_exe);
+        #[cfg(unix)]
+        companion::complete(&release.companions, &updated_exe, |line| {
+            eprintln!("{line}")
+        });
 
         print_running_session_update_outcomes(&server_update_outcomes, &release);
         print_saved_machine_update_notice();
@@ -2084,7 +2116,22 @@ fn print_outdated_integration_notice_with_updated_binary(updated_exe: &Path) {
     }
 }
 
-/// Background update check: only surface availability and release notes.
+/// When the published build is the one that runs, add what it comes with. An
+/// older build's updater may not have known about it, or a download failed.
+#[cfg(unix)]
+fn complete_current_install(release: &ReleaseInfo, standing: Standing, say: impl FnMut(String)) {
+    // An update in progress does this itself once it has succeeded.
+    if standing != Standing::Current || state::UpdateDirs::current().load_settled().1 {
+        return;
+    }
+    match state::install_path() {
+        Ok(herdr) => companion::complete(&release.companions, &herdr, say),
+        Err(err) => tracing::warn!(%err, "can't find the installed herdr"),
+    }
+}
+
+/// Background update check: surface availability and release notes, and add
+/// what belongs beside the running build. It never installs a newer herdr.
 /// Runs in a background thread at startup.
 pub fn auto_update(events: crate::events::AppEventSender) {
     crate::logging::update_check_started();
@@ -2117,8 +2164,12 @@ pub fn auto_update(events: crate::events::AppEventSender) {
     }
 
     let release = match check_latest() {
-        Ok(Some(r)) => r,
-        Ok(None) => return,
+        Ok((release, Standing::UpdateAvailable)) => release,
+        Ok(_latest) => {
+            #[cfg(unix)]
+            complete_current_install(&_latest.0, _latest.1, |line| tracing::info!("{line}"));
+            return;
+        }
         Err(err) => {
             crate::logging::update_check_failed(&err);
             return;
@@ -2361,6 +2412,7 @@ mod tests {
             sha256: "0".repeat(64),
             size: 1,
             notes_body: "### Changed\n- One".to_string(),
+            companions: serde_json::Value::Null,
         }
     }
 
@@ -3052,6 +3104,7 @@ mod tests {
             sha256: "0".repeat(64),
             size: 1,
             notes_body: "### Changed\n- One".to_string(),
+            companions: serde_json::Value::Null,
         };
         let plan = RunningServerUpdatePlan {
             target: RunningUpdateTarget {
@@ -3299,6 +3352,7 @@ mod tests {
             sha256: "0".repeat(64),
             size: 1,
             notes_body: "### Changed\n- One".to_string(),
+            companions: serde_json::Value::Null,
         };
 
         let result = live_handoff_server_via_api_for_release_at(

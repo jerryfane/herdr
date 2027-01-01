@@ -409,13 +409,26 @@ fn is_running_build(
 /// from `updates/<build_id>/herdr`, so its own path is not the install; the
 /// attempt that started it recorded the real one.
 pub(crate) fn install_path() -> io::Result<PathBuf> {
-    install_path_for(std::env::current_exe()?, &UpdateDirs::current())
+    install_path_for(current_exe()?, &UpdateDirs::current())
 }
 
 /// This process's executable path. Linux reports a running binary whose
 /// file was replaced on disk as `<path> (deleted)`; the path is `<path>`.
+/// macOS reports the name it was started by, which may be the `herdrup` link.
 pub(crate) fn current_exe() -> io::Result<PathBuf> {
-    std::env::current_exe().map(without_deleted_suffix)
+    std::env::current_exe()
+        .map(without_deleted_suffix)
+        .map(without_link)
+}
+
+/// The binary behind a link, so that an update replaces the binary and not the
+/// link to it.
+fn without_link(exe: PathBuf) -> PathBuf {
+    if exe.is_symlink() {
+        exe.canonicalize().unwrap_or(exe)
+    } else {
+        exe
+    }
 }
 
 fn without_deleted_suffix(exe: PathBuf) -> PathBuf {
@@ -840,6 +853,19 @@ mod tests {
         let _holder = dirs.acquire_lock().unwrap().unwrap();
         let stray = std::fs::File::open(dirs.lock_file()).unwrap();
         assert!(AttemptLock::inherited(&dirs, stray.into_raw_fd()).is_err());
+        let _ = std::fs::remove_dir_all(dirs.root().parent().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_update_started_through_the_herdrup_link_replaces_the_binary() {
+        let dirs = temp_dirs("link");
+        let bin = dirs.root().parent().unwrap().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("herdr"), b"herdr").unwrap();
+        std::os::unix::fs::symlink("herdr", bin.join("herdrup")).unwrap();
+        let bin = bin.canonicalize().unwrap();
+        assert_eq!(without_link(bin.join("herdrup")), bin.join("herdr"));
         let _ = std::fs::remove_dir_all(dirs.root().parent().unwrap());
     }
 

@@ -17,11 +17,17 @@ BUILD_ID = "2026-08-29-32b2b45b14c7"
 TAG = f"preview-{BUILD_ID}"
 MANIFEST_URL = "https://example.test/preview.json"
 RELEASE_ROOT = "https://github.com/jerryfane/herdr/releases/download"
+GITMOOT_VERSION = "v1.2.3"
+GITMOOT_URL = (
+    f"https://github.com/gitmoot/gitmoot/releases/download/{GITMOOT_VERSION}/gitmoot_linux_amd64"
+)
+GITMOOT_CONTENT = "new-gitmoot\n"
 REQUIRED_COMMANDS = (
     "awk",
     "chmod",
     "cp",
     "id",
+    "ln",
     "mkdir",
     "mktemp",
     "mv",
@@ -85,6 +91,9 @@ if [ "$url" = "$FAKE_MANIFEST_URL" ]; then
 elif [ "$url" = "$FAKE_ASSET_URL" ]; then
     [ "${FAKE_DOWNLOAD_FAIL:-0}" != 1 ] || exit 22
     printf '%s' "$FAKE_BINARY_CONTENT" > "$output"
+elif [ "$url" = "$FAKE_GITMOOT_URL" ]; then
+    [ -n "${FAKE_GITMOOT_CONTENT:-}" ] || exit 22
+    printf '%s' "$FAKE_GITMOOT_CONTENT" > "$output"
 else
     exit 23
 fi
@@ -106,6 +115,7 @@ fi
         sha256: str | None = None,
         build_id: str = BUILD_ID,
         tag: str = TAG,
+        companions: dict | None = None,
     ) -> None:
         asset_url = url or self._asset_url(target)
         digest = sha256 or hashlib.sha256(self.binary_content).hexdigest()
@@ -144,6 +154,8 @@ fi
                 },
             },
         }
+        if companions is not None:
+            data["companions"] = companions
         self.manifest.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 
     def _write_executable(self, name: str, content: str) -> None:
@@ -166,6 +178,8 @@ fi
             "PATH": os.pathsep.join(path_parts),
             "FAKE_ASSET_URL": self._asset_url(),
             "FAKE_BINARY_CONTENT": self.binary_content.decode("utf-8"),
+            "FAKE_GITMOOT_CONTENT": GITMOOT_CONTENT,
+            "FAKE_GITMOOT_URL": GITMOOT_URL,
             "FAKE_LOG": str(self.log),
             "FAKE_MANIFEST_PATH": str(self.manifest),
             "FAKE_MANIFEST_URL": MANIFEST_URL,
@@ -439,6 +453,131 @@ esac
 
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(self._installed_binary().is_file())
+
+    def _publish_gitmoot(self) -> None:
+        self._write_manifest(
+            companions={
+                "gitmoot": {
+                    "version": GITMOOT_VERSION,
+                    "assets": {
+                        "linux-x86_64": {
+                            "url": GITMOOT_URL,
+                            "sha256": hashlib.sha256(GITMOOT_CONTENT.encode()).hexdigest(),
+                            "size": len(GITMOOT_CONTENT),
+                        }
+                    },
+                }
+            }
+        )
+
+    def _gitmoot(self) -> Path:
+        return self.install_dir / "gitmoot"
+
+    def _marker(self) -> Path:
+        return self.home / ".local" / "state" / "herdr" / "gitmoot.sha256"
+
+    def _install_old_gitmoot_of_ours(self) -> None:
+        self.install_dir.mkdir(parents=True)
+        self._gitmoot().write_text("old-gitmoot\n", encoding="utf-8")
+        self._marker().parent.mkdir(parents=True)
+        digest = hashlib.sha256(b"old-gitmoot\n").hexdigest()
+        self._marker().write_text(f"{digest}\n", encoding="utf-8")
+
+    def _assert_herdr_installed(self, result: subprocess.CompletedProcess[str]) -> None:
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self._installed_binary().read_bytes(), self.binary_content)
+        self.assertEqual(
+            sorted(path.name for path in self.install_dir.glob(".*")), [], "left a temporary file"
+        )
+
+    def test_manifest_without_companions_installs_herdr_alone(self) -> None:
+        result = self._run()
+
+        self._assert_herdr_installed(result)
+        self.assertFalse(self._gitmoot().exists())
+        self.assertFalse(self._marker().exists())
+        self.assertEqual(result.stderr, "")
+        self.assertNotIn("itmoot", result.stdout)
+
+    def test_gitmoot_is_installed_beside_herdr(self) -> None:
+        self._publish_gitmoot()
+
+        result = self._run()
+
+        self._assert_herdr_installed(result)
+        self.assertEqual(self._gitmoot().read_text(encoding="utf-8"), GITMOOT_CONTENT)
+        self.assertEqual(self._gitmoot().stat().st_mode & 0o777, 0o755)
+        self.assertEqual(
+            self._marker().read_text(encoding="utf-8").split(),
+            [hashlib.sha256(GITMOOT_CONTENT.encode()).hexdigest()],
+        )
+
+        # Again: the same version is not downloaded twice.
+        self.log.unlink()
+        self._assert_herdr_installed(self._run(include_install_dir_on_path=True))
+        self.assertNotIn(GITMOOT_URL, self._command_log())
+
+    def test_own_gitmoot_on_path_is_used_and_not_shadowed(self) -> None:
+        self._publish_gitmoot()
+        self._write_executable("gitmoot", "#!/bin/sh\n")
+
+        result = self._run()
+
+        self._assert_herdr_installed(result)
+        self.assertFalse(self._gitmoot().exists())
+        self.assertIn(f"Using your own Gitmoot at {self.fake_bin / 'gitmoot'}", result.stdout)
+        self.assertNotIn(GITMOOT_URL, self._command_log())
+
+    def test_own_gitmoot_in_the_install_folder_is_untouched(self) -> None:
+        self._publish_gitmoot()
+        self.install_dir.mkdir(parents=True)
+        self._gitmoot().write_text("my-gitmoot\n", encoding="utf-8")
+
+        self._assert_herdr_installed(self._run())
+        self.assertEqual(self._gitmoot().read_text(encoding="utf-8"), "my-gitmoot\n")
+
+    def test_our_old_gitmoot_is_replaced(self) -> None:
+        self._publish_gitmoot()
+        self._install_old_gitmoot_of_ours()
+
+        self._assert_herdr_installed(self._run(include_install_dir_on_path=True))
+        self.assertEqual(self._gitmoot().read_text(encoding="utf-8"), GITMOOT_CONTENT)
+        self.assertEqual(
+            self._marker().read_text(encoding="utf-8").split(),
+            [hashlib.sha256(GITMOOT_CONTENT.encode()).hexdigest()],
+        )
+
+    def test_our_gitmoot_changed_by_the_user_is_untouched(self) -> None:
+        self._publish_gitmoot()
+        self._install_old_gitmoot_of_ours()
+        self._gitmoot().write_text("my-build\n", encoding="utf-8")
+
+        self._assert_herdr_installed(self._run())
+        self.assertEqual(self._gitmoot().read_text(encoding="utf-8"), "my-build\n")
+
+    def test_failed_gitmoot_download_leaves_herdr_installed(self) -> None:
+        self._publish_gitmoot()
+        for served, reason in (("tampered\n", "checksum did not match"), ("", "could not download")):
+            with self.subTest(served=served):
+                result = self._run(FAKE_GITMOOT_CONTENT=served)
+
+                self._assert_herdr_installed(result)
+                self.assertFalse(self._gitmoot().exists())
+                self.assertFalse(self._marker().exists())
+                self.assertEqual(len(result.stderr.splitlines()), 1, result.stderr)
+                self.assertIn("Gitmoot was not installed", result.stderr)
+                self.assertIn(reason, result.stderr)
+
+    def test_herdrup_is_a_second_name_for_herdr(self) -> None:
+        self._assert_herdr_installed(self._run())
+        link = self.install_dir / "herdrup"
+        self.assertEqual(os.readlink(link), "herdr")
+
+        link.unlink()
+        link.write_text("something else\n", encoding="utf-8")
+        self._assert_herdr_installed(self._run())
+        self.assertFalse(link.is_symlink())
+        self.assertEqual(link.read_text(encoding="utf-8"), "something else\n")
 
 
 if __name__ == "__main__":
