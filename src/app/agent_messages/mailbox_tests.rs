@@ -351,6 +351,33 @@ async fn a_restarted_omp_keeps_its_seat_while_it_has_not_told_its_conversation()
 }
 
 #[tokio::test]
+async fn an_agent_without_a_name_is_addressed_by_its_folder_whatever_its_title_says() {
+    let mut herdr = Herdr::with_agents(1);
+    let id = herdr.id(0);
+    let mut addressed = |title: &str, cwd: &str| {
+        let terminal = herdr.terminal(&id);
+        terminal.clear_agent_name();
+        terminal.cwd = cwd.into();
+        terminal.set_terminal_title(Some(title.to_owned()));
+        herdr.changed();
+        let list = herdr.app.mailboxes().0;
+        (list[0].name.clone(), list[0].pane.clone())
+    };
+
+    for title in ["π > proj", "π ⠸ proj", "π ⢰ proj", "@mention", "✳ Fix it"] {
+        assert_eq!(addressed(title, "/work/proj").0, "proj", "{title}");
+    }
+    // Gitmoot refuses the whole list for a name like these.
+    assert_eq!(addressed("", "/work/@team").0, "team");
+    assert_eq!(addressed("", "/work/ two words ").0, "two words");
+    assert_eq!(addressed("", "/work/a\nb").0, "ab");
+    for nameless in ["/", "/work/@"] {
+        let (name, pane) = addressed("π > proj", nameless);
+        assert_eq!(name, pane, "{nameless}");
+    }
+}
+
+#[tokio::test]
 async fn many_changes_at_once_become_one_list_and_no_change_none() {
     let mut herdr = Herdr::with_agents(15);
     herdr.changed();

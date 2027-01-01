@@ -107,7 +107,7 @@ fn conversation_name(value: &str) -> String {
 
 impl App {
     /// The `(id, session)` that name the agent of `terminal_id` to gitmoot, in
-    /// the list it gets, in the API and for `herdr agent deliver --expect`.
+    /// the list it gets and in the API.
     /// `id` stays for the agent's life; `session` changes when another program
     /// or a new conversation takes its place. Neither contains a slash.
     pub(crate) fn mailbox_identity(&self, terminal_id: &str) -> (String, String) {
@@ -196,7 +196,7 @@ impl App {
                 id: agent.terminal_id.clone(),
                 session: now.session.to_string(),
                 state: self.presence(&agent),
-                name: shown_name(&agent, &now.kind),
+                name: address_name(&agent),
                 kind: agent.agent.unwrap_or_else(|| now.kind.clone()),
                 pane: agent.pane_id,
                 owner_ms: now.owner_ms,
@@ -221,18 +221,26 @@ impl App {
     }
 }
 
-/// The name the apps show: the agent's own, else its title, else its pane.
-fn shown_name(agent: &AgentInfo, kind: &str) -> String {
-    [
-        agent.name.as_deref(),
-        agent.terminal_title_stripped.as_deref(),
-        Some(agent.pane_id.as_str()),
-    ]
-    .into_iter()
-    .flatten()
-    .find(|name| !name.is_empty())
-    .unwrap_or(kind)
-    .to_owned()
+/// The address gitmoot is asked for: the agent's own name, else its folder,
+/// else its pane. Never its title, which changes while it works: the address it
+/// leaves goes to another agent. Gitmoot refuses the whole list for one name
+/// with a control character, a space at an end or an `@` in front.
+fn address_name(agent: &AgentInfo) -> String {
+    let folder = agent
+        .cwd
+        .as_deref()
+        .and_then(|cwd| cwd.rsplit(['/', '\\']).find(|part| !part.is_empty()));
+    [agent.name.as_deref(), folder]
+        .into_iter()
+        .flatten()
+        .map(|name| {
+            let name: String = name.chars().filter(|c| !c.is_control()).collect();
+            name.trim_start_matches(|c: char| c == '@' || c.is_whitespace())
+                .trim_end()
+                .to_owned()
+        })
+        .find(|name| !name.is_empty())
+        .unwrap_or_else(|| agent.pane_id.clone())
 }
 
 /// omp's normal input line: its status line, then the rounded corner the draft
