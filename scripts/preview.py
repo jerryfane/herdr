@@ -36,6 +36,8 @@ GITMOOT_ASSET_NAMES = {
     "macos-aarch64": "gitmoot_darwin_arm64",
 }
 GITMOOT_VERSION_PATTERN = re.compile(r"v[0-9][A-Za-z0-9._-]*")
+# What omp's installer takes as --ref for a binary install.
+OMP_VERSION_PATTERN = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?")
 
 MANIFEST_SCHEMA_VERSION = 2
 SHA256_PATTERN = re.compile(r"[0-9a-fA-F]{64}")
@@ -160,13 +162,19 @@ def asset_objects(
 def companions_part(pins: dict[str, Any] | None) -> dict[str, Any]:
     """The manifest's `companions`, from distribution/companions.json.
 
-    The pin is {"gitmoot": {"version": "v1.2.3", "assets": {target: {"sha256", "size"}}}}
-    with every target of GITMOOT_ASSET_NAMES. Without it the result is empty.
+    The pins are {"gitmoot": {"version": "v1.2.3", "assets": {target: {"sha256", "size"}}}}
+    with every target of GITMOOT_ASSET_NAMES, and {"omp": {"version": "v1.2.3"}}, whose
+    installer checks its own signed release. Each is optional.
     """
     pins = pins or {}
     companions = {}
     if "gitmoot" in pins:
         companions["gitmoot"] = gitmoot_part(pins["gitmoot"])
+    if "omp" in pins:
+        version = pins["omp"].get("version")
+        if not isinstance(version, str) or not OMP_VERSION_PATTERN.fullmatch(version):
+            raise ValueError("the omp pin needs a release tag such as v1.2.3 as version")
+        companions["omp"] = {"version": version}
     return companions
 
 
@@ -445,7 +453,7 @@ def main(argv: list[str] | None = None) -> int:
     manifest.add_argument(
         "--companions",
         default="distribution/companions.json",
-        help="JSON pin of the Gitmoot release this build was tested with (may be missing)",
+        help="JSON pins of the Gitmoot and omp releases this build was tested with (may be missing)",
     )
     manifest.add_argument("--retain", type=int, default=30)
     manifest.set_defaults(func=cmd_manifest)

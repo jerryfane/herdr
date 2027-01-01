@@ -22,6 +22,8 @@ GITMOOT_URL = (
     f"https://github.com/gitmoot/gitmoot/releases/download/{GITMOOT_VERSION}/gitmoot_linux_amd64"
 )
 GITMOOT_CONTENT = "new-gitmoot\n"
+OMP_VERSION = "v19.9.1"
+OMP_INSTALLER_URL = "https://omp.sh/install"
 REQUIRED_COMMANDS = (
     "awk",
     "chmod",
@@ -32,6 +34,7 @@ REQUIRED_COMMANDS = (
     "mktemp",
     "mv",
     "rm",
+    "sh",
     "sha256sum",
     "stat",
 )
@@ -94,6 +97,8 @@ elif [ "$url" = "$FAKE_ASSET_URL" ]; then
 elif [ "$url" = "$FAKE_GITMOOT_URL" ]; then
     [ -n "${FAKE_GITMOOT_CONTENT:-}" ] || exit 22
     printf '%s' "$FAKE_GITMOOT_CONTENT" > "$output"
+elif [ "$url" = "https://omp.sh/install" ]; then
+    printf '%s' "$FAKE_OMP_INSTALLER" > "$output"
 else
     exit 23
 fi
@@ -181,6 +186,11 @@ fi
             "FAKE_GITMOOT_CONTENT": GITMOOT_CONTENT,
             "FAKE_GITMOOT_URL": GITMOOT_URL,
             "FAKE_LOG": str(self.log),
+            # Like omp's own installer: it takes the version and the folder.
+            "FAKE_OMP_INSTALLER": (
+                'printf "omp-installer:%s\\n" "$*" >> "$FAKE_LOG"\n'
+                'printf "new-omp\\n" > "$PI_INSTALL_DIR/omp"\n'
+            ),
             "FAKE_MANIFEST_PATH": str(self.manifest),
             "FAKE_MANIFEST_URL": MANIFEST_URL,
             "HERDR_BIN_DIR": str(self.install_dir),
@@ -578,6 +588,90 @@ esac
         self._assert_herdr_installed(self._run())
         self.assertFalse(link.is_symlink())
         self.assertEqual(link.read_text(encoding="utf-8"), "something else\n")
+
+    def _publish_omp(self) -> None:
+        # The installed herdr and Gitmoot are scripts that log how they are run.
+        self.binary_content = b'#!/bin/sh\nprintf "herdr:%s:%s\\n" "$PI_CODING_AGENT_DIR" "$*" >> "$FAKE_LOG"\n'
+        self._write_executable(
+            "gitmoot",
+            '#!/bin/sh\nprintf "gitmoot:%s:%s\\n" "$PI_CODING_AGENT_DIR" "$*" >> "$FAKE_LOG"\n',
+        )
+        self._write_manifest(companions={"omp": {"version": OMP_VERSION}})
+
+    def _assert_omp_connected(self) -> None:
+        agent_dir = self.home / ".omp" / "agent"
+        self.assertTrue(agent_dir.is_dir(), "herdr refuses to connect omp without its folder")
+        # The variable would name Pi's folder too, which herdr refuses.
+        self.assertIn("herdr::integration install omp", self._command_log())
+        self.assertIn(f"gitmoot:{agent_dir}:plugin install omp", self._command_log())
+
+    def test_omp_is_installed_in_the_pinned_version_and_connected(self) -> None:
+        self._publish_omp()
+
+        result = self._run()
+
+        self._assert_herdr_installed(result)
+        self.assertEqual((self.install_dir / "omp").read_text(encoding="utf-8"), "new-omp\n")
+        self.assertIn(f"omp-installer:--binary --ref {OMP_VERSION}\n", self._command_log())
+        self.assertIn("about 390 MB", result.stdout)
+        self._assert_omp_connected()
+
+    def test_existing_omp_is_connected_but_never_replaced(self) -> None:
+        self._publish_omp()
+        for place in (self.fake_bin, self.install_dir, self.home / ".bun" / "bin"):
+            with self.subTest(place=place):
+                self.log.unlink(missing_ok=True)
+                place.mkdir(parents=True, exist_ok=True)
+                own = place / "omp"
+                own.write_text("my-omp\n", encoding="utf-8")
+                own.chmod(0o755)
+
+                self._assert_herdr_installed(self._run())
+
+                self.assertEqual(own.read_text(encoding="utf-8"), "my-omp\n")
+                self.assertNotIn(OMP_INSTALLER_URL, self._command_log())
+                self._assert_omp_connected()
+                own.unlink()
+                self.assertFalse((self.install_dir / "omp").exists())
+
+    def test_failed_omp_installer_leaves_herdr_installed(self) -> None:
+        self._publish_omp()
+
+        # It fails after the move, as on a system that lacks a library.
+        result = self._run(
+            FAKE_OMP_INSTALLER='echo broken > "$PI_INSTALL_DIR/omp"\necho "cannot start"\nexit 1\n'
+        )
+
+        self._assert_herdr_installed(result)
+        self.assertEqual(result.stderr, "NOTE: omp was not installed: cannot start\n")
+        self.assertFalse((self.install_dir / "omp").exists())
+        self.assertNotIn("integration install", self._command_log())
+
+    def test_omp_can_be_left_out(self) -> None:
+        self._publish_omp()
+
+        self._assert_herdr_installed(self._run(HERDRUP_NO_OMP="1"))
+        self.assertFalse((self.install_dir / "omp").exists())
+        self.assertNotIn(OMP_INSTALLER_URL, self._command_log())
+        self.assertFalse((self.home / ".omp").exists())
+
+    def test_own_omp_extensions_are_kept(self) -> None:
+        self._publish_omp()
+        extensions = self.home / ".omp" / "agent" / "extensions"
+        extensions.mkdir(parents=True)
+        (extensions / "herdr-omp-agent-state.ts").write_text("// mine\n", encoding="utf-8")
+        (extensions / "00-gitmoot-inbox.ts").symlink_to(self.root / "elsewhere.ts")
+
+        self._assert_herdr_installed(self._run())
+        self.assertNotIn("integration install", self._command_log())
+        self.assertNotIn("plugin install", self._command_log())
+
+        # An earlier add-on of ours is brought up to date.
+        (extensions / "herdr-omp-agent-state.ts").write_text(
+            "// HERDR_INTEGRATION_ID=omp\n", encoding="utf-8"
+        )
+        self._assert_herdr_installed(self._run())
+        self.assertIn("integration install omp", self._command_log())
 
 
 if __name__ == "__main__":

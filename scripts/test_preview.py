@@ -161,6 +161,12 @@ class PreviewNotesTests(unittest.TestCase):
                 with self.subTest(pin=pin), self.assertRaises(ValueError):
                     companions({"gitmoot": pin})
 
+            self.assertEqual(
+                companions({"omp": {"version": "v19.9.1"}}), {"omp": {"version": "v19.9.1"}}
+            )
+            with self.assertRaises(ValueError):
+                companions({"omp": {"version": "main"}})
+
     def test_committed_companions_file_can_be_published(self):
         pins = json.loads((Path(preview.__file__).parents[1] / "distribution/companions.json").read_text())
         preview.companions_part(pins)

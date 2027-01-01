@@ -6,6 +6,8 @@
 # latest published preview asset, verifies its SHA-256 digest, and
 # installs it under the invoking user's home directory. When the manifest names
 # a Gitmoot version, that one is installed beside it, unless the user has his own.
+# When it names an omp version and there is no omp yet, omp's own installer
+# brings it (HERDRUP_NO_OMP=1 skips that).
 set -eu
 set -f
 umask 077
@@ -13,6 +15,7 @@ umask 077
 DEFAULT_MANIFEST_URL="https://raw.githubusercontent.com/jerryfane/herdr/master/distribution/preview.json"
 EXPECTED_RELEASE_ROOT="https://github.com/jerryfane/herdr/releases/download"
 GITMOOT_RELEASE_ROOT="https://github.com/gitmoot/gitmoot/releases/download"
+OMP_INSTALLER_URL="https://omp.sh/install"
 
 MANIFEST_URL="${HERDR_MANIFEST_URL:-$DEFAULT_MANIFEST_URL}"
 BIN_DIR_REQUESTED="${HERDR_BIN_DIR:-$HOME/.local/bin}"
@@ -27,6 +30,8 @@ usage() {
     say "replaces the herdr that is already there. It takes no arguments except --help."
     say "It also adds the name herdrup for it and, when the build comes with one, the"
     say "matching Gitmoot. A gitmoot you installed yourself is never replaced."
+    say "If you have no omp (a coding agent), it runs omp's own installer, about 390 MB."
+    say "Set HERDRUP_NO_OMP=1 to leave omp out. An omp you have is never replaced."
     say ""
     say "Set HERDR_BIN_DIR to install into another directory below your home."
 }
@@ -279,6 +284,95 @@ install_gitmoot() {
     [ -z "$old_sha256" ] || printf '%s\n' "$gitmoot_sha256" > "$marker" || :
 }
 
+# The last line a failed command wrote to $1.
+last_line() {
+    awk 'NF { line = $0 } END { print line }' "$1"
+}
+
+# Run in a subshell, like install_gitmoot. Only a first install brings omp: it
+# updates itself, so an omp that is there is never replaced.
+install_omp() {
+    die() { printf 'NOTE: omp was not installed: %s\n' "$*" >&2; exit 1; }
+
+    [ "${HERDRUP_NO_OMP:-}" != 1 ] || return 0
+    companion_metadata omp
+    [ -s "$METADATA_FILE" ] || return 0
+    omp_version=$(manifest_value version) || die "the manifest names no version."
+    case "$omp_version" in
+        *[!A-Za-z0-9.-]*) die "the manifest contains an invalid version." ;;
+        v[0-9]*) ;;
+        *) die "the manifest contains an invalid version." ;;
+    esac
+
+    omp_found=$(command -v omp 2>/dev/null || :)
+    for omp_path in "$BIN_DIR/omp" "$HOME/.bun/bin/omp" "$HOME/.local/bin/omp"; do
+        if [ -L "$omp_path" ] || [ -e "$omp_path" ]; then
+            omp_found=$omp_path
+        fi
+    done
+    if [ -z "$omp_found" ]; then
+        omp_log=$RUN_DIR/omp.log
+        curl -q --proto '=https' --tlsv1.2 -fsSL --retry 3 --connect-timeout 10 --max-time 30 \
+            --max-filesize 1048576 \
+            "$OMP_INSTALLER_URL" -o "$RUN_DIR/omp-install.sh" || die "could not download its installer."
+        say "Installing omp $omp_version, about 390 MB; this can take a few minutes..."
+        # It checks omp's signed release itself and writes only $BIN_DIR/omp.
+        if ! PI_INSTALL_DIR=$BIN_DIR sh "$RUN_DIR/omp-install.sh" --binary --ref "$omp_version" \
+            < /dev/null > "$omp_log" 2>&1; then
+            # Nothing was there before; do not leave an omp that cannot start.
+            rm -f "$BIN_DIR/omp"
+            die "$(last_line "$omp_log")"
+        fi
+        say "Installed $BIN_DIR/omp $omp_version"
+    fi
+    connect_omp
+}
+
+# Give omp the add-ons of herdr and Gitmoot. Both commands write one file of
+# their own in omp's extension folder; running them again changes nothing.
+connect_omp() {
+    die() { printf 'NOTE: omp was not connected: %s\n' "$*" >&2; exit 1; }
+
+    # omp makes its folder only when it first runs.
+    case "${PI_CODING_AGENT_DIR:-}" in
+        "")
+            case "${PI_CONFIG_DIR:-}" in
+                /*) omp_agent_dir=$PI_CONFIG_DIR/agent ;;
+                *) omp_agent_dir=$HOME/${PI_CONFIG_DIR:-.omp}/agent ;;
+            esac
+            ;;
+        "~" | "~/"*) omp_agent_dir=$HOME${PI_CODING_AGENT_DIR#"~"} ;;
+        *) omp_agent_dir=$PI_CODING_AGENT_DIR ;;
+    esac
+    mkdir -p "$omp_agent_dir" || die "could not create $omp_agent_dir."
+
+    add_on herdr-omp-agent-state.ts HERDR_INTEGRATION_ID=omp "$destination" integration install omp
+    gitmoot=$BIN_DIR/gitmoot
+    [ -x "$gitmoot" ] || gitmoot=$(command -v gitmoot 2>/dev/null) || return 0
+    # Gitmoot knows only this variable. herdr must not get it: there it also
+    # names Pi's folder, and herdr refuses one folder for both.
+    PI_CODING_AGENT_DIR=$omp_agent_dir
+    export PI_CODING_AGENT_DIR
+    add_on 00-gitmoot-inbox.ts GITMOOT_OMP_ADDON_VERSION= "$gitmoot" plugin install omp
+}
+
+# add_on FILE MARK COMMAND...: run COMMAND, which writes FILE, unless the user
+# has a FILE of his own there: a link, or one without the add-on's MARK.
+add_on() {
+    add_on_path=$omp_agent_dir/extensions/$1
+    add_on_mark=$2
+    shift 2
+    if [ -L "$add_on_path" ] || [ -e "$add_on_path" ]; then
+        if [ -L "$add_on_path" ] || [ ! -f "$add_on_path" ] || \
+            ! awk -v mark="$add_on_mark" 'index($0, mark) { found = 1 } END { exit !found }' "$add_on_path"; then
+            say "Kept your own $add_on_path."
+            return 0
+        fi
+    fi
+    "$@" < /dev/null > "$RUN_DIR/add-on.log" 2>&1 || \
+        printf 'NOTE: omp was not connected: %s\n' "$(last_line "$RUN_DIR/add-on.log")" >&2
+}
+
 case "$HOME" in
     /*) ;;
     *) die "HOME must be a non-empty absolute path." ;;
@@ -466,6 +560,7 @@ say "Installed $destination from $TAG"
 hash -r 2>/dev/null || :
 link_herdrup
 ( install_gitmoot ) || :
+( install_omp ) || :
 
 resolved_herdr=$(command -v herdr 2>/dev/null || :)
 if [ "$resolved_herdr" != "$destination" ]; then
