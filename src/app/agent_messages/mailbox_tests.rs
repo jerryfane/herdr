@@ -377,6 +377,60 @@ async fn an_agent_without_a_name_is_addressed_by_its_folder_whatever_its_title_s
     }
 }
 
+/// Without a report from the shell, herdr knows only the folder the pane began
+/// in once the agent is gone; the folder it ran in stays its address.
+#[tokio::test]
+async fn an_agent_without_a_name_keeps_its_address_when_it_sleeps_or_closes() {
+    for (ran_in, began_in) in [("/work/proj", "/work"), ("/", "/")] {
+        let mut herdr = Herdr::with_agents(1);
+        let id = herdr.id(0);
+        let terminal = herdr.terminal(&id);
+        terminal.clear_agent_name();
+        terminal.cwd = ran_in.into();
+        herdr.changed();
+        let running = herdr.listed();
+        let address = if ran_in == "/" { &running.pane } else { "proj" };
+        assert_eq!(running.name, address);
+
+        let terminal = herdr.terminal(&id);
+        terminal.cwd = began_in.into();
+        terminal.hibernation = Some(crate::terminal::Hibernation::new(
+            1,
+            None,
+            crate::agent_resume::AgentResumePlan {
+                agent: "claude".into(),
+                argv: vec!["claude".into()],
+                dedupe_key: "test".into(),
+            },
+            crate::terminal::HibernationPhase::Hibernated,
+        ));
+        herdr.changed();
+        assert_eq!(herdr.listed().name, address, "asleep");
+        herdr.terminal(&id).hibernation = None;
+
+        herdr.api("agent.archive", json!({"target": running.pane}));
+        let closed = herdr.listed();
+        assert_eq!(closed.state, Presence::Closed);
+        let address = if ran_in == "/" { &id } else { "proj" };
+        assert_eq!(closed.name, address, "closed");
+    }
+}
+
+#[tokio::test]
+async fn another_conversation_is_addressed_by_the_folder_it_runs_in() {
+    let mut herdr = Herdr::with_agents(1);
+    let id = herdr.id(0);
+    herdr.terminal(&id).clear_agent_name();
+    herdr.terminal(&id).cwd = "/work/proj".into();
+    herdr.changed();
+    assert_eq!(herdr.listed().name, "proj");
+
+    herdr.converse(0, "sess-2");
+    herdr.terminal(&id).cwd = "/work/other".into();
+    herdr.changed();
+    assert_eq!(herdr.listed().name, "other");
+}
+
 #[tokio::test]
 async fn many_changes_at_once_become_one_list_and_no_change_none() {
     let mut herdr = Herdr::with_agents(15);
