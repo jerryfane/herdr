@@ -75,12 +75,10 @@ const BRIDGE_RETRY_MAX: Duration = Duration::from_secs(60);
 /// The part of that pause a request for the peer cannot cut short, so that a
 /// client that keeps asking does not keep the attempts going without a pause.
 const BRIDGE_RETRY_WANTED: Duration = Duration::from_secs(10);
-/// A bridge that worked this long starts the pauses over.
-const BRIDGE_STABLE_PERIOD: Duration = Duration::from_secs(60);
 
 /// Owns the persistent SSH process behind a saved peer's local bridge. A
-/// monitor replaces the process when it reports a terminal failure: the first
-/// time at once, then after a growing pause without a local bridge.
+/// monitor replaces the process when it reports a terminal failure: at once if
+/// its machine had answered, then after a growing pause without a local bridge.
 struct SavedBridgeSupervisor {
     join: Option<JoinHandle<()>>,
     cancellation: Arc<AtomicBool>,
@@ -235,13 +233,19 @@ impl PeerRoute {
         ApiClient::for_target(self.target.clone()).with_peer_channel(self.peer_channel.clone())
     }
 
-    /// A client for a request that is not the poll's or the relay's: it also
-    /// ends a long pause of a bridge whose peer did not answer.
-    pub(crate) fn proxy_client(&self) -> ApiClient {
+    /// Someone asks for this peer: ends a long pause of a bridge whose peer did
+    /// not answer. Called where a request finds its route, before the identity
+    /// check, which a peer that was away since this server started cannot pass.
+    pub(crate) fn want_bridge(&self) {
         if let Some(wanted) = &self.bridge_wanted {
             wanted.store(true, Ordering::Release);
         }
-        ApiClient::for_target(self.target.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_bridge_wanted(mut self, wanted: Arc<AtomicBool>) -> Self {
+        self.bridge_wanted = Some(wanted);
+        self
     }
 
     /// Record the capabilities the peer's latest poll advertised.
@@ -1810,7 +1814,6 @@ fn supervise_saved_peer_bridge(
 ) {
     let mut failure_tracker = crate::api::federation_store::ReachabilityTracker::default();
     let mut failures = 0u32;
-    let mut started_at = Instant::now();
     let mut bridge = Some(initial);
     let mut use_cached_metadata = true;
     while !bridge_stopping(running, stop, cancellation) {
@@ -1831,7 +1834,7 @@ fn supervise_saved_peer_bridge(
             if !use_cached_metadata {
                 active.invalidate_metadata();
             }
-            if started_at.elapsed() >= BRIDGE_STABLE_PERIOD {
+            if active.answered() {
                 failures = 0;
             }
             let retry_in = bridge_retry_delay(failures.saturating_add(1));
@@ -1882,7 +1885,6 @@ fn supervise_saved_peer_bridge(
                         let _ = join.join();
                     }
                     bridge = Some(started);
-                    started_at = Instant::now();
                     use_cached_metadata = true;
                     break;
                 }
@@ -2328,16 +2330,13 @@ mod tests {
         let long = BRIDGE_RETRY_MAX;
         assert!(!bridge_retry_due(long, BRIDGE_RETRY_WANTED, &wanted));
 
-        let mut route = PeerRoute::new(
-            ConnectionTarget::SocketPath("/nonexistent".into()),
-            Arc::new(AtomicU64::new(0)),
-            false,
-        );
         let flag = Arc::new(AtomicBool::new(false));
-        route.bridge_wanted = Some(Arc::clone(&flag));
+        let route =
+            PeerRoute::for_test_unvalidated(ConnectionTarget::SocketPath("/nonexistent".into()))
+                .with_bridge_wanted(Arc::clone(&flag));
         drop(route.client());
         assert!(!flag.load(Ordering::Acquire), "the poll asks for nothing");
-        drop(route.proxy_client());
+        route.want_bridge();
         assert!(!bridge_retry_due(long, Duration::from_secs(1), &flag));
         assert!(bridge_retry_due(long, BRIDGE_RETRY_WANTED, &flag));
         assert!(!bridge_retry_due(long, BRIDGE_RETRY_WANTED, &flag));

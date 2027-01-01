@@ -271,6 +271,7 @@ pub(crate) fn dispatch_internal_agent_prompt(
                     format!("federation peer '{peer_alias}' is not connected"),
                 );
             };
+            route.want_bridge();
             if !route.identity_validated() {
                 return error_response_json(
                     request_id,
@@ -1212,12 +1213,11 @@ fn poll_once_into_cache(
                     route.set_identity_validated(false);
                 }
             }
-            let already_unreachable = tracker.is_unreachable();
-            let reachability = tracker.record_miss();
-            if already_unreachable {
-                debug!(alias = %alias, ?error_class, "federation peer still does not answer");
-            } else {
+            let (reachability, news) = tracker.record_poll_miss(error_class);
+            if news {
                 warn!(alias = %alias, ?error_class, ?reachability, "federation peer poll failed");
+            } else {
+                debug!(alias = %alias, ?error_class, "federation peer poll still fails");
             }
             let mut store = cache
                 .lock()
@@ -2226,6 +2226,7 @@ fn handle_principal_connection_with_input(
             let result = if let Some((alias, rest, peer_target)) =
                 federated_stream_target(&params.pane_id, federation_peers)
             {
+                peer_target.want_bridge();
                 if !peer_target.identity_validated() {
                     let mut stream = stream;
                     write_json_line_allow_disconnect(
@@ -2713,6 +2714,7 @@ fn maybe_route_to_peer(
         (alias.to_string(), rest.to_string())
     };
     let peer_route = peers.get(&alias)?.clone();
+    peer_route.want_bridge();
     if !peer_route.identity_validated() {
         let response = federation_identity_unverified_error(request_id.to_owned(), &alias);
         let result = write_json_line_allow_disconnect(stream, &response);
@@ -3023,7 +3025,7 @@ fn proxy_federated_response(
             )
         })
     } else {
-        let client = route.proxy_client();
+        let client = ApiClient::for_target(route.target().clone());
         let Some(opened) = route.with_current(stamp, || client.open_proxy_request(request)) else {
             return stale_peer_generation_response(request.id.clone(), stamp);
         };
@@ -3161,7 +3163,7 @@ fn proxy_federated_pane_stream_to(
     running: &Arc<AtomicBool>,
 ) -> std::io::Result<()> {
     let stamp = peer_route.stamp();
-    let client = peer_route.proxy_client();
+    let client = ApiClient::for_target(peer_route.target().clone());
     let request = Request {
         id: request_id.clone(),
         method: Method::PaneStream(params),
@@ -10348,12 +10350,14 @@ mod federation_tests {
 
     #[test]
     fn proxy_rejects_an_identity_pinned_route_before_validation() {
+        let wanted = Arc::new(AtomicBool::new(false));
         let registry = HashMap::from([(
             "remote".to_string(),
             PeerRoute::for_test_unvalidated(ConnectionTarget::Tcp {
                 addr: "127.0.0.1:9".parse().unwrap(),
                 token: None,
-            }),
+            })
+            .with_bridge_wanted(Arc::clone(&wanted)),
         )]);
         let mut home = drive_home_routes(registry);
 
@@ -10367,6 +10371,10 @@ mod federation_tests {
         );
         let value: serde_json::Value = serde_json::from_str(&response).unwrap();
         assert_eq!(value["error"]["code"], "federation_identity_unverified");
+        assert!(
+            wanted.load(Ordering::Acquire),
+            "a refused request must still shorten the peer's pause"
+        );
         assert!(
             home.api_rx.try_recv().is_err(),
             "an unvalidated federated target reached the local app"
