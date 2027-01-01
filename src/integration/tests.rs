@@ -6654,8 +6654,10 @@ fn antigravity_cli_v5_install_is_outdated_until_reinstalled() {
     fs::create_dir_all(&hook_dir).unwrap();
     fs::write(
         hook_dir.join(ANTIGRAVITY_CLI_HOOK_INSTALL_NAME),
-        rendered_antigravity_cli_hook_asset()
-            .replace("HERDR_INTEGRATION_VERSION=7", "HERDR_INTEGRATION_VERSION=5"),
+        rendered_antigravity_cli_hook_asset().replace(
+            &format!("HERDR_INTEGRATION_VERSION={ANTIGRAVITY_CLI_INTEGRATION_VERSION}"),
+            "HERDR_INTEGRATION_VERSION=5",
+        ),
     )
     .unwrap();
     std::env::set_var(ANTIGRAVITY_CLI_CONFIG_DIR_ENV_VAR, &agy_dir);
@@ -7067,6 +7069,8 @@ fn claude_codex_and_antigravity_hooks_emit_reply_hint_only_when_hosted_and_enabl
                 .env_remove("HERDR_SOCKET_PATH")
                 .env_remove("HERDR_PANE_ID")
                 .env_remove("HERDR_REPLY_HINT")
+                .env_remove("HERDR_AGENT_MESSAGES")
+                .env_remove("GITMOOT_ORG_ROLE")
                 .env_remove("CURSOR_VERSION")
                 .env_remove("CODEX_THREAD_ID")
                 .env_remove("CLAUDE_CODE_ENTRYPOINT");
@@ -7238,10 +7242,14 @@ fn rendered_ps1_reply_hint_assets_are_pure_ascii() {
             include_str!("assets/antigravity_cli/herdr-agent-state.ps1"),
         ),
     ] {
-        let rendered = reply_hint::render_asset(template, &full);
+        let rendered = render_session_hints(template, &full);
         assert!(
             !rendered.contains(reply_hint::REPLY_HINT_PLACEHOLDER),
             "{name} still has an unrendered placeholder"
+        );
+        assert!(
+            !rendered.contains(agent_messages_hint::AGENT_MESSAGES_HINT_PLACEHOLDER),
+            "{name} still has an unrendered agent messages hint placeholder"
         );
         assert!(
             rendered.is_ascii(),
@@ -7375,6 +7383,8 @@ if mode == "darwin":
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .env_remove("HERDR_REPLY_HINT")
+                .env_remove("HERDR_AGENT_MESSAGES")
+                .env_remove("GITMOOT_ORG_ROLE")
                 .env_remove("CURSOR_VERSION")
                 .env_remove("CODEX_THREAD_ID")
                 .env_remove("CLAUDE_CODE_ENTRYPOINT")
@@ -7643,6 +7653,273 @@ if mode == "darwin":
             );
         }
     }
+
+    let _ = fs::remove_file(&sock_path);
+    let _ = fs::remove_dir_all(base);
+}
+
+#[test]
+fn rendered_agent_messages_hint_assets_embed_single_source_without_placeholder() {
+    let expected = reply_hint::encode_json_ascii(&agent_messages_hint::hint());
+
+    for (name, rendered) in [
+        ("pi", rendered_pi_extension_asset()),
+        ("omp", rendered_omp_extension_asset()),
+        ("claude", rendered_claude_hook_asset()),
+        ("codex", rendered_codex_hook_asset()),
+        ("antigravity_cli", rendered_antigravity_cli_hook_asset()),
+    ] {
+        assert!(
+            !rendered.contains(agent_messages_hint::AGENT_MESSAGES_HINT_PLACEHOLDER),
+            "{name} asset still has an unrendered agent messages hint placeholder"
+        );
+        assert!(
+            rendered.contains(&expected),
+            "{name} asset did not embed the expected single-source agent messages hint"
+        );
+    }
+}
+
+#[test]
+fn apply_pane_base_env_keeps_agent_messages_off_by_default_and_toggle_sets_it() {
+    let _lock = integration_env_lock();
+    assert!(!env::agent_messages_enabled());
+
+    let mut cmd_default = portable_pty::CommandBuilder::new("sh");
+    cmd_default.env(env::HERDR_AGENT_MESSAGES_ENV_VAR, "1");
+    apply_pane_base_env(&mut cmd_default);
+    assert_eq!(cmd_default.get_env(env::HERDR_AGENT_MESSAGES_ENV_VAR), None);
+
+    let mut cmd_enabled = portable_pty::CommandBuilder::new("sh");
+    env::apply_pane_agent_messages_env(&mut cmd_enabled, true);
+    assert_eq!(
+        cmd_enabled.get_env(env::HERDR_AGENT_MESSAGES_ENV_VAR),
+        Some(std::ffi::OsStr::new("1"))
+    );
+
+    env::apply_pane_agent_messages_env(&mut cmd_enabled, false);
+    assert_eq!(cmd_enabled.get_env(env::HERDR_AGENT_MESSAGES_ENV_VAR), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn claude_codex_and_antigravity_hooks_emit_agent_messages_hint_when_enabled_and_not_seat() {
+    use std::io::Write;
+    use std::os::unix::net::UnixListener;
+    use std::process::{Command, Stdio};
+
+    let _lock = integration_env_lock();
+    let base = unique_base();
+    fs::create_dir_all(&base).unwrap();
+    let sock_path = PathBuf::from(format!("/tmp/herdr-msg-hint-{}.sock", std::process::id()));
+    let _ = fs::remove_file(&sock_path);
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    listener.set_nonblocking(true).unwrap();
+
+    let write_hook = |name: &str, body: String| -> PathBuf {
+        let path = base.join(name);
+        fs::write(&path, body).unwrap();
+        make_executable(&path).unwrap();
+        path
+    };
+
+    let claude_hook = write_hook("claude.sh", rendered_claude_hook_asset());
+    let codex_hook = write_hook("codex.sh", rendered_codex_hook_asset());
+    let agy_hook = write_hook("agy.sh", rendered_antigravity_cli_hook_asset());
+
+    let run_hook = |hook: &Path, action: &str, payload: &str, extra_env: &[(&str, &str)]| {
+        let mut cmd = Command::new(hook);
+        cmd.arg(action)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .env_remove("HERDR_REPLY_HINT")
+            .env_remove("HERDR_AGENT_MESSAGES")
+            .env_remove("GITMOOT_ORG_ROLE")
+            .env_remove("CURSOR_VERSION")
+            .env_remove("CODEX_THREAD_ID")
+            .env_remove("CLAUDE_CODE_ENTRYPOINT")
+            .env("HERDR_ENV", "1")
+            .env("HERDR_SOCKET_PATH", &sock_path)
+            .env("HERDR_PANE_ID", "w1:p1");
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn().unwrap();
+        let _ = child.stdin.take().unwrap().write_all(payload.as_bytes());
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "hook {} failed: {}",
+            hook.display(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    let reply = reply_hint::full_hint();
+    let messages = agent_messages_hint::hint();
+    let combined = format!("{reply}\n\n{messages}");
+
+    // 1. Claude Code & Codex share the SessionStart additionalContext JSON shape.
+    let claude_payload = r#"{"hook_event_name":"SessionStart","session_id":"sess-c1","transcript_path":"/tmp/c1.jsonl","source":"startup"}"#;
+    let codex_payload = r#"{"hook_event_name":"SessionStart","session_id":"sess-x1","transcript_path":"/tmp/x1.jsonl","source":"startup"}"#;
+    for (name, hook, payload) in [
+        ("claude", &claude_hook, claude_payload),
+        ("codex", &codex_hook, codex_payload),
+    ] {
+        let out_unset = run_hook(hook, "session", payload, &[]);
+        let expected_unset = json!({
+            "hookSpecificOutput": {
+                "hookEventName": "SessionStart",
+                "additionalContext": reply,
+            }
+        });
+        assert_eq!(
+            serde_json::from_str::<Value>(out_unset.trim()).unwrap(),
+            expected_unset,
+            "{name} with HERDR_AGENT_MESSAGES unset"
+        );
+
+        let out_on = run_hook(hook, "session", payload, &[("HERDR_AGENT_MESSAGES", "1")]);
+        assert_eq!(
+            serde_json::from_str::<Value>(out_on.trim()).unwrap(),
+            json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "SessionStart",
+                    "additionalContext": combined,
+                }
+            }),
+            "{name} with HERDR_AGENT_MESSAGES=1"
+        );
+
+        let out_seat = run_hook(
+            hook,
+            "session",
+            payload,
+            &[
+                ("HERDR_AGENT_MESSAGES", "1"),
+                ("GITMOOT_ORG_ROLE", "herdr-app"),
+            ],
+        );
+        assert_eq!(
+            out_seat, out_unset,
+            "{name} with GITMOOT_ORG_ROLE set must be byte-identical to unset"
+        );
+
+        let out_zero = run_hook(hook, "session", payload, &[("HERDR_AGENT_MESSAGES", "0")]);
+        assert_eq!(
+            out_zero, out_unset,
+            "{name} with HERDR_AGENT_MESSAGES=0 must be byte-identical to unset"
+        );
+
+        let out_msg_only = run_hook(
+            hook,
+            "session",
+            payload,
+            &[("HERDR_REPLY_HINT", "0"), ("HERDR_AGENT_MESSAGES", "1")],
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(out_msg_only.trim()).unwrap(),
+            json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "SessionStart",
+                    "additionalContext": messages,
+                }
+            }),
+            "{name} with HERDR_REPLY_HINT=0 and HERDR_AGENT_MESSAGES=1"
+        );
+
+        let out_seat_msg_only = run_hook(
+            hook,
+            "session",
+            payload,
+            &[
+                ("HERDR_REPLY_HINT", "0"),
+                ("HERDR_AGENT_MESSAGES", "1"),
+                ("GITMOOT_ORG_ROLE", "herdr-app"),
+            ],
+        );
+        assert!(
+            out_seat_msg_only.trim().is_empty(),
+            "{name} with HERDR_REPLY_HINT=0 and GITMOOT_ORG_ROLE set must emit nothing"
+        );
+    }
+
+    // 2. Antigravity CLI uses SessionStart injectSteps.
+    let agy_payload = r#"{"conversationId":"conv-a1","transcriptPath":"/tmp/a1.jsonl"}"#;
+    let agy_unset = run_hook(&agy_hook, "session_start", agy_payload, &[]);
+    assert_eq!(
+        serde_json::from_str::<Value>(agy_unset.trim()).unwrap(),
+        json!({
+            "injectSteps": [
+                {"systemMessage": {"systemMessage": reply}},
+            ],
+        }),
+        "antigravity_cli with HERDR_AGENT_MESSAGES unset"
+    );
+
+    let agy_on = run_hook(
+        &agy_hook,
+        "session_start",
+        agy_payload,
+        &[("HERDR_AGENT_MESSAGES", "1")],
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(agy_on.trim()).unwrap(),
+        json!({
+            "injectSteps": [
+                {"systemMessage": {"systemMessage": combined}},
+            ],
+        }),
+        "antigravity_cli with HERDR_AGENT_MESSAGES=1"
+    );
+
+    let agy_seat = run_hook(
+        &agy_hook,
+        "session_start",
+        agy_payload,
+        &[
+            ("HERDR_AGENT_MESSAGES", "1"),
+            ("GITMOOT_ORG_ROLE", "herdr-app"),
+        ],
+    );
+    assert_eq!(
+        agy_seat, agy_unset,
+        "antigravity_cli with GITMOOT_ORG_ROLE set must be byte-identical to unset"
+    );
+
+    let agy_msg_only = run_hook(
+        &agy_hook,
+        "session_start",
+        agy_payload,
+        &[("HERDR_REPLY_HINT", "0"), ("HERDR_AGENT_MESSAGES", "1")],
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(agy_msg_only.trim()).unwrap(),
+        json!({
+            "injectSteps": [
+                {"systemMessage": {"systemMessage": messages}},
+            ],
+        }),
+        "antigravity_cli with HERDR_REPLY_HINT=0 and HERDR_AGENT_MESSAGES=1"
+    );
+
+    let agy_seat_msg_only = run_hook(
+        &agy_hook,
+        "session_start",
+        agy_payload,
+        &[
+            ("HERDR_REPLY_HINT", "0"),
+            ("HERDR_AGENT_MESSAGES", "1"),
+            ("GITMOOT_ORG_ROLE", "herdr-app"),
+        ],
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(agy_seat_msg_only.trim()).unwrap(),
+        json!({}),
+        "antigravity_cli with HERDR_REPLY_HINT=0 and GITMOOT_ORG_ROLE set must emit empty JSON"
+    );
 
     let _ = fs::remove_file(&sock_path);
     let _ = fs::remove_dir_all(base);

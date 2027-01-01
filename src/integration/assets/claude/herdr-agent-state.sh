@@ -3,7 +3,7 @@
 # managed by herdr; reinstalling or updating the integration overwrites this file.
 # add custom hooks beside this file instead of editing it.
 # HERDR_INTEGRATION_ID=claude
-# HERDR_INTEGRATION_VERSION=12
+# HERDR_INTEGRATION_VERSION=13
 
 set -eu
 
@@ -219,12 +219,28 @@ def is_headless_helper():
     return False
 
 reply_hint = "__HERDR_REPLY_HINT_JSON__"
-if os.environ.get("HERDR_REPLY_HINT") != "0" and not is_headless_helper():
-    if reply_hint and reply_hint != "__HERDR_REPLY_HINT_" + "JSON__":
-        print(json.dumps({
-            "hookSpecificOutput": {
-                "hookEventName": "SessionStart",
-                "additionalContext": reply_hint,
-            }
-        }))
+agent_messages_hint = "__HERDR_AGENT_MESSAGES_HINT_JSON__"
+want_reply_hint = (
+    os.environ.get("HERDR_REPLY_HINT") != "0"
+    and bool(reply_hint)
+    and reply_hint != "__HERDR_REPLY_HINT_" + "JSON__"
+)
+want_messages_hint = (
+    os.environ.get("HERDR_AGENT_MESSAGES") == "1"
+    and not os.environ.get("GITMOOT_ORG_ROLE")
+    and bool(agent_messages_hint)
+    and agent_messages_hint != "__HERDR_AGENT_MESSAGES_HINT_" + "JSON__"
+)
+if (want_reply_hint or want_messages_hint) and not is_headless_helper():
+    hints = []
+    if want_reply_hint:
+        hints.append(reply_hint)
+    if want_messages_hint:
+        hints.append(agent_messages_hint)
+    print(json.dumps({
+        "hookSpecificOutput": {
+            "hookEventName": "SessionStart",
+            "additionalContext": "\n\n".join(hints),
+        }
+    }))
 PY
