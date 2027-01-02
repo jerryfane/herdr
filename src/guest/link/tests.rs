@@ -317,6 +317,8 @@ pub(crate) struct Guest {
     transport: TransportState,
     /// The last transport message sent, for replays.
     sent: Vec<u8>,
+    /// What came after the line read last.
+    rest: Vec<u8>,
 }
 
 /// A guest app install: its device key and the host it was invited to.
@@ -348,6 +350,7 @@ impl Device {
             session,
             transport: init.into_transport_mode().unwrap(),
             sent: Vec::new(),
+            rest: Vec::new(),
         });
         (reply, guest)
     }
@@ -409,9 +412,13 @@ impl Guest {
     /// Reads DATA messages until a full line arrives; returns it and how many
     /// Noise messages carried it.
     pub(crate) fn recv_line(&mut self, relay: &mut HostSocket) -> (String, usize) {
-        let (mut line, mut messages) = (Vec::new(), 0);
+        let (mut line, mut messages) = (std::mem::take(&mut self.rest), 0);
         let mut plaintext = vec![0; MAX_MESSAGE];
-        while line.last() != Some(&b'\n') {
+        loop {
+            if let Some(end) = line.iter().position(|&b| b == b'\n') {
+                self.rest = line.split_off(end + 1);
+                return (String::from_utf8(line).unwrap(), messages);
+            }
             let Frame::Data(id, message) = relay.frame() else {
                 panic!("expected data for session {}", self.session);
             };
@@ -423,7 +430,6 @@ impl Guest {
             line.extend_from_slice(&plaintext[..len]);
             messages += 1;
         }
-        (String::from_utf8(line).unwrap(), messages)
     }
 
     fn recv(&mut self, relay: &mut HostSocket) -> String {
@@ -516,6 +522,7 @@ fn guest_round_trip_through_the_relay() {
         session,
         transport: init.into_transport_mode().unwrap(),
         sent: Vec::new(),
+        rest: Vec::new(),
     };
     guest.send(&mut relay, "hello\n");
     assert_eq!(guest.recv(&mut relay), "plotarmordev: hello\n");
