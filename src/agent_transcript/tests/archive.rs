@@ -9,11 +9,13 @@ use super::{
     call, request, suggest, suggestion_state, text, the_suggestion, user_origins, user_texts,
     Fixture,
 };
+use crate::agent_transcript::archive::ARCHIVED;
 use crate::agent_transcript::index::SessionIndex;
 use crate::agent_transcript::inline_images::ReplyImage;
 use crate::agent_transcript::seekable_zst::{SeekableFile, UNPACKED};
 use crate::agent_transcript::{
-    archive, contains_reply_image, read_page, BrokeredPrompt, ImageScope, Page, PageRequest,
+    archive, contains_reply_image, read_omp_assistant_replies_incremental, read_page,
+    BrokeredPrompt, Cursor, ImageScope, LiveBranchPrefix, Page, PageRequest,
 };
 use crate::api::schema::{TopicSuggestionState, TranscriptEntry};
 use crate::terminal::TurnOrigin;
@@ -132,6 +134,7 @@ fn archive_before(
     );
 
     let segment = format!("arch-seg-{part:04}-abcd");
+    let now = tail.last().unwrap()["timestamp"].clone();
     let mut kept: Vec<Value> = older
         .iter()
         .filter(|line| named(line, protected))
@@ -164,7 +167,7 @@ fn archive_before(
     }
     lines.push(json!({
         "type": "custom", "customType": "session-archive-segment", "id": segment,
-        "parentId": null, "timestamp": "2026-10-23T10:05:00.000Z",
+        "parentId": null, "timestamp": now,
         // Where the entry says the part is does not count.
         "data": {"file": "/nowhere/part-0009.jsonl", "part": part, "reparentedLinks": links},
     }));
@@ -293,6 +296,243 @@ fn archived_twice(tag: &str) -> Conversation {
     conversation.archive_first();
     conversation.archive_second();
     conversation
+}
+
+/// A turn of [`chat`], from 1, and which of its four entries: the prompt, a
+/// tool call, its result or the reply.
+type Place = (usize, usize);
+
+/// Six turns. With a pair of places the first four are archived, each to its
+/// own part, and the later place has the id of the earlier one.
+struct Chat {
+    session: Fixture,
+    ids: Vec<String>,
+    /// A custom entry and a todo result of turn 1: omp keeps copies of them.
+    carried: [String; 2],
+}
+
+fn nth((turn, slot): Place) -> usize {
+    (turn - 1) * 4 + slot
+}
+
+fn chat(tag: &str, pair: Option<[Place; 2]>) -> Chat {
+    let mut chat = Chat {
+        session: Fixture::new(tag),
+        ids: Vec::new(),
+        carried: Default::default(),
+    };
+    for turn in 1..=6 {
+        let name = format!("c{turn}");
+        for slot in 0..4 {
+            let session = &mut chat.session;
+            let mut id = match slot {
+                0 => session.user(&format!("prompt {turn}")),
+                1 => session.assistant(
+                    vec![call(&name, "bash", Some("Checking"), json!({}))],
+                    "toolUse",
+                ),
+                2 => session.result(&name, "bash", false, json!({})),
+                _ => session.assistant(vec![text(&format!("reply {turn}"))], "stop"),
+            };
+            if let Some([older, _]) = pair.filter(|pair| pair[1] == (turn, slot)) {
+                id.clone_from(&chat.ids[nth(older)]);
+                rename_last(session, &id);
+            }
+            chat.ids.push(id);
+            if (turn, slot) == (1, 2) {
+                let reminder =
+                    session.push(json!({"type": "custom", "customType": "reminder", "data": {}}));
+                session.assistant(vec![call("t1", "todo", None, json!({}))], "toolUse");
+                let tasks = json!([{"content": "build", "status": "pending"}]);
+                let phases = json!({"phases": [{"name": "Work", "tasks": tasks}]});
+                chat.carried = [reminder, session.result("t1", "todo", false, phases)];
+            }
+        }
+        if pair.is_some() && (2..=5).contains(&turn) {
+            chat.archive_up_to(turn);
+        }
+    }
+    chat
+}
+
+/// Gives the newest entry the id `id`.
+fn rename_last(session: &mut Fixture, id: &str) {
+    let content = std::fs::read_to_string(&session.path).unwrap();
+    let (before, last) = content.trim_end().rsplit_once('\n').unwrap();
+    let mut last: Value = serde_json::from_str(last).unwrap();
+    last["id"] = json!(id);
+    std::fs::write(&session.path, format!("{before}\n{last}\n")).unwrap();
+    session.last = Some(id.to_owned());
+}
+
+impl Chat {
+    /// Archives the turn before `turn`, the oldest in the file.
+    fn archive_up_to(&self, turn: usize) {
+        let carried = [&*self.carried[0], &*self.carried[1]];
+        let kept_from = &self.ids[nth((turn, 0))];
+        archive_before(&self.session, turn as u32 - 1, kept_from, &carried, &[]);
+    }
+}
+
+fn as_json(entries: &[TranscriptEntry]) -> Vec<String> {
+    entries
+        .iter()
+        .map(|entry| serde_json::to_string(entry).unwrap())
+        .collect()
+}
+
+/// What [`chat`] with `pair` must show: the same as in one file.
+fn chat_entries([older, newer]: [Place; 2]) -> Vec<String> {
+    let whole = chat("same-id-whole", None);
+    let [id, renamed] = [older, newer].map(|place| &*whole.ids[nth(place)]);
+    as_json(&walk(&whole.session, &turns(50)))
+        .iter()
+        .map(|entry| entry.replace(renamed, id))
+        .collect()
+}
+
+/// A page per turn, and a page per entry that shows something.
+fn page_sizes() -> [PageRequest; 2] {
+    let smallest = PageRequest {
+        max_bytes: Some(1),
+        ..turns(50)
+    };
+    [turns(1), smallest]
+}
+
+fn pages_every_entry_once(pair: [Place; 2]) {
+    let expected = chat_entries(pair);
+    let plans = |entries: &[String]| {
+        let plan = |entry: &&String| entry.contains("\"plan\"");
+        entries.iter().filter(plan).count()
+    };
+    assert_eq!(plans(&expected), 1);
+    for base in page_sizes() {
+        let session = chat("same-id", Some(pair)).session;
+        for parts in ["read while paging", "all read before"] {
+            let all = as_json(&walk(&session, &base));
+            assert_eq!(all, expected, "{pair:?}, parts {parts}, {base:?}");
+        }
+        // The agent's file list reads the same history.
+        let prefix = LiveBranchPrefix::default();
+        let read = read_omp_assistant_replies_incremental(&session.path, &prefix, None).unwrap();
+        let mut replies: Vec<String> = read
+            .archived_replies
+            .into_iter()
+            .flatten()
+            .chain(read.new_live_replies)
+            .map(|(_, text)| text)
+            .filter(|text| text.starts_with("reply"))
+            .collect();
+        replies.sort();
+        let every: Vec<String> = (1..=6).map(|turn| format!("reply {turn}")).collect();
+        assert_eq!(replies, every, "{pair:?}");
+    }
+}
+
+#[test]
+fn two_archived_entries_with_one_id_are_both_shown_once() {
+    for older in 0..8 {
+        for newer in 0..4 {
+            pages_every_entry_once([(older / 4 + 1, older % 4), (4, newer)]);
+        }
+    }
+}
+
+#[test]
+fn an_archived_and_a_live_entry_with_one_id_are_both_shown_once() {
+    for older in [(1, 0), (2, 0), (2, 2), (2, 3), (3, 3)] {
+        for newer in [(5, 0), (5, 3), (6, 2)] {
+            pages_every_entry_once([older, newer]);
+        }
+    }
+}
+
+/// The id of the entry a `before` cursor names, and its number.
+fn named(before: &str) -> (String, u32) {
+    match Cursor::decode(before, "sess-1").unwrap() {
+        Cursor::Before { record, id } => (id, record),
+        cursor => panic!("not a before cursor: {cursor:?}"),
+    }
+}
+
+#[test]
+fn a_page_can_start_at_either_of_two_entries_with_one_id() {
+    // One page per entry starts at every slot but the reply, which shares its
+    // page with the result before it.
+    let [by_turn, by_entry] = page_sizes();
+    for (slot, base) in [
+        (0, by_turn),
+        (0, by_entry.clone()),
+        (1, by_entry.clone()),
+        (2, by_entry),
+    ] {
+        for newer in [4, 5] {
+            let pair = [(2, slot), (newer, slot)];
+            let expected = chat_entries(pair);
+            let chat = chat("same-id-edge", Some(pair));
+            let pages = pages(&chat.session, None, &base);
+            let mut cursors = Vec::new();
+            for (at, page) in pages.iter().enumerate() {
+                let Some(before) = &page.before else { continue };
+                let rest = as_json(&entries(&pages[at + 1..]));
+                assert!(expected.starts_with(&rest));
+                let again = walk_from(&chat.session, before, &base);
+                assert_eq!(again, rest, "{pair:?}, page {at}");
+
+                let (id, record) = named(before);
+                let twin = id == chat.ids[nth(pair[0])];
+                if twin {
+                    cursors.push(before);
+                }
+                // One from before archived entries had their time in it.
+                if record & ARCHIVED != 0 {
+                    let record = u32::MAX;
+                    let old = Cursor::Before { record, id }.encode("sess-1");
+                    let again = walk_from(&chat.session, &old, &base);
+                    assert!(expected.starts_with(&again));
+                    // It can only mean the newer of two: that repeats entries,
+                    // the other would skip some.
+                    assert!(again.len() == rest.len() || twin && again.len() > rest.len());
+                }
+            }
+            assert_eq!(cursors.len(), 2, "{pair:?}");
+            assert_ne!(cursors[0], cursors[1]);
+        }
+    }
+}
+
+fn walk_from(session: &Fixture, before: &str, base: &PageRequest) -> Vec<String> {
+    as_json(&entries(&pages(session, Some(before), base)))
+}
+
+#[test]
+fn a_cursor_at_one_of_two_entries_with_one_id_survives_its_archiving() {
+    let pair = [(2, 0), (5, 0)];
+    let chat = chat("same-id-held", Some(pair));
+    let mut read = Vec::new();
+    let mut before: Option<String> = None;
+    for _ in 0..2 {
+        let page = chat.session.page(before.as_deref(), None, Some(1));
+        before.clone_from(&page.before);
+        read.push(page);
+    }
+    assert_eq!(named(before.as_deref().unwrap()).0, chat.ids[nth(pair[0])]);
+    chat.archive_up_to(6);
+    read.extend(pages(&chat.session, before.as_deref(), &turns(1)));
+    assert_eq!(as_json(&entries(&read)), chat_entries(pair));
+}
+
+#[test]
+fn a_cursor_at_an_entry_omp_kept_a_copy_of_means_the_original() {
+    let chat = chat("same-id-copy", Some([(2, 0), (4, 0)]));
+    let cursor = Cursor::Before {
+        record: u32::MAX,
+        id: chat.carried[1].clone(),
+    };
+    let before = cursor.encode("sess-1");
+    let older = entries(&pages(&chat.session, Some(&before), &turns(1)));
+    assert_eq!(user_texts(&older), ["prompt 1"]);
 }
 
 #[test]

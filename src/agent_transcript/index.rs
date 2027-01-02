@@ -111,12 +111,28 @@ pub(super) struct Record {
     pub(super) offset: u64,
     pub(super) len: u32,
     pub(super) parent: u32,
+    /// The second of the entry's `timestamp`, 0 without one. omp keeps ids
+    /// unique within one file only: this tells entries with one id apart.
+    pub(super) stamp: u32,
     pub(super) kind: Kind,
     /// A tool result that reported an error.
     pub(super) failed: bool,
     /// Fast pre-filter: line may contain a shell CI command or GitHub PR/run URL.
     pub(super) has_ci_hint: bool,
     pub(super) id: Box<str>,
+}
+
+impl Record {
+    /// Whether this and `other`, an entry with the same id in another file,
+    /// are one entry omp copied. Two without a time count as one.
+    pub(super) fn is_copy_of(&self, other: &Record) -> bool {
+        // A part's index does not look for these two kinds.
+        let kind = |record: &Record| match record.kind {
+            Kind::WaitResult | Kind::ReviewResult => Kind::ToolResult,
+            kind => kind,
+        };
+        self.stamp == other.stamp && kind(self) == kind(other)
+    }
 }
 
 /// Identifies a previously scanned prefix of the visible active branch.
@@ -543,6 +559,8 @@ struct Head<'a> {
     id: Option<Cow<'a, str>>,
     #[serde(rename = "parentId", borrow, default)]
     parent_id: Option<Cow<'a, str>>,
+    #[serde(borrow, default)]
+    timestamp: Option<Cow<'a, str>>,
     #[serde(rename = "customType", borrow, default)]
     custom_type: Option<Cow<'a, str>>,
     #[serde(default)]
@@ -643,9 +661,34 @@ impl SessionRecords {
         self.by_id.get(id).copied()
     }
 
-    /// Every entry id with its record.
-    pub(super) fn ids(&self) -> impl Iterator<Item = (&str, u32)> {
-        self.by_id.iter().map(|(id, &record)| (&**id, record))
+    /// Whether `record` can be the entry that had its id in the session file
+    /// right after `part` was archived. An entry gets the id of another only
+    /// once that one went to a later part, so after the next archiving.
+    pub(super) fn kept_at(&self, part: u32, record: &Record) -> bool {
+        self.segments
+            .iter()
+            .filter(|segment| segment.part > part)
+            .min_by_key(|segment| segment.part)
+            .map(|next| self.record(next.record).stamp)
+            .is_none_or(|next| next == 0 || record.stamp <= next)
+    }
+
+    /// The record of the entry that had `id` when `part` was archived, if it
+    /// is still in this file.
+    pub(super) fn find_kept(&self, part: u32, id: &str) -> Option<u32> {
+        self.find(id)
+            .filter(|&record| self.kept_at(part, self.record(record)))
+    }
+
+    /// The records in this file whose parent was archived, with its part.
+    pub(super) fn reparented(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
+        self.segments.iter().flat_map(move |segment| {
+            let part = segment.part;
+            segment
+                .links
+                .iter()
+                .filter_map(move |(id, _)| Some((self.find_kept(part, id)?, part)))
+        })
     }
 
     /// Whether `record` is one of the [`Segment`] entries.
@@ -893,12 +936,18 @@ impl AppendScanTarget for SessionRecords {
                 self.orphans.insert(index, parent.into());
             }
         }
+        let stamp = head
+            .timestamp
+            .as_deref()
+            .and_then(super::normalize::parse_iso8601_ms)
+            .map_or(0, |ms| (ms / 1000) as u32);
         let id: Box<str> = id.as_ref().into();
         self.by_id.insert(id.clone(), index);
         self.records.push(Record {
             offset,
             len,
             parent,
+            stamp,
             kind,
             failed,
             has_ci_hint,
