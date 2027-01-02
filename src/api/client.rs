@@ -497,6 +497,9 @@ fn set_timeout_best_effort(
         // Named-pipe / some transports report timeouts as unsupported; the
         // request still proceeds without an enforced deadline.
         Err(err) if err.kind() == io::ErrorKind::Unsupported => Ok(()),
+        // The server can answer and close before this. macOS then refuses the
+        // timeout with EINVAL; the answer is there, and no read can wait.
+        Err(err) if err.kind() == io::ErrorKind::InvalidInput && !timeout.is_zero() => Ok(()),
         Err(err) => Err(err),
     }
 }
@@ -839,6 +842,25 @@ mod tests {
             serve(sock);
         });
         (addr, handle)
+    }
+
+    /// A server that answers and closes at once must not turn its answer into an
+    /// error: macOS refuses timeouts on such a connection.
+    #[cfg(unix)]
+    #[test]
+    fn an_answer_is_read_after_the_server_closed_the_connection() {
+        let (client, mut server) = std::os::unix::net::UnixStream::pair().unwrap();
+        server.write_all(b"{\"id\":\"ping\"}\n").unwrap();
+        drop(server);
+
+        let mut stream = ApiStream::Local(crate::ipc::LocalStream::from(
+            interprocess::os::unix::uds_local_socket::Stream::from(client),
+        ));
+        for kind in [TimeoutKind::Send, TimeoutKind::Recv] {
+            set_timeout_best_effort(&mut stream, kind, Duration::from_secs(5)).unwrap();
+        }
+        let answer: serde_json::Value = read_json_line(&mut BufReader::new(stream)).unwrap();
+        assert_eq!(answer["id"], "ping");
     }
 
     /// A peer returning a line larger than the cap (no newline in sight) makes the
