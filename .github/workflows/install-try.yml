@@ -1,0 +1,49 @@
+# Does the public install line give a new user two agents that can write to each
+# other? Runs on empty Linux and Mac machines after every release, once as a new
+# install and once as an update of a release from before messages existed.
+# It uses what is PUBLISHED, never a build of this commit.
+
+name: Install try
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Weekly: the page, the release files and omp's own installer can break
+    # without a commit here.
+    - cron: "41 5 * * 1"
+  push:
+    branches: [master]
+    paths:
+      - "install.sh"
+      - "distribution/preview.json"
+  pull_request:
+    paths:
+      - "scripts/fork_install_try.py"
+      - ".github/workflows/install-try.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: install-try-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  try:
+    name: ${{ matrix.os }}, ${{ matrix.from == '' && 'new' || 'update' }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, macos-15-intel]
+        from: ["", preview-2026-12-31-aad0968c5196]
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          persist-credentials: false
+
+      - name: Install and let two agents write to each other
+        env:
+          FROM: ${{ matrix.from }}
+        run: python3 scripts/fork_install_try.py ${FROM:+--update-from "$FROM"}

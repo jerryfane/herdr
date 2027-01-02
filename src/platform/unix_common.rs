@@ -1002,14 +1002,12 @@ fn changed_after(path: &Path, since: SystemTime) -> std::io::Result<bool> {
             ahead.extend(steps(&target));
         } else if newer(&file) {
             // A folder's time also changes with every file that comes or goes
-            // in it. One that took another's place changed its parent too.
-            let replaced = !file.is_dir()
-                || in_package(&at)
-                || match at.parent() {
-                    Some(parent) => newer(&std::fs::symlink_metadata(parent)?),
-                    None => false,
-                };
-            if replaced {
+            // in it, such as another package. One that took another's place
+            // was made since.
+            let same = file.is_dir()
+                && !in_package(&at)
+                && file.created().is_ok_and(|created| created <= since);
+            if !same {
                 return Ok(true);
             }
         }
@@ -1060,7 +1058,11 @@ mod file_unchanged_tests {
     fn a_package_nobody_touched_is_the_same_and_one_never_there_is_not() {
         let (dir, script, since) = installed("same");
         assert!(package_file_unchanged(&script, since));
-        later(|| std::fs::create_dir(dir.0.join("lib/node_modules/other")).unwrap());
+        // As `bun install -g` does it.
+        later(|| {
+            std::fs::create_dir(dir.0.join("lib/node_modules/other")).unwrap();
+            std::fs::write(dir.0.join("lib/package.json"), "{}").unwrap();
+        });
         assert!(package_file_unchanged(&script, since), "another package");
         assert!(!package_file_unchanged(&dir.0.join("gone"), since));
     }
