@@ -78,7 +78,7 @@ fn a_model_list_over_the_line_limit_comes_in_pieces() {
         echo '{"type":"response","id":"commands","success":true,"data":{"commands":[{"name":"plan"}]}}'
         case "$first" in
         *negotiate_protocol*'"protocolVersion":2'*)
-            echo '{"type":"response","id":"protocol","success":true,"data":{"protocolVersion":2}}'
+            echo '{"id":"protocol","type":"response","command":"negotiate_protocol","success":true,"data":{"protocolVersion":2}}'
             text='{"type":"response","id":"models","success":true,"data":{"models":[{"provider":"pretend","id":"big-1","name":"Größe"},{"provider":"pretend","id":"small-1"}]}}'
             # Cut inside the "ö".
             a=$(printf %s "$text" | head -c 112 | base64 | tr -d '\n')
@@ -98,7 +98,7 @@ fn a_model_list_over_the_line_limit_comes_in_pieces() {
 #[test]
 fn an_omp_without_version_2_still_lists_everything() {
     let omp = omp_script(
-        r#"echo '{"type":"response","id":"protocol","success":false,"error":"Unknown command: negotiate_protocol"}'
+        r#"echo '{"type":"response","command":"negotiate_protocol","success":false,"error":"Unknown command: negotiate_protocol"}'
         echo '{"type":"response","id":"commands","success":true,"data":{"commands":[{"name":"plan"}]}}'
         echo '{"type":"response","id":"models","success":true,"data":{"models":[{"provider":"pretend","id":"big-1"}]}}'
         cat >/dev/null"#,

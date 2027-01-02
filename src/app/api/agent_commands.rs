@@ -30,6 +30,7 @@ use omp::{MaxAge, Omp};
 use screen::{Input, Outcome, Screen, Watch};
 
 const UNAVAILABLE: &str = "agent_commands_unavailable";
+const NOT_READY: &str = "agent_not_ready";
 const MAX_COMMAND_CHARS: usize = 4000;
 /// How long a run waits for the command's answer on the screen.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
@@ -58,7 +59,7 @@ impl Refusal {
     }
 
     fn not_ready(message: &str) -> Self {
-        Self::new("agent_not_ready", message)
+        Self::new(NOT_READY, message)
     }
 }
 
@@ -100,6 +101,39 @@ impl App {
         if let Err(err) = spawned {
             drop(respond_to.send(encode_error(id, UNAVAILABLE, err.to_string())));
         }
+    }
+
+    /// Runs one of omp's own commands for herdr itself, with the same checks.
+    /// `false`: the agent cannot take it now. Otherwise `ended` hears on a
+    /// worker thread whether it makes sense to try again.
+    pub(in crate::app) fn run_omp_command(
+        &mut self,
+        pane_id: String,
+        command: &'static str,
+        ended: impl FnOnce(bool) + Send + 'static,
+    ) -> bool {
+        let params = AgentCommandsRunParams {
+            target: pane_id,
+            command: command.to_owned(),
+        };
+        let Ok(job) = self.run_job(command, params) else {
+            return false;
+        };
+        let spawned = crate::thread_spawn::spawn_named("herdr-agent-commands", move || {
+            ended(match job.work() {
+                Ok(_) => false,
+                Err(refusal) if refusal.code == NOT_READY => true,
+                Err(refusal) => {
+                    tracing::info!(
+                        command,
+                        reason = refusal.message,
+                        "omp cannot run a command"
+                    );
+                    false
+                }
+            });
+        });
+        spawned.is_ok()
     }
 
     fn list_job(&self, id: &str, params: &AgentCommandsListParams) -> Result<ListJob, String> {

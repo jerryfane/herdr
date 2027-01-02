@@ -713,6 +713,15 @@ pub enum AppEvent {
     /// (and any forgotten span it widens) reaches the pane snapshot without
     /// waiting for the next agent state change or prompt.
     BrokeredPromptDelivered { terminal_id: String },
+    /// gitmoot's add-on for omp was installed for the first time, so the omps
+    /// that run do not have it.
+    OmpAddOnInstalled,
+    /// An omp was told to read its add-ons again; `try_again` when it could
+    /// not take that now.
+    OmpReloadEnded {
+        terminal_id: String,
+        try_again: bool,
+    },
     /// A plugin action or event command finished.
     PluginCommandFinished {
         log_id: String,

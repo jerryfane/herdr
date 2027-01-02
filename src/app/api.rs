@@ -116,6 +116,17 @@ impl App {
                 // Only the saved snapshot changes; nothing on screen does.
                 false
             }
+            AppEvent::OmpAddOnInstalled => {
+                self.omp_add_on_installed(std::time::Instant::now());
+                false
+            }
+            AppEvent::OmpReloadEnded {
+                terminal_id,
+                try_again,
+            } => {
+                self.omp_reload_ended(&terminal_id, try_again, std::time::Instant::now());
+                false
+            }
             AppEvent::OmpSessionPathRelocated {
                 terminal_id,
                 old_path,
@@ -546,6 +557,20 @@ impl App {
 
         if let AppEvent::BrokeredPromptDelivered { terminal_id } = ev {
             self.handle_brokered_prompt_delivered(&terminal_id);
+            return Vec::new();
+        }
+
+        if matches!(ev, AppEvent::OmpAddOnInstalled) {
+            self.omp_add_on_installed(std::time::Instant::now());
+            return Vec::new();
+        }
+
+        if let AppEvent::OmpReloadEnded {
+            terminal_id,
+            try_again,
+        } = ev
+        {
+            self.omp_reload_ended(&terminal_id, try_again, std::time::Instant::now());
             return Vec::new();
         }
 

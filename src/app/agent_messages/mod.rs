@@ -5,6 +5,7 @@
 //! one worker thread ([`worker`]), and what it finds out is what `ping` and
 //! `herdr status` show ([`status`]).
 
+mod late_omps;
 mod mailboxes;
 mod worker;
 
@@ -22,6 +23,8 @@ use std::time::{Duration, Instant};
 use crate::api::schema::{AgentMessagesState, AgentMessagesStatus};
 use crate::app::App;
 use crate::detect::AgentState;
+use crate::events::{AppEvent, AppEventSender};
+use late_omps::LateOmps;
 use mailboxes::{Mailbox, SeenAgents};
 use worker::{Order, Pace, Server, Worker};
 
@@ -109,6 +112,7 @@ impl Waiting {
 #[derive(Default)]
 pub(crate) struct AgentMessages {
     enabled: bool,
+    manage_gitmoot: bool,
     /// The worker, once it was needed.
     orders: Option<Sender<Order>>,
     /// The setting still has to reach the worker.
@@ -119,6 +123,7 @@ pub(crate) struct AgentMessages {
     listed: Option<Vec<Mailbox>>,
     seen: SeenAgents,
     pub(crate) waiting: Waiting,
+    late_omps: LateOmps,
 }
 
 impl AgentMessages {
@@ -133,6 +138,7 @@ impl AgentMessages {
     pub(crate) fn configure(&mut self, config: &crate::config::AgentMessagesConfig) {
         // gitmoot has no daemon on Windows yet.
         self.enabled = config.enabled && !cfg!(windows);
+        self.manage_gitmoot = config.manage_gitmoot;
         self.unsaid = true;
     }
 
@@ -153,10 +159,10 @@ impl AgentMessages {
     }
 
     pub(crate) fn deadline(&self) -> Option<Instant> {
-        self.due
+        self.due.into_iter().chain(self.late_omps.deadline()).min()
     }
 
-    fn tell_worker(&mut self) {
+    fn tell_worker(&mut self, events: &AppEventSender) {
         if !std::mem::take(&mut self.unsaid) {
             return;
         }
@@ -164,10 +170,16 @@ impl AgentMessages {
             let (orders, inbox) = std::sync::mpsc::channel();
             let server = Server::this();
             self.seen = server.load_seen();
+            let events = events.clone();
             let worker = Worker::new(
                 worker::find_program,
                 worker::has_omp,
                 worker_status,
+                move || {
+                    if events.blocking_send(AppEvent::OmpAddOnInstalled).is_err() {
+                        tracing::debug!("app event channel closed before omp got its add-on");
+                    }
+                },
                 Pace::default(),
                 server,
                 self.waiting.clone(),
@@ -186,6 +198,7 @@ impl AgentMessages {
         }
         match &self.orders {
             Some(orders) => {
+                let _ = orders.send(Order::Manage(self.manage_gitmoot));
                 let _ = orders.send(Order::Enabled(self.enabled));
             }
             None => set_status(AgentMessagesStatus {
@@ -222,21 +235,24 @@ impl AgentMessages {
 impl App {
     /// Run on every pass of the server loop.
     pub(crate) fn sync_agent_messages(&mut self, now: Instant) {
-        self.agent_messages.tell_worker();
+        self.agent_messages.tell_worker(&self.event_tx);
         if self.agent_messages.take_due(now) {
             let (agents, seen) = self.mailboxes();
             self.agent_messages.hand_over(agents, seen);
         }
+        self.reload_late_omps(now);
     }
 
     /// Looks at one state change of an agent; cheap, as most are none of ours.
     pub(crate) fn note_agent_update(&mut self, update: &crate::app::actions::PaneStateUpdate) {
-        if update.previous_agent_label != update.agent_label {
+        let appeared = update.previous_agent_label != update.agent_label;
+        if appeared {
             self.agent_messages.agents_changed();
         }
         let idle = update.state == AgentState::Idle && !update.input_pending;
         let was_idle = update.previous_state == AgentState::Idle && !update.previous_input_pending;
-        if !idle || was_idle {
+        let became_idle = idle && !was_idle;
+        if !appeared && !became_idle {
             return;
         }
         let terminal_id = self
@@ -244,8 +260,20 @@ impl App {
             .workspaces
             .get(update.ws_idx)
             .and_then(|workspace| workspace.terminal_id(update.pane_id));
-        if let Some(terminal_id) = terminal_id {
+        let Some(terminal_id) = terminal_id else {
+            return;
+        };
+        let now = Instant::now();
+        if appeared {
+            if let Some(terminal) = self.state.terminals.get(terminal_id) {
+                self.agent_messages.late_omps.appeared(terminal, now);
+            }
+        }
+        if became_idle {
             self.agent_messages.agent_became_idle(terminal_id.as_str());
+            self.agent_messages
+                .late_omps
+                .became_idle(terminal_id.as_str(), now);
         }
     }
 }

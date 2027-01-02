@@ -1,5 +1,5 @@
 use std::sync::mpsc::{channel, Receiver};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde_json::json;
 
@@ -129,6 +129,10 @@ impl Herdr {
     }
 
     fn becomes(&mut self, index: usize, state: AgentState) {
+        self.detects(index, Agent::Claude, state);
+    }
+
+    fn detects(&mut self, index: usize, agent: Agent, state: AgentState) {
         let pane_id = self.app.state.workspaces[index].tabs[0].root_pane;
         let updates = self
             .app
@@ -136,7 +140,7 @@ impl Herdr {
             .handle_app_event(crate::events::AppEvent::StateChanged {
                 pane_id,
                 runtime_epoch: None,
-                agent: Some(Agent::Claude),
+                agent: Some(agent),
                 state,
                 visible_blocker: false,
                 visible_working: state == AgentState::Working,
@@ -146,6 +150,54 @@ impl Herdr {
         for update in &updates {
             self.app.emit_pane_state_update(update);
         }
+    }
+
+    /// Puts an idle omp that shows `screen` in the place of an agent.
+    fn runs_omp(&mut self, index: usize, screen: &str) {
+        let id = self.id(index);
+        let screen = screen.replace('\n', "\r\n");
+        self.app.terminal_runtimes.insert(
+            TerminalId::from_persisted(id.clone()),
+            TerminalRuntime::test_with_screen_bytes(80, 24, screen.as_bytes()),
+        );
+        let terminal = self.terminal(&id);
+        terminal.set_detected_state(Some(Agent::Omp), AgentState::Idle);
+        // omp's state counts only once omp has named its session.
+        terminal.persisted_agent_session = Some(crate::agent_resume::PersistedAgentSession {
+            source: "herdr:omp".into(),
+            agent: "omp".into(),
+            session_ref: crate::agent_resume::AgentSessionRef::id("sess-omp").unwrap(),
+        });
+        omp_reports(AgentState::Idle, 1)(terminal);
+    }
+
+    fn omp_says(&mut self, index: usize, state: AgentState, seq: u64) {
+        let pane_id = self.app.state.workspaces[index].tabs[0].root_pane;
+        self.app
+            .handle_internal_event(crate::events::AppEvent::HookStateReported {
+                pane_id,
+                source: "herdr:omp".into(),
+                agent_label: "omp".into(),
+                state,
+                message: None,
+                seq: Some(seq),
+                session_ref: crate::agent_resume::AgentSessionRef::id("sess-omp"),
+                session_cursor: None,
+                process_pid: None,
+                background_jobs: None,
+                compacting: None,
+                stop_reason: None,
+                provider_wait: None,
+                setup_required: None,
+                heartbeat: false,
+            });
+    }
+
+    /// The omp that is told to read its add-ons again at `now`.
+    fn reloads(&mut self, now: Instant) -> Option<String> {
+        let due = self.app.agent_messages.deadline();
+        due.filter(|due| now >= *due)?;
+        Some(self.app.next_late_omp(now)?.terminal_id)
     }
 }
 
@@ -537,22 +589,9 @@ async fn what_the_owner_wrote_last_is_told_and_kept() {
 
 fn ready(screen: &str, change: impl FnOnce(&mut TerminalState)) -> bool {
     let mut herdr = Herdr::with_agents(1);
+    herdr.runs_omp(0, screen);
     let id = herdr.id(0);
-    let screen = screen.replace('\n', "\r\n");
-    herdr.app.terminal_runtimes.insert(
-        TerminalId::from_persisted(id.clone()),
-        TerminalRuntime::test_with_screen_bytes(80, 24, screen.as_bytes()),
-    );
-    let terminal = herdr.terminal(&id);
-    terminal.set_detected_state(Some(Agent::Omp), AgentState::Idle);
-    // omp's state counts only once omp has named its session.
-    terminal.persisted_agent_session = Some(crate::agent_resume::PersistedAgentSession {
-        source: "herdr:omp".into(),
-        agent: "omp".into(),
-        session_ref: crate::agent_resume::AgentSessionRef::id("sess-omp").unwrap(),
-    });
-    omp_reports(AgentState::Idle, 1)(terminal);
-    change(terminal);
+    change(herdr.terminal(&id));
     let pane = herdr.app.state.workspaces[0].tabs[0].root_pane;
     let target = herdr.app.public_pane_id(0, pane);
     let agent = herdr.api("agent.get", json!({"target": target}))["agent"].clone();
@@ -609,4 +648,61 @@ async fn without_agent_messages_the_api_names_no_mailbox() {
     assert!(all["agents"][0].get("mailbox").is_none());
     herdr.changed();
     assert!(herdr.lists().is_empty());
+}
+
+#[tokio::test]
+async fn an_omp_that_started_before_the_add_on_reads_it_once_while_it_waits() {
+    use crate::events::AppEvent::{OmpAddOnInstalled, OmpReloadEnded};
+    let mut herdr = Herdr::with_agents(6);
+    let ended = |herdr: &mut Herdr, terminal_id: String, try_again: bool| {
+        herdr.app.handle_internal_event(OmpReloadEnded {
+            terminal_id,
+            try_again,
+        });
+    };
+    for index in 0..4 {
+        herdr.runs_omp(index, OMP_INPUT);
+    }
+    herdr.runs_omp(3, " a question\n > yes");
+    herdr.omp_says(1, AgentState::Working, 2);
+    let ids: Vec<String> = (0..6).map(|index| herdr.id(index)).collect();
+    let soon = || Instant::now() + Duration::from_secs(1);
+    assert_eq!(herdr.reloads(soon()), None, "the add-on was there before");
+
+    // One at a time. The one that works, the one that asks and the one that is
+    // no omp are left alone.
+    herdr.app.handle_internal_event(OmpAddOnInstalled);
+    assert_eq!(herdr.reloads(soon()).as_ref(), Some(&ids[0]));
+    assert_eq!(herdr.reloads(soon()), None);
+    ended(&mut herdr, ids[0].clone(), false);
+    assert_eq!(herdr.reloads(soon()).as_ref(), Some(&ids[2]));
+    ended(&mut herdr, ids[2].clone(), true);
+    assert_eq!(herdr.reloads(Instant::now()), None);
+
+    // One that could not take it, as it holds a draft, gets it later.
+    let later = Instant::now() + Duration::from_secs(10);
+    assert_eq!(herdr.reloads(later).as_ref(), Some(&ids[2]));
+    ended(&mut herdr, ids[2].clone(), false);
+
+    // The busy one gets it once it is done.
+    herdr.omp_says(1, AgentState::Idle, 3);
+    assert_eq!(herdr.reloads(soon()).as_ref(), Some(&ids[1]));
+    ended(&mut herdr, ids[1].clone(), false);
+
+    // One that was just starting has no add-on either.
+    herdr.detects(4, Agent::Omp, AgentState::Idle);
+    herdr.runs_omp(4, OMP_INPUT);
+    herdr.terminal(&ids[4]).agent_incarnation += 1;
+    assert_eq!(herdr.reloads(soon()).as_ref(), Some(&ids[4]));
+    ended(&mut herdr, ids[4].clone(), false);
+
+    // Another run has read the add-on when it started.
+    herdr.app.agent_messages.late_omps.end_start_time();
+    herdr.runs_omp(3, OMP_INPUT);
+    herdr.terminal(&ids[3]).agent_incarnation += 1;
+    assert_eq!(
+        herdr.reloads(Instant::now() + Duration::from_secs(600)),
+        None
+    );
+    assert_eq!(herdr.app.agent_messages.late_omps.deadline(), None);
 }

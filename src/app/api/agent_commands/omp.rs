@@ -205,7 +205,8 @@ fn talk(
     })
     .map_err(|err| format!("could not listen to the agent's omp: {err}"))?;
     // Version 2 sends an answer over 1 MiB in pieces, where version 1 refuses
-    // it: some hundred models are more. An omp without it says so and goes on.
+    // it: some hundred models are more. An omp before 17.0.9 does not know the
+    // request and says so, without its id, and goes on.
     let requests = b"{\"id\":\"protocol\",\"type\":\"negotiate_protocol\",\"protocolVersion\":2}\n\
           {\"id\":\"commands\",\"type\":\"get_available_commands\"}\n\
           {\"id\":\"models\",\"type\":\"get_available_models\"}\n";
@@ -222,7 +223,7 @@ fn talk(
                 return Err("the agent's omp did not say what it has".to_owned());
             }
         };
-        if answer.id.as_deref() == Some("protocol") {
+        if answer.command.as_deref() == Some("negotiate_protocol") {
             continue;
         }
         let data = answer.data.filter(|_| answer.success).ok_or_else(|| {
@@ -296,6 +297,8 @@ struct Answer {
     #[serde(rename = "type")]
     kind: String,
     id: Option<String>,
+    /// The request it answers.
+    command: Option<String>,
     #[serde(default)]
     success: bool,
     data: Option<serde_json::Value>,

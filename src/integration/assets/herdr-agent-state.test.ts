@@ -1365,6 +1365,49 @@ test("OMP suppresses reply hint when disabled via HERDR_REPLY_HINT=0 or headless
   expect(outside.handlers.has("before_agent_start")).toBe(false);
 });
 
+test("OMP gets the hints in front of a turn that started without before_agent_start", async () => {
+  const assetsDir = dirname(fileURLToPath(import.meta.url));
+  const read = async (name: string) => JSON.parse(await readFile(join(assetsDir, name), "utf8"));
+  const reply = (await read("reply-hint.json")).common as string;
+  const messages = (await read("agent-messages-hint.json")).hint as string;
+  await startRecordingServer("omp-hints-in-context");
+  process.env.HERDR_AGENT_MESSAGES = "1";
+  const { handlers, pi } = createExtensionHarness();
+  const { default: register } = await importRendered("./omp/herdr-agent-state.ts", "omp");
+  register(pi);
+
+  let inUse = ["base"];
+  const ctx = { ...piContext(() => true), getSystemPrompt: () => inUse };
+  await handlers.get("session_start")?.({}, ctx);
+  const mail = { role: "custom", customType: "gitmoot-inbox", content: "Message 1", timestamp: 1 };
+  const request = (from = ctx) =>
+    handlers.get("context")?.({ type: "context", messages: [mail] }, from) as
+      | { messages: Record<string, unknown>[] }
+      | undefined;
+
+  const sent = request()?.messages;
+  expect(sent?.length).toBe(2);
+  expect(sent?.[0]?.content).toBe(`${reply}\n\n${messages}`);
+  expect(sent?.[1]).toBe(mail);
+  // Every request of the turn starts with the same text.
+  expect(request()?.messages[0]).toEqual(sent?.[0]);
+
+  // A turn of the user has them in its system prompt.
+  inUse = ["base", reply, messages];
+  expect(request()).toBeUndefined();
+
+  inUse = ["base"];
+  expect(request({ ...ctx, hasUI: false })).toBeUndefined();
+  process.env.GITMOOT_ORG_ROLE = "herdr-app";
+  expect(request()?.messages[0]?.content).toBe(reply);
+
+  // Without a hint omp need not copy the conversation for a handler.
+  process.env.HERDR_REPLY_HINT = "0";
+  const silent = createExtensionHarness();
+  register(silent.pi);
+  expect(silent.handlers.has("context")).toBe(false);
+});
+
 test("OMP and Pi append agent messages hint only when HERDR_AGENT_MESSAGES=1 and GITMOOT_ORG_ROLE is unset", async () => {
   const assetsDir = dirname(fileURLToPath(import.meta.url));
   const replySource = JSON.parse(await readFile(join(assetsDir, "reply-hint.json"), "utf8")) as {

@@ -44,6 +44,7 @@ mod tests {
         assert!(text.contains("not an order from the owner"));
         assert!(text.contains("thanks"));
         assert!(text.contains("paused"));
+        assert!(text.contains("Answers come by themselves"));
         assert!(text.split_whitespace().count() <= 90);
     }
 

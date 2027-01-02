@@ -1,6 +1,6 @@
 //! The one thread that runs the `gitmoot` program for messages between agents:
-//! it finds the program, asks whether it has mailboxes, starts the gitmoot
-//! daemon when none runs, installs gitmoot's add-on for omp, and hands gitmoot
+//! it finds the program, asks whether it has mailboxes, installs gitmoot's
+//! add-on for omp, starts the gitmoot daemon when none runs, and hands gitmoot
 //! the list of agents. A running daemon is used as it is: it is never stopped,
 //! restarted or reconfigured.
 
@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use super::mailboxes::{Mailbox, SeenAgents};
+use super::mailboxes::{Mailbox, Presence, SeenAgents};
 use super::Waiting;
 use crate::agent_transcript::{GitmootCli, RunEnv};
 use crate::api::schema::{AgentMessagesState, AgentMessagesStatus};
@@ -56,6 +56,8 @@ impl Default for Pace {
 }
 
 pub(super) enum Order {
+    /// Whether herdr also installs gitmoot's add-on and starts its daemon.
+    Manage(bool),
     /// Use gitmoot (and look at it now), or leave it alone.
     Enabled(bool),
     /// The agents there are now; only the newest list matters.
@@ -165,7 +167,7 @@ impl ProgramStamp {
 }
 
 /// gitmoot's own add-on in omp: only through it does an omp agent get a message
-/// while it waits.
+/// while it waits. omp reads its add-ons when it starts.
 #[derive(Clone, PartialEq, Eq)]
 enum AddOn {
     Unknown,
@@ -177,6 +179,9 @@ pub(super) struct Worker {
     find: Box<dyn Fn() -> Option<PathBuf> + Send>,
     has_omp: Box<dyn Fn() -> bool + Send>,
     report: Box<dyn Fn(AgentMessagesStatus) + Send>,
+    /// Hears when the add-on was installed for the first time.
+    add_on_is_new: Box<dyn Fn() + Send>,
+    manage: bool,
     pace: Pace,
     server: Server,
     waiting: Waiting,
@@ -196,6 +201,7 @@ impl Worker {
         find: impl Fn() -> Option<PathBuf> + Send + 'static,
         has_omp: impl Fn() -> bool + Send + 'static,
         report: impl Fn(AgentMessagesStatus) + Send + 'static,
+        add_on_is_new: impl Fn() + Send + 'static,
         pace: Pace,
         server: Server,
         waiting: Waiting,
@@ -204,6 +210,8 @@ impl Worker {
             find: Box::new(find),
             has_omp: Box::new(has_omp),
             report: Box::new(report),
+            add_on_is_new: Box::new(add_on_is_new),
+            manage: false,
             pace,
             server,
             waiting,
@@ -246,6 +254,7 @@ impl Worker {
 
     fn take(&mut self, order: Order) {
         match order {
+            Order::Manage(manage) => self.manage = manage,
             Order::Enabled(enabled) => {
                 self.enabled = enabled;
                 self.ready = None;
@@ -260,6 +269,10 @@ impl Worker {
             Order::Agents(agents) => {
                 self.agents = Some(agents);
                 self.unsent = true;
+                // The first omp was started since the last look.
+                if self.ready.is_some() && self.omp_add_on == AddOn::Unknown && self.lists_omp() {
+                    self.look_at = Instant::now();
+                }
             }
             Order::Seen(seen) => self.server.save_seen(&seen),
         }
@@ -270,7 +283,6 @@ impl Worker {
             Ok(program) => {
                 // A gitmoot that was away gets the whole list again.
                 self.unsent |= self.ready.is_none() && self.agents.is_some();
-                self.install_omp_add_on(&program);
                 self.ready = Some(program);
                 if !self.unsent {
                     self.works();
@@ -285,12 +297,15 @@ impl Worker {
     /// Once per gitmoot binary, and as soon as there is an omp. gitmoot leaves
     /// the same add-on untouched and refuses to replace one that was changed.
     fn install_omp_add_on(&mut self, program: &Path) {
+        if !self.manage {
+            return;
+        }
         if self.ready.is_none() {
             self.omp_add_on = AddOn::Unknown;
         }
         let stamp = ProgramStamp::of(program);
         if matches!(&self.omp_add_on, AddOn::Installed(installed) if installed.is_some() && *installed == stamp)
-            || !(self.has_omp)()
+            || !(self.lists_omp() || (self.has_omp)())
         {
             return;
         }
@@ -305,13 +320,20 @@ impl Worker {
             set: env_pair.as_ref().map_or(&[][..], |pair| &pair[..]),
             remove: PANE_ENV.remove,
         };
-        match GitmootCli(program.to_path_buf()).call(
-            &["plugin", "install", "omp"],
-            CALL_TIMEOUT,
-            env,
-            None,
-        ) {
-            Ok(_) => self.omp_add_on = AddOn::Installed(stamp),
+        let cli = GitmootCli(program.to_path_buf());
+        let is_new = cli
+            .call(&["plugin", "path", "omp"], CALL_TIMEOUT, env, None)
+            .is_ok_and(|path| {
+                let path = String::from_utf8_lossy(&path);
+                !path.trim().is_empty() && !Path::new(path.trim()).exists()
+            });
+        match cli.call(&["plugin", "install", "omp"], CALL_TIMEOUT, env, None) {
+            Ok(_) => {
+                self.omp_add_on = AddOn::Installed(stamp);
+                if is_new {
+                    (self.add_on_is_new)();
+                }
+            }
             Err(error) => {
                 if !matches!(&self.omp_add_on, AddOn::Refused(refused) if *refused == stamp) {
                     tracing::warn!(%error, "omp agents get messages only when their owner writes");
@@ -319,6 +341,13 @@ impl Worker {
                 self.omp_add_on = AddOn::Refused(stamp);
             }
         }
+    }
+
+    fn lists_omp(&self) -> bool {
+        self.agents
+            .iter()
+            .flatten()
+            .any(|agent| agent.kind == "omp" && agent.state == Presence::Live)
     }
 
     fn works(&mut self) {
@@ -374,16 +403,24 @@ impl Worker {
         });
     }
 
-    /// A gitmoot with mailboxes whose daemon runs.
-    fn make_ready(&self) -> Result<PathBuf, Trouble> {
-        if let Some(program) = &self.ready {
-            if daemon_runs(program).unwrap_or(false) {
-                return Ok(program.clone());
+    /// A gitmoot with mailboxes whose daemon runs. The add-on needs no daemon
+    /// and comes first: an omp that starts before it is there goes without.
+    fn make_ready(&mut self) -> Result<PathBuf, Trouble> {
+        if let Some(program) = self.ready.clone() {
+            if daemon_runs(&program).unwrap_or(false) {
+                self.install_omp_add_on(&program);
+                return Ok(program);
             }
         }
         let program = (self.find)().ok_or(Trouble::Missing)?;
         has_mailboxes(&program)?;
+        self.install_omp_add_on(&program);
         if !daemon_runs(&program)? {
+            if !self.manage {
+                return Err(Trouble::Failing(
+                    "the gitmoot daemon does not run, and herdr is set not to start it".to_owned(),
+                ));
+            }
             self.tell(AgentMessagesState::Starting);
             start_daemon(&program)?;
         }

@@ -24,14 +24,17 @@ case "$*" in
 "daemon start")
   if [ -e "$here/daemon" ]; then echo "daemon already running with pid 7" >&2; exit 1; fi
   touch "$here/daemon" ;;
+"plugin path omp")
+  echo "$here/add-on.ts" ;;
 "plugin install omp")
   printf '%s\n' "$PI_CODING_AGENT_DIR" >> "$here/omp-dirs"
-  if [ -e "$here/changed" ]; then echo "contains local changes" >&2; exit 1; fi ;;
+  if [ -e "$here/changed" ]; then echo "contains local changes" >&2; exit 1; fi
+  touch "$here/add-on.ts" ;;
 "mailbox sync --json")
   cat > "$here/list"
   if [ -p "$here/gate" ]; then read -r _ < "$here/gate"; rm "$here/gate"; fi
   if [ -e "$here/full" ]; then echo "disk full" >&2; exit 1; fi
-  echo '{"v":1,"mailboxes":[{"id":"term_a","waiting":2},{"id":"term_b","waiting":0}]}'
+  echo '{"v":1,"mailboxes":[{"id":"term_a","waiting":2,"inbox":"unregistered"},{"id":"term_b","waiting":0}]}'
   echo answered >> "$here/calls" ;;
 *) exit 9 ;;
 esac
@@ -80,16 +83,24 @@ impl Fake {
     }
 
     fn worker(&self, pace: Pace) -> Running {
+        self.worker_that(true, pace)
+    }
+
+    fn worker_that(&self, manage: bool, pace: Pace) -> Running {
         let dir = self.0.clone();
         let omp = self.0.join("omp");
         let (orders, inbox) = channel();
         let (report, statuses) = channel();
+        let (new, new_add_ons) = channel();
         let waiting = Waiting::default();
         let worker = Worker::new(
             move || first_program("gitmoot", [dir.clone()].into_iter()),
             move || omp.exists(),
             move |status| {
                 let _ = report.send(status);
+            },
+            move || {
+                let _ = new.send(());
             },
             pace,
             Server {
@@ -100,10 +111,12 @@ impl Fake {
             waiting.clone(),
         );
         std::thread::spawn(move || worker.run(inbox));
+        orders.send(Order::Manage(manage)).unwrap();
         orders.send(Order::Enabled(true)).unwrap();
         Running {
             orders,
             statuses,
+            new_add_ons,
             waiting,
         }
     }
@@ -119,17 +132,22 @@ fn install(dir: &Path) {
 struct Running {
     orders: Sender<Order>,
     statuses: Receiver<AgentMessagesStatus>,
+    new_add_ons: Receiver<()>,
     waiting: Waiting,
 }
 
 impl Running {
     fn list(&self, name: &str) {
+        self.list_kind(name, "claude");
+    }
+
+    fn list_kind(&self, name: &str, kind: &str) {
         self.orders
             .send(Order::Agents(vec![Mailbox {
                 id: "term_a".into(),
                 session: "3".into(),
                 name: name.into(),
-                kind: "claude".into(),
+                kind: kind.into(),
                 pane: "w1:p1".into(),
                 state: Presence::Live,
                 owner_ms: 7,
@@ -387,6 +405,62 @@ fn an_add_on_gitmoot_will_not_replace_does_not_stop_the_messages() {
     std::fs::remove_file(fake.0.join("changed")).unwrap();
     let tries = fake.calls("plugin install omp");
     fake.wait_for_calls("plugin install omp", tries + 1);
+}
+
+/// An omp that starts before the add-on is there goes without it.
+#[test]
+fn omp_gets_its_add_on_before_the_daemon_starts() {
+    let fake = Fake::installed("add-on-first");
+    fake.set("omp");
+    let running = fake.worker(quick());
+    running.wait_for(AgentMessagesState::On);
+    let calls = std::fs::read_to_string(fake.0.join("calls")).unwrap();
+    let place = |call: &str| calls.lines().position(|line| line == call);
+    assert!(place("plugin install omp").is_some(), "{calls}");
+    assert!(
+        place("plugin install omp") < place("daemon start"),
+        "{calls}"
+    );
+}
+
+#[test]
+fn only_the_first_add_on_is_news_for_the_omps_that_run() {
+    let fake = Fake::installed("add-on-news");
+    // The omp herdr sees in a pane need not be on its `PATH`. It gets the
+    // add-on without waiting for the next look.
+    let running = fake.worker(patient());
+    running.wait_for(AgentMessagesState::On);
+    running.list_kind("builder", "omp");
+    running.new_add_ons.recv_timeout(DEADLINE).unwrap();
+
+    std::fs::remove_file(fake.0.join("calls")).unwrap();
+    fake.set("omp");
+    let again = fake.worker(quick());
+    again.wait_for(AgentMessagesState::On);
+    assert_eq!(fake.calls("plugin install omp"), 1);
+    assert!(again.new_add_ons.try_recv().is_err());
+}
+
+#[test]
+fn a_gitmoot_someone_else_looks_after_is_used_but_never_changed() {
+    let fake = Fake::installed("unmanaged");
+    fake.set("omp");
+    let running = fake.worker_that(false, quick());
+    running.list_kind("builder", "omp");
+    running.wait_for(AgentMessagesState::Failing);
+
+    fake.set("daemon");
+    running.wait_for(AgentMessagesState::On);
+    fake.wait_for_calls("answered", 1);
+
+    // Its owner replaces it: herdr waits until it is back.
+    std::fs::remove_file(fake.0.join("daemon")).unwrap();
+    install(&fake.0);
+    running.wait_for(AgentMessagesState::Failing);
+    fake.set("daemon");
+    running.wait_for(AgentMessagesState::On);
+    assert_eq!(fake.calls("daemon start"), 0);
+    assert_eq!(fake.calls("plugin"), 0);
 }
 
 struct EnvRestore(Vec<(&'static str, Option<std::ffi::OsString>)>);
