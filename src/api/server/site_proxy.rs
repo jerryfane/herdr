@@ -72,7 +72,8 @@ struct ProxyTimeouts {
     http_body_total: Duration,
     stream_req_body_total: Duration,
     ws_idle: Duration,
-    ws_write_stall: Duration,
+    /// How long a client may take nothing while data waits for it.
+    write_stall: Duration,
     ws_write_max_frame: Duration,
     ws_reverify: Duration,
     poll_step: Duration,
@@ -86,7 +87,7 @@ impl Default for ProxyTimeouts {
             http_body_total: HTTP_BODY_TIMEOUT,
             stream_req_body_total: STREAM_REQ_BODY_TIMEOUT,
             ws_idle: WS_IDLE_TIMEOUT,
-            ws_write_stall: HEADER_READ_TIMEOUT,
+            write_stall: HEADER_READ_TIMEOUT,
             ws_write_max_frame: WS_WRITE_MAX_FRAME_TIMEOUT,
             ws_reverify: WS_REVERIFY_INTERVAL,
             poll_step: WS_POLL_STEP,
@@ -1947,6 +1948,7 @@ where
             truncated: &mut truncated,
             running,
             cancel: &lease.cancel,
+            write_stall: timeouts.write_stall,
             line_cut: false,
         };
 
@@ -1988,6 +1990,7 @@ where
         &lease.cancel,
         running,
         guard,
+        timeouts.write_stall,
     );
     Ok(())
 }
@@ -1998,13 +2001,15 @@ fn is_api_stream_closed(stream: &mut ApiStream) -> bool {
 
 /// Writes one stream line, however slowly the client reads it, and keeps asking
 /// meanwhile whether the stream may go on: a client that stopped reading must not
-/// hold the slot of a stream that was cancelled.
+/// hold the slot of a stream that was cancelled. One that takes nothing for
+/// `write_stall` is given up, as on a WebSocket.
 fn write_http_stream_event(
     stream: &mut ApiStream,
     event: &SiteHttpStreamEvent,
     cancel: &AtomicBool,
     running: &AtomicBool,
     guard: &mut Option<SiteStreamGuard<'_>>,
+    write_stall: Duration,
 ) -> Result<(), ProxyError> {
     let mut line = serde_json::to_vec(event)
         .map_err(|err| proxy_err("site_closed", format!("failed to encode json: {err}")))?;
@@ -2012,15 +2017,20 @@ fn write_http_stream_event(
     let closed = |err: std::io::Error| proxy_err("site_closed", err.to_string());
     stream.set_polling(true).map_err(closed)?;
     let mut written = 0;
+    let mut last_progress = Instant::now();
     let mut backoff = Duration::from_millis(1);
     while written < line.len() {
         match stream.poll_write(&line[written..]).map_err(closed)? {
             ApiStreamWrite::Written(n) => {
                 written += n;
+                last_progress = Instant::now();
                 backoff = Duration::from_millis(1);
             }
             ApiStreamWrite::Pending => {
                 check_stream_alive(cancel, running, guard)?;
+                if last_progress.elapsed() >= write_stall {
+                    return Err(proxy_err("site_closed", "client stopped reading"));
+                }
                 std::thread::sleep(backoff);
                 backoff = (backoff * 2).min(WS_POLL_STEP);
             }
@@ -2073,6 +2083,7 @@ struct StreamBodySink<'a> {
     truncated: &'a mut bool,
     running: &'a AtomicBool,
     cancel: &'a AtomicBool,
+    write_stall: Duration,
     /// Writing stopped inside a line; nothing may follow it.
     line_cut: bool,
 }
@@ -2102,7 +2113,14 @@ impl HttpBodySink for StreamBodySink<'_> {
                 data_base64: base64::engine::general_purpose::STANDARD.encode(slice),
             };
             self.line_cut = true;
-            write_http_stream_event(self.stream, &evt, self.cancel, self.running, guard)?;
+            write_http_stream_event(
+                self.stream,
+                &evt,
+                self.cancel,
+                self.running,
+                guard,
+                self.write_stall,
+            )?;
             self.line_cut = false;
             *self.bytes_sent = self.bytes_sent.saturating_add(slice.len() as u64);
         }
@@ -2928,7 +2946,7 @@ fn flush_client_out(
                 }
             }
             Ok(ApiStreamWrite::Pending) => {
-                if pending.last_progress.elapsed() >= timeouts.ws_write_stall
+                if pending.last_progress.elapsed() >= timeouts.write_stall
                     || pending.started_at.elapsed() >= timeouts.ws_write_max_frame
                 {
                     *slot = None;
@@ -2975,7 +2993,7 @@ fn flush_upstream_out(
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                if pending.last_progress.elapsed() >= timeouts.ws_write_stall
+                if pending.last_progress.elapsed() >= timeouts.write_stall
                     || pending.started_at.elapsed() >= timeouts.ws_write_max_frame
                 {
                     *slot = None;
@@ -4982,21 +5000,12 @@ mod tests {
         );
     }
 
-    /// A client that stopped reading keeps a line half written. The stream must
-    /// still notice that it was cancelled, and give its slot back.
+    /// A client connection whose send buffer is far smaller than one body line.
     #[cfg(unix)]
-    #[test]
-    fn cancelled_http_stream_releases_slot_while_client_does_not_read() {
+    fn narrow_client() -> (std::os::unix::net::UnixStream, ApiStream) {
         use std::os::fd::AsRawFd as _;
 
-        let mut answer = b"HTTP/1.1 200 OK\r\nContent-Length: 65536\r\n\r\n".to_vec();
-        answer.resize(answer.len() + 65536, b'x');
-        let (port, upstream) = spawn_raw_http_server(answer);
-        let registry = SiteRegistry::new();
-        let (site, _) = registry.open_owner_port("w1:p1", port).expect("open port");
-
-        let (mut client, server) = std::os::unix::net::UnixStream::pair().unwrap();
-        // Far smaller than one body line.
+        let (client, server) = std::os::unix::net::UnixStream::pair().unwrap();
         let send_buffer: libc::c_int = 4608;
         let rc = unsafe {
             libc::setsockopt(
@@ -5015,6 +5024,79 @@ mod tests {
         api_stream
             .set_send_timeout(Some(Duration::from_millis(100)))
             .unwrap();
+        (client, api_stream)
+    }
+
+    /// A client that stays connected but takes nothing more must not keep its
+    /// slot until it disconnects.
+    #[cfg(unix)]
+    #[test]
+    fn http_stream_releases_slot_when_client_stops_reading() {
+        let mut answer = b"HTTP/1.1 200 OK\r\nContent-Length: 65536\r\n\r\n".to_vec();
+        answer.resize(answer.len() + 65536, b'x');
+        let (port, upstream) = spawn_raw_http_server(answer);
+        let registry = SiteRegistry::new();
+        let (site, _) = registry.open_owner_port("w1:p1", port).expect("open port");
+        let (client, mut api_stream) = narrow_client();
+
+        // Ends a stream without the limit, so that a failing test does not hang.
+        let started = Instant::now();
+        let mut stop_late = |_: bool| {
+            (started.elapsed() > Duration::from_secs(10))
+                .then(|| ("guest_revoked".to_string(), "too late".to_string()))
+        };
+        let mut guard: Option<SiteStreamGuard<'_>> = Some(&mut stop_late);
+        serve_site_http_stream_with_timeouts(
+            &registry,
+            &mut api_stream,
+            "stalled1".into(),
+            SiteHttpStreamParams {
+                pane_id: "w1:p1".into(),
+                site_id: site.id,
+                method: "GET".into(),
+                path: "/large".into(),
+                headers: vec![],
+                body_base64: None,
+                stream_body: false,
+                max_body_bytes: None,
+                download: true,
+            },
+            |_| {
+                Ok(SitePaneTarget {
+                    pane_id: "w1:p1".into(),
+                    shell_pid: None,
+                    site_token: None,
+                })
+            },
+            &Arc::new(AtomicBool::new(true)),
+            &mut guard,
+            ProxyTimeouts {
+                write_stall: Duration::from_millis(300),
+                ..ProxyTimeouts::default()
+            },
+        )
+        .unwrap();
+
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "a client that reads nothing must be given up"
+        );
+        assert_eq!(registry.lock().http_total, 0);
+        drop(client);
+        let _ = upstream.join();
+    }
+
+    /// A client that stopped reading keeps a line half written. The stream must
+    /// still notice that it was cancelled, and give its slot back.
+    #[cfg(unix)]
+    #[test]
+    fn cancelled_http_stream_releases_slot_while_client_does_not_read() {
+        let mut answer = b"HTTP/1.1 200 OK\r\nContent-Length: 65536\r\n\r\n".to_vec();
+        answer.resize(answer.len() + 65536, b'x');
+        let (port, upstream) = spawn_raw_http_server(answer);
+        let registry = SiteRegistry::new();
+        let (site, _) = registry.open_owner_port("w1:p1", port).expect("open port");
+        let (mut client, mut api_stream) = narrow_client();
 
         let mut received = Vec::new();
         let mut asked_inside_line = false;
