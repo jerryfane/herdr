@@ -1115,10 +1115,55 @@ pub(super) fn process_start_time(pid: u32) -> Option<std::time::SystemTime> {
 
 /// Whether `program` is still the file that process `pid` was started from.
 pub(super) fn runs_unchanged_program(pid: u32, program: &Path) -> Option<bool> {
-    Some(super::unix_common::file_unchanged(
-        program,
-        process_start_time(pid)?,
-    ))
+    use std::os::unix::fs::MetadataExt as _;
+
+    let (device, inode) = running_program_file(pid)?;
+    // The kernel gives the device of a file as `u32`, `stat` as `i32`.
+    let same = |file: std::fs::Metadata| (file.dev() as u32, file.ino()) == (device, inode);
+    Some(std::fs::metadata(program).is_ok_and(same))
+}
+
+/// `struct proc_regionwithpathinfo` of `<sys/proc_info.h>`, which `libc` lacks.
+#[repr(C)]
+struct RegionWithPath {
+    protection: [u32; 4],
+    offset: u64,
+    counts: [u32; 14],
+    address: u64,
+    size: u64,
+    file: libc::vnode_info_path,
+}
+
+/// Device and inode of the file that process `pid` runs, also when another
+/// file took its name since.
+fn running_program_file(pid: u32) -> Option<(u32, u64)> {
+    const PROC_PIDREGIONPATHINFO: libc::c_int = 8;
+    // The program itself is mapped first, below everything it loads.
+    const MAX_REGIONS: usize = 16;
+
+    let size = std::mem::size_of::<RegionWithPath>() as libc::c_int;
+    let mut address = 0;
+    for _ in 0..MAX_REGIONS {
+        let mut region: RegionWithPath = unsafe { std::mem::zeroed() };
+        let ret = unsafe {
+            libc::proc_pidinfo(
+                pid as libc::c_int,
+                PROC_PIDREGIONPATHINFO,
+                address,
+                &mut region as *mut _ as *mut libc::c_void,
+                size,
+            )
+        };
+        if ret != size {
+            return None;
+        }
+        let file = &region.file.vip_vi.vi_stat;
+        if file.vst_ino != 0 {
+            return Some((file.vst_dev, file.vst_ino));
+        }
+        address = region.address.checked_add(region.size)?;
+    }
+    None
 }
 
 fn procargs2_argv_start(rest: &[u8]) -> Option<usize> {
@@ -1428,6 +1473,45 @@ pub fn process_exists(pid: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Run as a program of its own by the test below.
+    #[test]
+    #[ignore = "waits for its input to end"]
+    fn waits_for_its_input_to_end() {
+        std::io::copy(&mut std::io::stdin(), &mut std::io::sink()).unwrap();
+    }
+
+    /// Not a copy of a system program: macOS may refuse to run one.
+    #[test]
+    fn a_program_touched_while_it_runs_is_the_same_and_a_new_one_is_not() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = std::env::temp_dir().join(format!("herdr-running-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (program, next) = (dir.join("omp"), dir.join("next"));
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let own = std::env::current_exe().unwrap();
+        std::fs::copy(&own, &program).unwrap();
+        std::fs::copy(&own, &next).unwrap();
+        let mut child = Command::new(&program)
+            .args(["--ignored", "--exact"])
+            .arg(format!("{module}::waits_for_its_input_to_end"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        // As a check by the system at the first run does it.
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let same = runs_unchanged_program(pid, &program);
+        std::fs::rename(&next, &program).unwrap();
+        let replaced = runs_unchanged_program(pid, &program);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let gone = runs_unchanged_program(pid, &program);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!((same, replaced, gone), (Some(true), Some(false), None));
+    }
 
     /// A child looks like the process that forked it until it runs its own program,
     /// so a stop that took the first match could ask the child instead of the agent.
