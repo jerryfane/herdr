@@ -34,6 +34,7 @@ mod subagents;
 #[cfg(test)]
 pub(crate) mod tests;
 pub(crate) mod topics;
+pub(crate) mod web_images;
 
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
@@ -52,6 +53,7 @@ use crate::api::schema::{
 };
 use archive::{Archive, ARCHIVED};
 use index::{read_line, Kind, Record, SessionIndex};
+use inline_images::ReplyImage;
 use normalize::{
     AssistantLine, CompactionLine, NoteLine, RefusalLine, ResultLine, StampLine, SuggestionLine,
     SuggestionStateLine, UserLine, SUMMARY_TEXT,
@@ -479,15 +481,14 @@ fn resolve_scope<'a>(
     }
 }
 
-/// Whether `target_path` (already normalized via [`inline_images::normalize_local_image_path`])
-/// is explicitly referenced by any assistant `reply` entry on the active visible
+/// Whether `image` is explicitly referenced by any assistant `reply` entry on the active visible
 /// branch of `path`'s conversation (or its selected `topic`, `subagent`, or
 /// `review`). User prompts, thinking, tool calls, summaries, notes, and
 /// inactive branches never authorize an image.
 pub(crate) fn contains_reply_image(
     path: &Path,
     scope: &ImageScope,
-    target_path: &Path,
+    image: &ReplyImage,
 ) -> Result<bool, TranscriptError> {
     match resolve_scope(
         path,
@@ -496,16 +497,16 @@ pub(crate) fn contains_reply_image(
         scope.review.as_deref(),
     )? {
         ResolvedScope::Review { session, run_id } => {
-            gitmoot_reviews::review_contains_reply_image(&session, run_id, target_path)
+            gitmoot_reviews::review_contains_reply_image(&session, run_id, image)
         }
         ResolvedScope::Subagent { child_session } => {
             with_history(&child_session, &Relays::None, |view, archive| {
-                view.history_contains_reply_image(target_path, archive)
+                view.history_contains_reply_image(image, archive)
             })
         }
         ResolvedScope::Session { session, .. } => {
             match with_history(&session, &Relays::None, |view, archive| {
-                view.history_contains_reply_image(target_path, archive)
+                view.history_contains_reply_image(image, archive)
             }) {
                 Err(TranscriptError::Unavailable(error))
                     if error.kind() == std::io::ErrorKind::NotFound
@@ -3012,10 +3013,10 @@ impl View<'_> {
     /// `archive` holds; `Reach::Part` asks for a part it lacks.
     fn history_contains_reply_image(
         &self,
-        target_path: &Path,
+        image: &ReplyImage,
         archive: Option<&Archive>,
     ) -> Result<Reach<bool>, TranscriptError> {
-        if self.contains_reply_image(target_path)? {
+        if self.contains_reply_image(image)? {
             return Ok(Reach::Done(true));
         }
         let Some((from, part)) = self.archived_from() else {
@@ -3025,7 +3026,7 @@ impl View<'_> {
             return Ok(Reach::Part(part));
         };
         self.with_older(archive, from, |view, next| {
-            let found = view.contains_reply_image(target_path)?;
+            let found = view.contains_reply_image(image)?;
             Ok(match next {
                 Some(part) if !found => Reach::Part(part),
                 _ => Reach::Done(found),
@@ -3034,9 +3035,9 @@ impl View<'_> {
     }
 
     /// Whether any assistant `reply` entry on the active visible branch
-    /// explicitly references `target_path` as an inline image. Scans newest
+    /// explicitly references `image` as an inline image. Scans newest
     /// first so recent replies match on the first record.
-    pub(super) fn contains_reply_image(&self, target_path: &Path) -> Result<bool, TranscriptError> {
+    pub(super) fn contains_reply_image(&self, image: &ReplyImage) -> Result<bool, TranscriptError> {
         // The rest of a view with archived records is what the caller tried.
         let own = self
             .older
@@ -3057,11 +3058,7 @@ impl View<'_> {
             let Some(reply) = assistant_reply_text(&line.message) else {
                 continue;
             };
-            if inline_images::reply_may_contain_image(&reply)
-                && inline_images::extract_local_image_paths(&reply)
-                    .iter()
-                    .any(|p| p == target_path)
-            {
+            if image.is_shown_in(&reply) {
                 return Ok(true);
             }
         }

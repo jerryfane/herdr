@@ -521,6 +521,7 @@ mod tests {
                 site_proxy: false,
                 agent_files: false,
                 agent_commands: false,
+                transcript_web_images: false,
             }),
         }
     }

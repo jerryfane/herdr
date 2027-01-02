@@ -168,6 +168,8 @@ struct PeerRouteState {
     agent_prompt_expected_occupant: AtomicBool,
     /// The peer's latest poll advertised `transcript_images`.
     transcript_images: AtomicBool,
+    /// The peer's latest poll advertised `transcript_web_images`.
+    transcript_web_images: AtomicBool,
     /// Whether the peer serves `prompt_log.*`: unknown until first poll (or
     /// after a remote boot change), then observed supported or unsupported.
     prompt_log_support: AtomicU8,
@@ -204,6 +206,7 @@ impl PeerRoute {
                 agent_transcript_review: AtomicBool::new(false),
                 agent_prompt_expected_occupant: AtomicBool::new(false),
                 transcript_images: AtomicBool::new(false),
+                transcript_web_images: AtomicBool::new(false),
                 prompt_log_support: AtomicU8::new(PROMPT_LOG_UNKNOWN),
             }),
             presentation: None,
@@ -316,6 +319,10 @@ impl PeerRoute {
             capabilities.is_some_and(|capabilities| capabilities.transcript_images),
             Ordering::Release,
         );
+        self.state.transcript_web_images.store(
+            capabilities.is_some_and(|capabilities| capabilities.transcript_web_images),
+            Ordering::Release,
+        );
         let prompt_log_support = if capabilities.is_some_and(|capabilities| capabilities.prompt_log)
         {
             PROMPT_LOG_SUPPORTED
@@ -408,6 +415,11 @@ impl PeerRoute {
     /// peer, or one whose boot changed since its last poll, is not.
     pub(crate) fn transcript_images(&self) -> bool {
         self.state.transcript_images.load(Ordering::Acquire)
+    }
+
+    /// Likewise whether that serves images on the web.
+    pub(crate) fn transcript_web_images(&self) -> bool {
+        self.state.transcript_web_images.load(Ordering::Acquire)
     }
 
     /// Whether the peer is known NOT to serve `prompt_log.*` on its current
@@ -586,6 +598,9 @@ impl PeerRoute {
                     .agent_prompt_expected_occupant
                     .store(false, Ordering::Release);
                 self.state.transcript_images.store(false, Ordering::Release);
+                self.state
+                    .transcript_web_images
+                    .store(false, Ordering::Release);
                 self.state
                     .prompt_log_support
                     .store(PROMPT_LOG_UNKNOWN, Ordering::Release);

@@ -202,6 +202,7 @@ const CHAT_CAPABILITIES: &[&str] = &[
     "agent_background_work",
     "gram_reply",
     "transcript_images",
+    "transcript_web_images",
     "transcript_compacting",
     "pane_show_tool",
     "pane_show_tool_url",

@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 
+use crate::agent_transcript::inline_images::ReplyImage;
 use crate::agent_transcript::{self, ImageScope, Page, PageRequest, ReplyLimit};
 use crate::api::schema::{
     AgentTranscriptImageParams, AgentTranscriptParams, ErrorBody, Method, Request, ResponseResult,
@@ -20,23 +21,26 @@ use super::responses::{encode_error, encode_error_body, encode_success};
 /// image loads never spawns unbounded OS threads or exhausts memory.
 const MAX_INFLIGHT_IMAGE_READS: usize = 16;
 static INFLIGHT_IMAGE_READS: AtomicUsize = AtomicUsize::new(0);
+/// Those for images on the web, counted by themselves: a slow site must not
+/// keep local images away.
+static INFLIGHT_WEB_IMAGES: AtomicUsize = AtomicUsize::new(0);
 
-struct InFlightImageGuard;
+struct InFlightImageGuard(&'static AtomicUsize);
 
 impl InFlightImageGuard {
-    fn try_acquire() -> Option<Self> {
-        let mut current = INFLIGHT_IMAGE_READS.load(Ordering::Acquire);
+    fn try_acquire(inflight: &'static AtomicUsize) -> Option<Self> {
+        let mut current = inflight.load(Ordering::Acquire);
         loop {
             if current >= MAX_INFLIGHT_IMAGE_READS {
                 return None;
             }
-            match INFLIGHT_IMAGE_READS.compare_exchange_weak(
+            match inflight.compare_exchange_weak(
                 current,
                 current + 1,
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => return Some(Self),
+                Ok(_) => return Some(Self(inflight)),
                 Err(actual) => current = actual,
             }
         }
@@ -45,7 +49,7 @@ impl InFlightImageGuard {
 
 impl Drop for InFlightImageGuard {
     fn drop(&mut self) {
-        INFLIGHT_IMAGE_READS.fetch_sub(1, Ordering::Release);
+        self.0.fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -207,15 +211,15 @@ impl TranscriptSource {
     }
 
     /// Whether any assistant `reply` entry in this agent's transcript (under
-    /// `scope`) explicitly references `target_path`. Disk I/O: worker thread only.
+    /// `scope`) explicitly references `image`. Disk I/O: worker thread only.
     pub(crate) fn contains_reply_image(
         &self,
         scope: &ImageScope,
-        target_path: &Path,
+        image: &ReplyImage,
     ) -> Result<bool, TranscriptReadError> {
         match &self.kind {
             TranscriptKind::Omp { path, .. } => {
-                agent_transcript::contains_reply_image(path, scope, target_path)
+                agent_transcript::contains_reply_image(path, scope, image)
                     .map_err(TranscriptReadError::Read)
             }
             TranscriptKind::Agy {
@@ -232,7 +236,7 @@ impl TranscriptSource {
                     #[cfg(test)]
                     direct_path.as_deref(),
                 )?;
-                agent_transcript::agy::contains_reply_image(&path, scope, target_path)
+                agent_transcript::agy::contains_reply_image(&path, scope, image)
                     .map_err(TranscriptReadError::Read)
             }
             TranscriptKind::External {
@@ -248,7 +252,7 @@ impl TranscriptSource {
                     config_dirs,
                 )
                 .ok_or(TranscriptReadError::NoConversation)?;
-                agent_transcript::external::contains_reply_image(*format, &path, scope, target_path)
+                agent_transcript::external::contains_reply_image(*format, &path, scope, image)
                     .map_err(TranscriptReadError::Read)
             }
         }
@@ -491,13 +495,12 @@ impl App {
             }
             Method::AgentTranscriptImage(params) => {
                 let id = request.id;
-                let Some(normalized) =
-                    agent_transcript::inline_images::normalize_local_image_path(&params.path)
-                else {
+                let Some(image) = ReplyImage::parse(&params.path) else {
                     let _ = respond_to.send(encode_error(
                         id,
                         "invalid_params",
-                        "path must be a normalized local absolute image path without traversal",
+                        "path must be a normalized local absolute image path without traversal, \
+                         or an https address",
                     ));
                     return true;
                 };
@@ -509,7 +512,10 @@ impl App {
                         return true;
                     }
                 };
-                let Some(guard) = InFlightImageGuard::try_acquire() else {
+                let Some(guard) = InFlightImageGuard::try_acquire(match image {
+                    ReplyImage::Local(_) => &INFLIGHT_IMAGE_READS,
+                    ReplyImage::Web(_) => &INFLIGHT_WEB_IMAGES,
+                }) else {
                     let _ = respond_to.send(encode_error(
                         id,
                         "busy",
@@ -524,12 +530,8 @@ impl App {
                     crate::thread_spawn::spawn_named("herdr-transcript-image", move || {
                         let _guard = guard;
                         notify_omp_relocation(&mut source, terminal_id.as_ref(), &event_tx);
-                        let _ = reply.send(transcript_image_response(
-                            reply_id,
-                            &source,
-                            params,
-                            &normalized,
-                        ));
+                        let _ = reply
+                            .send(transcript_image_response(reply_id, &source, params, &image));
                     });
                 if let Err(err) = spawned {
                     tracing::warn!(err = %err, "failed to spawn transcript image reader");
@@ -567,14 +569,19 @@ fn transcript_image_response(
     id: String,
     source: &TranscriptSource,
     params: AgentTranscriptImageParams,
-    normalized_path: &Path,
+    image: &ReplyImage,
 ) -> String {
+    if let ReplyImage::Web(address) = image {
+        if let Err(error) = agent_transcript::web_images::check_address(address) {
+            return encode_error_body(id, error);
+        }
+    }
     let scope = ImageScope {
         topic: params.topic,
         subagent: params.subagent,
         review: params.review,
     };
-    let referenced = match source.contains_reply_image(&scope, normalized_path) {
+    let referenced = match source.contains_reply_image(&scope, image) {
         Ok(referenced) => referenced,
         Err(TranscriptReadError::NoConversation) => {
             return encode_error(
@@ -594,6 +601,19 @@ fn transcript_image_response(
             "image path is not referenced in an assistant reply of this transcript",
         );
     }
+    let normalized_path = match image {
+        ReplyImage::Local(path) => path,
+        ReplyImage::Web(address) => {
+            return match agent_transcript::web_images::respond(
+                address,
+                params.thumbnail,
+                params.offset.unwrap_or(0),
+            ) {
+                Ok(result) => encode_success(id, result),
+                Err(error) => encode_error_body(id, error),
+            };
+        }
+    };
     let read_path: PathBuf = if params.guest {
         // Guests may fetch any image explicitly referenced in an assistant reply
         // regardless of the agent's working directory. Canonicalize first so the
@@ -615,7 +635,7 @@ fn transcript_image_response(
             }
         }
     } else {
-        normalized_path.to_path_buf()
+        normalized_path.clone()
     };
     if let Some(thumb_params) = params.thumbnail {
         let image = match agent_transcript::inline_images::read_verified_image(&read_path) {
@@ -1144,7 +1164,7 @@ mod tests {
         thumbnail: Option<u32>,
         offset: Option<u64>,
     ) -> Value {
-        let normalized = agent_transcript::inline_images::normalize_local_image_path(path).unwrap();
+        let image = ReplyImage::parse(path).unwrap();
         let params = AgentTranscriptImageParams {
             target: source.agent.clone(),
             path: path.to_owned(),
@@ -1159,7 +1179,7 @@ mod tests {
             "img".into(),
             source,
             params,
-            &normalized,
+            &image,
         ))
         .unwrap()
     }
@@ -1317,6 +1337,82 @@ mod tests {
     }
 
     #[test]
+    fn transcript_image_serves_a_web_image_of_a_reply_like_a_local_one() {
+        use base64::Engine as _;
+
+        // The address is fetched already, so none of this asks the network.
+        let shown = "https://pictures.example/api-shot?size=1&kind=png";
+        let prompted = "https://pictures.example/api-prompted.png";
+        let coded = "https://pictures.example/api-coded.png";
+        let mut png = test_png_bytes(64, 48);
+        png.extend(vec![7u8; 600 * 1024]);
+        for address in [shown, prompted, coded] {
+            agent_transcript::web_images::keep_for_test(address, png.clone());
+        }
+
+        let mut session = Fixture::new("api-transcript-web-images");
+        session.user(&format!("Look at ![user]({prompted})"));
+        session.assistant(
+            vec![text(&format!(
+                "![Shot](https://pictures.example/api-shot?size=1&amp;kind=png) `![Code]({coded})` \
+                 ![Local](https://localhost/a.png) ![User](https://me:pw@pictures.example/a.png)"
+            ))],
+            "stop",
+        );
+        let source = TranscriptSource {
+            kind: TranscriptKind::Omp {
+                path: session.path.clone(),
+            },
+            agent: "omp".into(),
+            pane_id: "w1:p1".into(),
+            brokered_prompts: Vec::new(),
+            compacting: None,
+        };
+
+        let thumb = image_call(&source, shown, Some(32), None);
+        assert_eq!(
+            thumb["result"]["type"], "transcript_image_thumbnail",
+            "{thumb}"
+        );
+        assert_eq!(thumb["result"]["name"], "image.png");
+        assert_eq!(thumb["result"]["mime"], "image/png");
+        assert_eq!(thumb["result"]["size"], png.len());
+        assert_eq!(thumb["result"]["width"], 32);
+        assert_eq!(thumb["result"]["height"], 24);
+
+        let mut assembled = Vec::new();
+        for _ in 0..3 {
+            let chunk = image_call(&source, shown, None, Some(assembled.len() as u64));
+            assert_eq!(chunk["result"]["type"], "transcript_image_chunk", "{chunk}");
+            assert_eq!(chunk["result"]["offset"], assembled.len());
+            assert_eq!(chunk["result"]["size"], png.len());
+            assert_eq!(chunk["result"]["sha256"], thumb["result"]["sha256"]);
+            assembled.extend(
+                base64::engine::general_purpose::STANDARD
+                    .decode(chunk["result"]["data_base64"].as_str().unwrap())
+                    .unwrap(),
+            );
+        }
+        assert_eq!(assembled, png);
+        let past = image_call(&source, shown, None, Some(png.len() as u64 + 1));
+        assert_eq!(past["error"]["code"], "invalid_params", "{past}");
+
+        for (address, code) in [
+            (prompted, "image_not_referenced"),
+            (coded, "image_not_referenced"),
+            ("https://pictures.example/other.png", "image_not_referenced"),
+            ("https://localhost/a.png", "image_address_not_allowed"),
+            (
+                "https://me:pw@pictures.example/a.png",
+                "image_address_not_allowed",
+            ),
+        ] {
+            let refused = image_call(&source, address, None, None);
+            assert_eq!(refused["error"]["code"], code, "{address}: {refused}");
+        }
+    }
+
+    #[test]
     fn agy_transcript_image_authorizes_planner_reply_only() {
         let dir = std::env::temp_dir().join(format!(
             "herdr-agy-image-{}",
@@ -1434,9 +1530,7 @@ mod tests {
                 brokered_prompts: Vec::new(),
                 compacting: None,
             };
-            let normalized =
-                agent_transcript::inline_images::normalize_local_image_path(path.to_str().unwrap())
-                    .unwrap();
+            let image = ReplyImage::parse(path.to_str().unwrap()).unwrap();
             let params = AgentTranscriptImageParams {
                 target: "omp".into(),
                 path: path.to_str().unwrap().to_owned(),
@@ -1451,7 +1545,7 @@ mod tests {
                 "g".into(),
                 &source,
                 params,
-                &normalized,
+                &image,
             ))
             .unwrap()
         };

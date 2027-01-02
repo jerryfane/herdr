@@ -23,13 +23,14 @@ use crate::api::schema::{
 };
 
 use super::index::{AppendScanTarget, CachedUserTurn, ScannedIndex, NO_PARENT};
+use super::inline_images::ReplyImage;
 use super::normalize::{self, DETAIL_MAX_CHARS, SUMMARY_TEXT, THINKING_LEVELS};
 use super::origin::{self, BrokeredPrompt};
 use super::origin_updates::{HeldOrigins, HeldUsers, OwedUpdates};
 use super::{
-    background_work, inline_images, json_len, mark_origins, not_written_yet,
-    unwritten_page_with_id, user_entry, Cursor, ImageScope, MarkedTurn, Page, PageRequest,
-    TranscriptError, CACHED_SESSIONS, DEFAULT_TURNS, MAX_TURNS, PAGE_RECORD_BUDGET,
+    background_work, json_len, mark_origins, not_written_yet, unwritten_page_with_id, user_entry,
+    Cursor, ImageScope, MarkedTurn, Page, PageRequest, TranscriptError, CACHED_SESSIONS,
+    DEFAULT_TURNS, MAX_TURNS, PAGE_RECORD_BUDGET,
 };
 
 /// Upper bound on filesystem entries walked when locating a Codex rollout file
@@ -435,7 +436,7 @@ pub(crate) fn contains_reply_image(
     format: ExternalFormat,
     path: &Path,
     scope: &ImageScope,
-    target_path: &Path,
+    image: &ReplyImage,
 ) -> Result<bool, TranscriptError> {
     if scope.topic.is_some() {
         return Err(TranscriptError::TopicNotFound);
@@ -446,7 +447,7 @@ pub(crate) fn contains_reply_image(
     if scope.subagent.is_some() {
         return Err(TranscriptError::SubagentNotFound);
     }
-    match with_index(format, path, |view| view.contains_reply_image(target_path)) {
+    match with_index(format, path, |view| view.contains_reply_image(image)) {
         Err(TranscriptError::Unavailable(error)) if not_written_yet(path, &error) => Ok(false),
         result => result,
     }
@@ -2038,7 +2039,7 @@ impl ExternalView<'_> {
         }
     }
 
-    fn contains_reply_image(&self, target_path: &Path) -> Result<bool, TranscriptError> {
+    fn contains_reply_image(&self, image: &ReplyImage) -> Result<bool, TranscriptError> {
         for &record in self.branch.iter().rev() {
             if self.index.record(record).kind != ExtKind::Assistant {
                 continue;
@@ -2046,11 +2047,7 @@ impl ExternalView<'_> {
             let Some(reply) = self.assistant_reply_text(record)? else {
                 continue;
             };
-            if inline_images::reply_may_contain_image(&reply)
-                && inline_images::extract_local_image_paths(&reply)
-                    .iter()
-                    .any(|p| p == target_path)
-            {
+            if image.is_shown_in(&reply) {
                 return Ok(true);
             }
         }
@@ -3808,14 +3805,14 @@ mod tests {
             ExternalFormat::Codex,
             &rollout,
             &ImageScope::default(),
-            Path::new("/tmp/plot-5.png"),
+            &ReplyImage::Local("/tmp/plot-5.png".into()),
         )
         .unwrap());
         assert!(!contains_reply_image(
             ExternalFormat::Codex,
             &rollout,
             &ImageScope::default(),
-            Path::new("/tmp/not-referenced.png"),
+            &ReplyImage::Local("/tmp/not-referenced.png".into()),
         )
         .unwrap());
 

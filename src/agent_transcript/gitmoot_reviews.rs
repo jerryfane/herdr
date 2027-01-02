@@ -33,6 +33,7 @@ use crate::api::schema::{
 
 use super::background_work::Tally;
 use super::index::Kind;
+use super::inline_images::ReplyImage;
 use super::normalize::{self, AssistantLine, NoteLine, ResultLine};
 use super::{with_index, Page, PageRequest, TranscriptError, View};
 /// Reviews one page lists at most.
@@ -4265,17 +4266,17 @@ fn review_page_with(
 pub(super) fn review_contains_reply_image(
     path: &Path,
     run_id: &str,
-    target_path: &Path,
+    image: &ReplyImage,
 ) -> Result<bool, TranscriptError> {
     let requests = with_index(path, |view| view.review_requests())?;
-    checked_review_contains_reply_image_with(&GITMOOT, &requests, run_id, target_path)
+    checked_review_contains_reply_image_with(&GITMOOT, &requests, run_id, image)
 }
 
 pub(super) fn checked_review_contains_reply_image_with(
     gitmoot: &Arc<Gitmoot>,
     requests: &[Request],
     run_id: &str,
-    target_path: &Path,
+    image: &ReplyImage,
 ) -> Result<bool, TranscriptError> {
     if !requests.iter().any(|req| req.run_id == run_id) {
         return Err(TranscriptError::ReviewNotFound);
@@ -4287,7 +4288,7 @@ pub(super) fn checked_review_contains_reply_image_with(
         ));
     }
     let file = gitmoot.session_file(run_id, answer.finished(), answer.updated_ms())?;
-    with_index(&file, |view| view.contains_reply_image(target_path))
+    with_index(&file, |view| view.contains_reply_image(image))
 }
 
 #[cfg(test)]

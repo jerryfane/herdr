@@ -65,11 +65,15 @@ cli_params! {
 /// `transcript_image_thumbnail`, `thumbnail_unavailable`, or `busy`. Without
 /// `thumbnail`, answers `transcript_image_chunk` (at most 512 KiB decoded per
 /// response) starting at `offset` (default 0).
+///
+/// With `capabilities.transcript_web_images`, `path` may also be the `https://`
+/// address of an image shown in such a reply, which the agent's host fetches.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct AgentTranscriptImageParams {
     pub target: String,
     /// Local image path (or `file://` URI) referenced in an assistant `reply`
-    /// of this agent's transcript.
+    /// of this agent's transcript, or an `https://` address as it stands there
+    /// (entities decoded once, not normalized).
     pub path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub topic: Option<String>,

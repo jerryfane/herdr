@@ -6,7 +6,8 @@
 //! fetched, and only after verifying the target is a regular file within the
 //! byte cap whose magic bytes match PNG, JPEG, GIF, or WebP. Code blocks,
 //! inline code spans, HTML comments, `..` traversals, non-local schemes, and
-//! non-image files are always rejected.
+//! non-image files are always rejected. An `https://` address is referenced in
+//! the same way; [`super::web_images`] gets its image.
 
 use std::io::Read;
 use std::path::{Component, Path, PathBuf, Prefix};
@@ -34,12 +35,45 @@ const JPEG_MAGIC: &[u8] = &[0xFF, 0xD8, 0xFF];
 const GIF87A_MAGIC: &[u8] = b"GIF87a";
 const GIF89A_MAGIC: &[u8] = b"GIF89a";
 
-/// A validated local image read from disk.
-pub(crate) struct VerifiedImage {
+/// A validated image read from disk or from the web.
+pub(crate) struct VerifiedImage<B = Vec<u8>> {
     pub(crate) name: String,
     pub(crate) mime: &'static str,
     pub(crate) sha256: String,
-    pub(crate) bytes: Vec<u8>,
+    pub(crate) bytes: B,
+}
+
+/// An image that a client asks for, as it stands in a reply.
+pub(crate) enum ReplyImage {
+    /// A path from [`normalize_local_image_path`].
+    Local(PathBuf),
+    /// An `https://` address, not checked any further.
+    Web(String),
+}
+
+impl ReplyImage {
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
+        if Self::is_web(raw) {
+            return Some(Self::Web(raw.trim().to_owned()));
+        }
+        normalize_local_image_path(raw).map(Self::Local)
+    }
+
+    /// Whether [`Self::parse`] makes `raw` a [`Self::Web`].
+    pub(crate) fn is_web(raw: &str) -> bool {
+        starts_with_ascii_case_insensitive(raw.trim(), "https://")
+    }
+
+    /// Whether `reply` shows this image. A web address has to be the same to
+    /// the letter, once its entities and escapes are decoded.
+    pub(super) fn is_shown_in(&self, reply: &str) -> bool {
+        match self {
+            Self::Local(path) => any_image_dest(reply, false, |dest| {
+                normalize_local_image_path(dest).is_some_and(|shown| shown == *path)
+            }),
+            Self::Web(address) => any_image_dest(reply, true, |dest| dest.trim() == address),
+        }
+    }
 }
 
 /// A validated chunk of a local image streamed from a single open descriptor.
@@ -111,19 +145,20 @@ pub(super) fn line_may_contain_image(line: &[u8]) -> bool {
     find_subslice(line, b"![").is_some() || contains_ascii_case_insensitive(line, b"<img")
 }
 
-/// Extract all normalized local image paths referenced by Markdown `![alt](dest)`
-/// or HTML `<img src="dest">` in an assistant reply, ignoring fenced code blocks,
-/// indented code blocks, inline code spans, and HTML comments. Backticks are the
+/// Whether `found` holds for any image destination referenced by Markdown
+/// `![alt](dest)` or HTML `<img src="dest">` in an assistant reply, ignoring
+/// fenced code blocks, indented code blocks, inline code spans, and HTML
+/// comments. Without `web`, Markdown destinations that cannot be local paths are
+/// left out, and entities in the others are not decoded. Backticks are the
 /// one part that is not linear in `markdown.len()`: a paragraph is searched once
 /// for each length of backtick run without a partner in it. `n` bytes hold at
 /// most `sqrt(2n)` different lengths, so that is `O(n * sqrt(n))` at worst.
-pub(crate) fn extract_local_image_paths(markdown: &str) -> Vec<PathBuf> {
+fn any_image_dest(markdown: &str, web: bool, mut found: impl FnMut(&str) -> bool) -> bool {
     if !reply_may_contain_image(markdown) {
-        return Vec::new();
+        return false;
     }
     let bytes = markdown.as_bytes();
     let len = bytes.len();
-    let mut out = Vec::new();
     let mut i = 0;
 
     let mut blocks = Blocks::default();
@@ -158,10 +193,10 @@ pub(crate) fn extract_local_image_paths(markdown: &str) -> Vec<PathBuf> {
             }
             b'!' if !in_html && bytes[i + 1..].starts_with(b"[") && !is_escaped(bytes, i) => {
                 if let MdImageParse::Found { dest, next } =
-                    parse_markdown_image(text, i, &mut cursors)
+                    parse_markdown_image(text, i, web, &mut cursors)
                 {
-                    if let Some(path) = normalize_local_image_path(&dest) {
-                        out.push(path);
+                    if found(&dest) {
+                        return true;
                     }
                     i = next;
                     continue;
@@ -173,10 +208,8 @@ pub(crate) fn extract_local_image_paths(markdown: &str) -> Vec<PathBuf> {
                     if let HtmlImgParse::Found { src, next } =
                         parse_html_img_tag(text, i, &mut cursors)
                     {
-                        if let Some(raw) = src {
-                            if let Some(path) = normalize_local_image_path(&raw) {
-                                out.push(path);
-                            }
+                        if src.is_some_and(|src| found(&src)) {
+                            return true;
                         }
                         i = next;
                         continue;
@@ -190,7 +223,7 @@ pub(crate) fn extract_local_image_paths(markdown: &str) -> Vec<PathBuf> {
         }
     }
 
-    out
+    false
 }
 
 /// Normalize a raw Markdown/HTML image destination or RPC `path` argument into
@@ -472,11 +505,11 @@ pub(crate) fn read_verified_image_chunk(
 }
 
 /// Build the `agent.transcript.image` thumbnail response from a verified image.
-pub(crate) fn build_thumbnail_response(
-    image: VerifiedImage,
+pub(crate) fn build_thumbnail_response<B: AsRef<[u8]>>(
+    image: VerifiedImage<B>,
     thumb_params: GramThumbnailParams,
 ) -> Result<ResponseResult, ErrorBody> {
-    let size = image.bytes.len() as u64;
+    let size = image.bytes.as_ref().len() as u64;
     let rendered = crate::gram_thumbnail::render_admitted(
         image.sha256.clone(),
         thumb_params.max_px,
@@ -506,7 +539,7 @@ pub(crate) fn build_chunk_response(chunk: VerifiedImageChunk) -> ResponseResult 
     }
 }
 
-fn hex_lower(bytes: &[u8]) -> String {
+pub(super) fn hex_lower(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
     for &b in bytes {
@@ -1593,10 +1626,12 @@ fn has_plausible_local_path_prefix(bytes: &[u8]) -> bool {
     false
 }
 
-/// Parses the picture at `bang_pos`. `markdown` ends with the paragraph.
+/// Parses the picture at `bang_pos`. `markdown` ends with the paragraph. `web`
+/// is that of [`any_image_dest`].
 fn parse_markdown_image(
     markdown: &str,
     bang_pos: usize,
+    web: bool,
     cursors: &mut ScanCursors,
 ) -> MdImageParse {
     let bytes = markdown.as_bytes();
@@ -1655,7 +1690,7 @@ fn parse_markdown_image(
     // 3. Parse destination (either `<...>` or bare destination with balanced parens).
     let (raw_dest, after_dest) = if bytes[p] == b'<' {
         let start = p + 1;
-        if start >= len || !has_plausible_local_path_prefix(&bytes[start..]) {
+        if start >= len || !(web || has_plausible_local_path_prefix(&bytes[start..])) {
             return MdImageParse::NotImage;
         }
         let Some(gt_pos) = cursors
@@ -1697,7 +1732,7 @@ fn parse_markdown_image(
         (&markdown[start..end], end + 1)
     } else {
         let start = p;
-        if !has_plausible_local_path_prefix(&bytes[start..]) {
+        if !(web || has_plausible_local_path_prefix(&bytes[start..])) {
             return MdImageParse::NotImage;
         }
         let Some(term_pos) = cursors.next_bare_term.next_at_or_after(bytes, start, |b| {
@@ -1793,7 +1828,7 @@ fn parse_markdown_image(
     }
 
     MdImageParse::Found {
-        dest: unescape_markdown_dest(raw_dest),
+        dest: unescape_markdown_dest(raw_dest, web),
         next: p + 1,
     }
 }
@@ -1814,8 +1849,8 @@ fn skip_spaces_and_one_newline(bytes: &[u8], mut i: usize) -> usize {
     i
 }
 
-fn unescape_markdown_dest(raw: &str) -> String {
-    if !raw.contains('\\') {
+fn unescape_markdown_dest(raw: &str, entities: bool) -> String {
+    if !raw.contains('\\') && !(entities && raw.contains('&')) {
         return raw.to_owned();
     }
     let bytes = raw.as_bytes();
@@ -1825,6 +1860,9 @@ fn unescape_markdown_dest(raw: &str) -> String {
         if bytes[i] == b'\\' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_punctuation() {
             out.push(bytes[i + 1] as char);
             i += 2;
+        } else if let Some((decoded, next)) = entity_at(raw, i).filter(|_| entities) {
+            out.push(decoded);
+            i = next;
         } else {
             let ch = raw[i..].chars().next().unwrap();
             out.push(ch);
@@ -1961,25 +1999,26 @@ fn decode_html_entities(input: &str) -> String {
     if !input.contains('&') {
         return input.to_owned();
     }
-    let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'&' {
-            if let Some(semi_rel) = bytes[i + 1..].iter().take(12).position(|&b| b == b';') {
-                let entity = &input[i + 1..i + 1 + semi_rel];
-                if let Some(decoded) = decode_one_entity(entity) {
-                    out.push(decoded);
-                    i += semi_rel + 2;
-                    continue;
-                }
-            }
+    while i < input.len() {
+        if let Some((decoded, next)) = entity_at(input, i) {
+            out.push(decoded);
+            i = next;
+            continue;
         }
         let ch = input[i..].chars().next().unwrap();
         out.push(ch);
         i += ch.len_utf8();
     }
     out
+}
+
+/// What the entity at `i` stands for, and where it ends.
+fn entity_at(input: &str, i: usize) -> Option<(char, usize)> {
+    let rest = input[i..].strip_prefix('&')?;
+    let end = rest.bytes().take(12).position(|b| b == b';')?;
+    Some((decode_one_entity(&rest[..end])?, i + end + 2))
 }
 
 fn decode_one_entity(entity: &str) -> Option<char> {
@@ -2039,6 +2078,87 @@ fn is_slash_windows_drive(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The local paths that [`ReplyImage::is_shown_in`] finds in `markdown`.
+    fn extract_local_image_paths(markdown: &str) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        any_image_dest(markdown, false, |dest| {
+            out.extend(normalize_local_image_path(dest));
+            false
+        });
+        out
+    }
+
+    fn shows(reply: &str, image: &str) -> bool {
+        ReplyImage::parse(image).unwrap().is_shown_in(reply)
+    }
+
+    #[test]
+    fn a_web_image_is_shown_only_under_its_exact_address_and_outside_code() {
+        let reply = r#"
+![a](https://example.com/a.png) ![b](<https://example.com/b (1).png> "Title")
+![query](https://example.com/c?x=1&amp;y=2) ![both](https://example.com/d?x=1&y=2)
+![escaped](https://example.com/e\_f.png) ![twice](https://example.com/g?x&amp;amp;y)
+[![badge](https://example.com/badge.svg?a=(b))](https://example.com/link)
+<img alt="h" src=" https://example.com/h.png?x=1&#38;y=2 ">
+![upper](HTTPS://Example.com/I.png) ![relative](j.png "![k](https://example.com/k.png)")
+
+`![code](https://example.com/code.png)`
+<!-- ![comment](https://example.com/comment.png) <img src="https://example.com/comment.png"> -->
+\![not an image](https://example.com/bang.png)
+```
+![fence](https://example.com/fence.png)
+<img src="https://example.com/fence.png">
+```
+
+    ![indented](https://example.com/indented.png)
+"#;
+        for shown in [
+            "https://example.com/a.png",
+            " https://example.com/a.png\n",
+            "https://example.com/b (1).png",
+            "https://example.com/c?x=1&y=2",
+            "https://example.com/d?x=1&y=2",
+            "https://example.com/e_f.png",
+            "https://example.com/g?x&amp;y",
+            "https://example.com/badge.svg?a=(b)",
+            "https://example.com/h.png?x=1&y=2",
+            "HTTPS://Example.com/I.png",
+        ] {
+            assert!(shows(reply, shown), "{shown}");
+        }
+        for other in [
+            "https://example.com/",
+            "https://example.com/a",
+            "https://example.com/a.png?",
+            "https://example.com/a.png#x",
+            "https://example.com:443/a.png",
+            "https://example.com/c?x=1&amp;y=2",
+            "https://example.com/g?x&y",
+            "https://example.com/i.png",
+            "https://example.com/k.png",
+            "https://example.com/link",
+            "https://example.com/code.png",
+            "https://example.com/comment.png",
+            "https://example.com/bang.png",
+            "https://example.com/fence.png",
+            "https://example.com/indented.png",
+        ] {
+            assert!(!shows(reply, other), "{other}");
+        }
+    }
+
+    #[test]
+    fn a_path_and_an_address_never_stand_for_each_other() {
+        let reply =
+            "![a](/tmp/a.png) ![b](https://example.com/tmp/b.png) ![c](http://example.com/c.png)";
+        assert!(shows(reply, "/tmp/a.png"));
+        assert!(shows(reply, "https://example.com/tmp/b.png"));
+        assert!(!shows(reply, "/tmp/b.png"));
+        assert!(!shows(reply, "https://example.com/tmp/a.png"));
+        assert!(!shows(reply, "https://example.com/c.png"));
+        assert!(ReplyImage::parse("http://example.com/c.png").is_none());
+    }
 
     #[test]
     fn extracts_markdown_and_html_images_while_skipping_code_and_comments() {
