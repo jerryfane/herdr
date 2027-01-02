@@ -29,6 +29,7 @@ mod normalize;
 pub(crate) mod omp_path;
 mod origin;
 mod origin_updates;
+mod seekable_zst;
 mod sqlite_cache;
 mod subagents;
 #[cfg(test)]

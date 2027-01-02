@@ -4,7 +4,10 @@
 //! compaction to `<session>/archive/part-NNNN.jsonl` and rewrites the session
 //! file. A `session-archive-segment` entry in it names the part and, for each
 //! kept entry whose parent moved, that original parent (`reparentedLinks`).
-//! The parts never change once written.
+//! The text of a part never changes once written, but omp may replace the file
+//! by a compressed one, `part-NNNN.jsonl.zst` (see `seekable_zst`): it renames
+//! that into place first and removes the plain file then. While both are there
+//! the plain one counts.
 //!
 //! An [`Archive`] indexes the parts somebody paged into, newest first and each
 //! once, beside the live index: reading a part never holds a lock the newest
@@ -13,17 +16,20 @@
 
 use std::collections::HashMap;
 use std::fs::{File, Metadata};
-use std::io;
+use std::io::{self, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::SystemTime;
 
-use super::index::{read_line, Kind, Record, SessionIndex, NO_PARENT};
+use super::index::{read_line, Kind, Record, SessionIndex, NO_PARENT, READ_BUFFER};
+use super::seekable_zst::{self, SeekableFile};
 
 /// Marks a branch number as an [`Archive`]'s record, not the live index's.
 pub(super) const ARCHIVED: u32 = 1 << 31;
 /// Archives kept indexed; each takes some 200 bytes per archived entry.
 const CACHED_ARCHIVES: usize = 4;
+/// What the name of a compressed part has after the plain one.
+const COMPRESSED: &str = ".zst";
 
 /// What identifies a part's content: a replaced or changed file differs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,15 +38,17 @@ struct Stamp {
     identity: super::file_identity::FileIdentity,
     len: u64,
     modified: Option<SystemTime>,
+    compressed: bool,
 }
 
 impl Stamp {
-    fn of(meta: &Metadata) -> Self {
+    fn of(meta: &Metadata, compressed: bool) -> Self {
         Self {
             #[cfg(unix)]
             identity: super::file_identity::FileIdentity::from_metadata(meta),
             len: meta.len(),
             modified: meta.modified().ok(),
+            compressed,
         }
     }
 }
@@ -57,9 +65,14 @@ fn part_file(session: &Path, number: u32) -> Option<(PathBuf, Stamp)> {
     if !is_folder(&own) || !is_folder(&folder) {
         return None;
     }
-    let path = folder.join(format!("part-{number:04}.jsonl"));
-    let meta = path.symlink_metadata().ok()?;
-    meta.is_file().then(|| (path, Stamp::of(&meta)))
+    let regular = |name: &str, compressed| {
+        let path = folder.join(name);
+        let meta = path.symlink_metadata().ok()?;
+        meta.is_file().then(|| (path, Stamp::of(&meta, compressed)))
+    };
+    // In this order a part is never missed while omp replaces it.
+    let plain = format!("part-{number:04}.jsonl");
+    regular(&plain, false).or_else(|| regular(&(plain + COMPRESSED), true))
 }
 
 /// Whether part `number` of `session` is there to be read.
@@ -67,9 +80,9 @@ pub(super) fn has_part(session: &Path, number: u32) -> bool {
     part_file(session, number).is_some()
 }
 
-/// Metadata digest of all regular `part-*.jsonl` files in `session`'s archive
-/// folder, or `None` when no archive folder exists. Used to key caches without
-/// reading archive bytes when nothing changed.
+/// Metadata digest of all parts in `session`'s archive folder, each by the file
+/// that counts, or `None` when no archive folder exists. Used to key caches
+/// without reading archive bytes when nothing changed.
 pub(super) fn archive_parts_digest(session: &Path) -> Option<[u8; 32]> {
     if session.extension()? != "jsonl" {
         return None;
@@ -87,17 +100,19 @@ pub(super) fn archive_parts_digest(session: &Path) -> Option<[u8; 32]> {
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        if !name_str.starts_with("part-") || !name_str.ends_with(".jsonl") {
+        let plain = name_str.strip_suffix(COMPRESSED);
+        if !name_str.starts_with("part-") || !plain.unwrap_or(name_str).ends_with(".jsonl") {
             continue;
         }
         let Ok(meta) = entry.path().symlink_metadata() else {
             continue;
         };
         if meta.is_file() {
-            parts.push((name_str.to_owned(), Stamp::of(&meta)));
+            parts.push((name_str.to_owned(), Stamp::of(&meta, plain.is_some())));
         }
     }
     parts.sort_by(|a, b| a.0.cmp(&b.0));
+    parts.dedup_by(|next, kept| next.0.strip_suffix(COMPRESSED) == Some(&*kept.0));
 
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
@@ -118,8 +133,34 @@ pub(super) fn archive_parts_digest(session: &Path) -> Option<[u8; 32]> {
     Some(hasher.finalize().into())
 }
 
+/// An open part. Offsets are offsets in the text, the same in both forms.
+enum PartFile {
+    Plain(File),
+    Compressed(SeekableFile),
+}
+
+impl PartFile {
+    /// Indexes the whole part, for `session`.
+    fn index(self, session: &Path) -> io::Result<SessionIndex> {
+        match self {
+            Self::Plain(file) => {
+                let reader = BufReader::with_capacity(READ_BUFFER, file);
+                SessionIndex::of_part(session, reader, u64::MAX)
+            }
+            Self::Compressed(file) => SessionIndex::of_part(session, file, seekable_zst::MAX_LINE),
+        }
+    }
+
+    fn read_line(&mut self, record: &Record) -> io::Result<Vec<u8>> {
+        match self {
+            Self::Plain(file) => read_line(file, record),
+            Self::Compressed(file) => file.read_at(record.offset, record.len),
+        }
+    }
+}
+
 /// Opens part `number` if it is still the file `expected` describes.
-fn open_part(session: &Path, number: u32, expected: Option<Stamp>) -> io::Result<File> {
+fn open_part(session: &Path, number: u32, expected: Option<Stamp>) -> io::Result<PartFile> {
     // Never `NotFound`: that would read as a session omp has not written yet.
     let changed = || io::Error::other(format!("archive part {number} is missing or changed"));
     let (path, stamp) = part_file(session, number)
@@ -127,10 +168,14 @@ fn open_part(session: &Path, number: u32, expected: Option<Stamp>) -> io::Result
         .ok_or_else(changed)?;
     let file = File::open(path).map_err(io::Error::other)?;
     // What was opened is what was checked, not a link put there since.
-    if Stamp::of(&file.metadata()?) != stamp {
+    if Stamp::of(&file.metadata()?, stamp.compressed) != stamp {
         return Err(changed());
     }
-    Ok(file)
+    Ok(if stamp.compressed {
+        PartFile::Compressed(SeekableFile::open(file)?)
+    } else {
+        PartFile::Plain(file)
+    })
 }
 
 struct Part {
@@ -139,8 +184,8 @@ struct Part {
     stamp: Option<Stamp>,
     /// Empty for a part that could not be read.
     index: SessionIndex,
-    /// Whether it could be read.
-    readable: bool,
+    /// Whether reading the same file again gives the same.
+    settled: bool,
     /// The archive's number of the part's first record.
     base: u32,
 }
@@ -179,7 +224,7 @@ impl Archive {
     /// could not be read: that may have been for a moment only.
     fn revalidate(&mut self) {
         // It holds no records, so the numbers of the other parts stay.
-        self.parts.retain(|part| part.readable);
+        self.parts.retain(|part| part.settled);
         let changed = self.parts.iter().any(|part| {
             part_file(&self.session, part.number).map(|(_, stamp)| stamp) != part.stamp
         });
@@ -195,10 +240,24 @@ impl Archive {
             Ok(_) => return,
             Err(at) => at,
         };
-        let stamp = part_file(&self.session, number).map(|(_, stamp)| stamp);
-        let read = open_part(&self.session, number, stamp)
-            .and_then(|file| SessionIndex::of_part(&self.session, file));
-        let readable = read.is_ok();
+        let current = || part_file(&self.session, number).map(|(_, stamp)| stamp);
+        let index = |stamp| {
+            open_part(&self.session, number, stamp).and_then(|file| file.index(&self.session))
+        };
+        let mut stamp = current();
+        let mut read = index(stamp);
+        if read.is_err() {
+            // omp may have replaced it by the compressed file just now.
+            let now = current();
+            if now != stamp {
+                stamp = now;
+                read = index(stamp);
+            }
+        }
+        // Damaged content stays damaged, anything else may have passed.
+        let settled = read
+            .as_ref()
+            .map_or_else(|error| error.kind() == io::ErrorKind::InvalidData, |_| true);
         let index = read.unwrap_or_else(|error| {
             tracing::warn!(part = number, error = %error, "agent transcript: archive part unreadable");
             SessionIndex::new(&self.session)
@@ -209,7 +268,7 @@ impl Archive {
                 number,
                 stamp,
                 index,
-                readable,
+                settled,
                 base: 0,
             },
         );
@@ -405,7 +464,7 @@ impl Archive {
 /// Reads archived records for one page, opening each part at most once.
 pub(super) struct Reader<'a> {
     pub(super) archive: &'a Archive,
-    files: Mutex<HashMap<u32, File>>,
+    files: Mutex<HashMap<u32, PartFile>>,
 }
 
 impl<'a> Reader<'a> {
@@ -428,7 +487,7 @@ impl<'a> Reader<'a> {
                 slot.insert(open_part(&self.archive.session, part.number, part.stamp)?)
             }
         };
-        read_line(file, part.index.record(record))
+        file.read_line(part.index.record(record))
     }
 }
 
