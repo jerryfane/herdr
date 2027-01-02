@@ -1850,7 +1850,7 @@ fn skip_spaces_and_one_newline(bytes: &[u8], mut i: usize) -> usize {
 }
 
 fn unescape_markdown_dest(raw: &str, entities: bool) -> String {
-    if !raw.contains('\\') && !(entities && raw.contains('&')) {
+    if !(raw.contains('\\') || entities && raw.contains('&')) {
         return raw.to_owned();
     }
     let bytes = raw.as_bytes();
