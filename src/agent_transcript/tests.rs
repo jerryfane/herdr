@@ -6447,7 +6447,7 @@ fn omp_unwritten_topic_returns_empty_page_after_root_session_is_read() {
             topic: Some("Plan".into()),
             ..ImageScope::default()
         },
-        Path::new("/tmp/nonexistent.png"),
+        &ReplyImage::Local("/tmp/nonexistent.png".into()),
     )
     .expect("unwritten topic image check must return Ok(false), not SessionNotFound");
     assert!(!image_ref);

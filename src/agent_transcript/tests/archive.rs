@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Value};
 
 use super::{call, request, text, user_origins, user_texts, Fixture};
+use crate::agent_transcript::inline_images::ReplyImage;
 use crate::agent_transcript::{
     archive, contains_reply_image, read_page, BrokeredPrompt, ImageScope, Page, PageRequest,
 };
@@ -379,7 +380,7 @@ fn links_out_of_the_archive_folder_are_refused() {
 
 #[test]
 fn a_guest_sees_the_same_of_archived_history_as_of_one_file() {
-    let image = Path::new("/tmp/plot.png");
+    let image = &ReplyImage::Local("/tmp/plot.png".into());
     let build = |tag, clear: bool| {
         let mut session = Fixture::new(tag);
         session.user("prompt one");

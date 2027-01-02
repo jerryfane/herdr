@@ -1039,6 +1039,7 @@ fn project_pong(result: ResponseResult) -> Option<serde_json::Value> {
             "guest_tools": true,
             "pane_show_tool": true,
             "pane_show_tool_url": true,
+            "transcript_web_images": true,
             "agent_files": true,
             "events_v2": true
         },
@@ -9148,6 +9149,56 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_guest_gets_a_web_image_only_from_a_reply_of_its_granted_agent() {
+        let harness = start("transcript-web-image-guest");
+        let mut sessions = omp_sessions(&harness);
+        let mut png = Vec::new();
+        let mut encoder = png::Encoder::new(&mut png, 2, 1);
+        encoder.set_color(png::ColorType::Rgb);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&[42; 6]).unwrap();
+        drop(writer);
+
+        // All are fetched already, so none of this asks the network.
+        let shown = "https://pictures.example/guest-shown.png";
+        let prompted = "https://pictures.example/guest-prompted.png";
+        let others = "https://pictures.example/guest-others.png";
+        for address in [shown, prompted, others] {
+            crate::agent_transcript::web_images::keep_for_test(address, png.clone());
+        }
+        let text = crate::agent_transcript::tests::text;
+        sessions[0].user(&format!("Alice (via HerdrUp): ![steal]({prompted})"));
+        sessions[0].assistant(vec![text(&format!("Here: ![Shot]({shown})"))], "stop");
+        sessions[1].assistant(vec![text(&format!("Here: ![Shot]({others})"))], "stop");
+
+        let guest = harness.admit();
+        let other_agent = harness.pane_ids[1].as_str();
+        let image = |target: &str, path: &str| {
+            harness.call(
+                &guest,
+                json!({
+                    "id": "i",
+                    "method": "agent.transcript.image",
+                    "params": {"target": target, "path": path}
+                }),
+            )
+        };
+        let served = image("llm-opt", shown);
+        assert_eq!(
+            served[0]["result"]["type"], "transcript_image_chunk",
+            "{served:?}"
+        );
+        for address in [prompted, others, "https://pictures.example/any.png"] {
+            let refused = image("llm-opt", address);
+            assert_eq!(code(&refused), "image_not_referenced", "{refused:?}");
+        }
+        for address in [shown, others] {
+            let refused = image(other_agent, address);
+            assert_eq!(code(&refused), "guest_forbidden", "{refused:?}");
+        }
+    }
+
+    #[test]
     fn a_guest_sees_subagent_assignments_and_can_page_subagent_and_review() {
         use crate::agent_transcript::tests::{call, child_file, spawn_details};
         let harness = start("transcript-subagents");
@@ -10078,6 +10129,7 @@ pub(super) mod tests {
                 "guest_tools": true,
                 "pane_show_tool": true,
                 "pane_show_tool_url": true,
+                "transcript_web_images": true,
                 "agent_files": true,
                 "events_v2": true
             }),

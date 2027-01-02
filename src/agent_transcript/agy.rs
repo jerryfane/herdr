@@ -25,6 +25,7 @@ use crate::api::schema::{
     TranscriptSubagentStatus, TranscriptTaskStatus, TranscriptTurnStatus, TranscriptWorking,
 };
 
+use super::inline_images::ReplyImage;
 use super::normalize::{self, DETAIL_MAX_CHARS, NOTE_BODY_MAX_CHARS, SUMMARY_TEXT};
 use super::origin::{self, BrokeredPrompt};
 use super::origin_updates::{HeldOrigins, HeldUsers, OwedUpdates};
@@ -1229,11 +1230,11 @@ fn resolve_agy_scope<'a>(
 }
 
 /// Whether any assistant `reply` entry in an `agy` conversation (or its
-/// selected `subagent` or `review`) explicitly references `target_path`.
+/// selected `subagent` or `review`) explicitly references `image`.
 pub(crate) fn contains_reply_image(
     path: &Path,
     scope: &super::ImageScope,
-    target_path: &Path,
+    image: &ReplyImage,
 ) -> Result<bool, TranscriptError> {
     match resolve_agy_scope(
         path,
@@ -1246,28 +1247,23 @@ pub(crate) fn contains_reply_image(
                 super::gitmoot_reviews::default_gitmoot(),
                 &requests,
                 run_id,
-                target_path,
+                image,
             )
         }
         ResolvedAgyScope::Subagent { child_path } => with_conversation(&child_path, |child| {
-            Ok(steps_contain_reply_image(&child.steps, target_path))
+            Ok(steps_contain_reply_image(&child.steps, image))
         }),
         ResolvedAgyScope::EmptyRoot => Ok(false),
         ResolvedAgyScope::Root => with_conversation(path, |conv| {
-            Ok(steps_contain_reply_image(&conv.steps, target_path))
+            Ok(steps_contain_reply_image(&conv.steps, image))
         }),
     }
 }
 
-fn steps_contain_reply_image(steps: &[Arc<CachedDecodedStep>], target_path: &Path) -> bool {
+fn steps_contain_reply_image(steps: &[Arc<CachedDecodedStep>], image: &ReplyImage) -> bool {
     for step in steps.iter().rev() {
         if let StepPayload::Planner { reply, .. } = &step.payload {
-            if !reply.trim().is_empty()
-                && super::inline_images::reply_may_contain_image(reply)
-                && super::inline_images::extract_local_image_paths(reply)
-                    .iter()
-                    .any(|p| p == target_path)
-            {
+            if image.is_shown_in(reply) {
                 return true;
             }
         }

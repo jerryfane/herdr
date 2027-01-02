@@ -3124,7 +3124,7 @@
           "type": "object"
         },
         "AgentTranscriptImageParams": {
-          "description": "`agent.transcript.image` — fetch a thumbnail or bounded chunk of a local\nraster image explicitly referenced in an assistant `reply` of `target`'s\ntranscript (Markdown `![alt](/path)` or HTML `<img src=\"/path\">`).\n\nAdvertised via `capabilities.transcript_images`. With `thumbnail`, answers\n`transcript_image_thumbnail`, `thumbnail_unavailable`, or `busy`. Without\n`thumbnail`, answers `transcript_image_chunk` (at most 512 KiB decoded per\nresponse) starting at `offset` (default 0).",
+          "description": "`agent.transcript.image` — fetch a thumbnail or bounded chunk of a local\nraster image explicitly referenced in an assistant `reply` of `target`'s\ntranscript (Markdown `![alt](/path)` or HTML `<img src=\"/path\">`).\n\nAdvertised via `capabilities.transcript_images`. With `thumbnail`, answers\n`transcript_image_thumbnail`, `thumbnail_unavailable`, or `busy`. Without\n`thumbnail`, answers `transcript_image_chunk` (at most 512 KiB decoded per\nresponse) starting at `offset` (default 0).\n\nWith `capabilities.transcript_web_images`, `path` may also be the `https://`\naddress of an image shown in such a reply, which the agent's host fetches.",
           "properties": {
             "offset": {
               "format": "uint64",
@@ -3135,7 +3135,7 @@
               ]
             },
             "path": {
-              "description": "Local image path (or `file://` URI) referenced in an assistant `reply`\nof this agent's transcript.",
+              "description": "Local image path (or `file://` URI) referenced in an assistant `reply`\nof this agent's transcript, or an `https://` address as it stands there\n(entities decoded once, not normalized).",
               "type": "string"
             },
             "review": {
@@ -26525,6 +26525,11 @@
             "transcript_relay_entries": {
               "default": false,
               "description": "`agent.transcript` honours `relay_entries`: with it, the messages omp\nhands between an agent's Inbox and its topics are `relay` entries.\nOlder servers ignore the field and send them as `user`/`note`.",
+              "type": "boolean"
+            },
+            "transcript_web_images": {
+              "default": false,
+              "description": "`agent.transcript.image` also takes the `https://` address of an image\nshown in an assistant `reply`, and fetches it on the agent's host.\nOlder servers answer such a `path` with `invalid_params`.",
               "type": "boolean"
             },
             "turn_origin": {

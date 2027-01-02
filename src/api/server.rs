@@ -13,6 +13,7 @@ use tracing::{debug, error, info, warn};
 #[cfg(all(test, unix))]
 use std::fs;
 
+use crate::agent_transcript::inline_images::ReplyImage;
 use crate::api::answer::{answer_agent, answer_agent_form, dismiss_agent_ask};
 #[cfg(unix)]
 use crate::api::answer::{answer_agent_form_scoped, answer_agent_scoped, dismiss_agent_ask_scoped};
@@ -532,6 +533,7 @@ pub(crate) fn default_capabilities() -> Option<ServerCapabilities> {
         site_proxy: true,
         agent_files: true,
         agent_commands: cfg!(unix),
+        transcript_web_images: true,
     })
 }
 
@@ -2878,6 +2880,10 @@ fn maybe_route_to_peer(
     const REVIEWS: (&str, &str) = ("reviews_unsupported", "gitmoot review conversations");
     const TRANSCRIPT_IMAGES: (&str, &str) =
         ("transcript_images_unsupported", "inline transcript images");
+    const TRANSCRIPT_WEB_IMAGES: (&str, &str) = (
+        "transcript_web_images_unsupported",
+        "transcript images on the web",
+    );
     let unsupported = if request.method.is_agent_topics() && !peer_target.agent_topics() {
         Some(("agent_topics", TOPICS))
     } else if matches!(&request.method, Method::AgentTopicsSetEnabled(_))
@@ -2896,6 +2902,12 @@ fn maybe_route_to_peer(
         && !peer_target.transcript_images()
     {
         Some(("transcript_images", TRANSCRIPT_IMAGES))
+    } else if matches!(
+        &request.method,
+        Method::AgentTranscriptImage(params) if ReplyImage::is_web(&params.path)
+    ) && !peer_target.transcript_web_images()
+    {
+        Some(("transcript_web_images", TRANSCRIPT_WEB_IMAGES))
     } else if (matches!(
         &request.method,
         Method::AgentTranscript(params) if params.topic.is_some()
@@ -5213,6 +5225,7 @@ mod tests {
                 site_proxy: false,
                 agent_files: false,
                 agent_commands: false,
+                transcript_web_images: false,
             }),
             None,
             None,
@@ -10718,6 +10731,47 @@ mod federation_tests {
             "{response}"
         );
         assert_eq!(peer.seen.lock().expect("seen lock").len(), 1);
+    }
+
+    #[test]
+    fn proxy_routes_a_web_image_only_to_a_peer_that_advertises_transcript_web_images() {
+        let ok = serde_json::json!({"id": "img1", "result": {"type": "ok"}}).to_string();
+        let request = |path: &str| {
+            serde_json::json!({
+                "id": "img1",
+                "method": "agent.transcript.image",
+                "params": {"target": "remote/w1:p9", "path": path},
+            })
+        };
+        let web = "https://example.com/shot.png?a=1&b=2";
+
+        let (peer, route) =
+            polled_rename_peer(default_capabilities().expect("capabilities"), ok.clone());
+        let mut home = drive_home_routes(HashMap::from([("remote".to_string(), route)]));
+        assert_eq!(home_roundtrip(&mut home, request(web)), ok);
+        let seen = peer.seen.lock().expect("seen lock");
+        let forwarded: serde_json::Value = serde_json::from_str(&seen[1]).unwrap();
+        assert_eq!(forwarded["params"]["path"], web);
+        drop(seen);
+
+        // A peer that serves only local images still does.
+        let old_peer = || ServerCapabilities {
+            transcript_web_images: false,
+            ..default_capabilities().expect("capabilities")
+        };
+        let (peer, route) = polled_rename_peer(old_peer(), ok.clone());
+        let mut refused = drive_home_routes(HashMap::from([("remote".to_string(), route)]));
+        let response: serde_json::Value =
+            serde_json::from_str(&home_roundtrip(&mut refused, request(web))).unwrap();
+        assert_eq!(
+            response["error"]["code"], "transcript_web_images_unsupported",
+            "{response}"
+        );
+        assert_eq!(peer.seen.lock().expect("seen lock").len(), 1);
+
+        let (_peer, route) = polled_rename_peer(old_peer(), ok.clone());
+        let mut local = drive_home_routes(HashMap::from([("remote".to_string(), route)]));
+        assert_eq!(home_roundtrip(&mut local, request("/tmp/shot.png")), ok);
     }
 
     #[test]

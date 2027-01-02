@@ -383,4 +383,9 @@ pub struct ServerCapabilities {
     /// Serves `agent.commands.list` and `agent.commands.run` for omp agents.
     #[serde(default)]
     pub agent_commands: bool,
+    /// `agent.transcript.image` also takes the `https://` address of an image
+    /// shown in an assistant `reply`, and fetches it on the agent's host.
+    /// Older servers answer such a `path` with `invalid_params`.
+    #[serde(default)]
+    pub transcript_web_images: bool,
 }

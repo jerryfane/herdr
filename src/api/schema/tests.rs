@@ -1352,6 +1352,7 @@ fn success_response_round_trips() {
                 site_proxy: false,
                 agent_files: false,
                 agent_commands: false,
+                transcript_web_images: false,
             }),
         },
     };

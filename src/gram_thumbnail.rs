@@ -85,11 +85,11 @@ pub fn render(source: &[u8], max_px: u32) -> Result<Thumbnail, String> {
 pub(crate) fn render_admitted(
     sha256: String,
     max_px: u32,
-    source: Vec<u8>,
+    source: impl AsRef<[u8]>,
 ) -> Result<Thumbnail, ErrorBody> {
     let max_px = max_px.clamp(MIN_MAX_PX, MAX_MAX_PX);
     RENDERER.run((sha256, max_px), move || {
-        let rendered = render(&source, max_px);
+        let rendered = render(source.as_ref(), max_px);
         drop(source);
         rendered.map_err(|message| {
             Failure::Refused(ErrorBody {
@@ -326,9 +326,12 @@ impl Drop for Running<'_> {
     }
 }
 
-/// The pixel size of a JPEG this module wrote, read from its header.
+/// The pixel size of a JPEG, read from its header.
 pub fn jpeg_size(jpeg: &[u8]) -> Option<(u32, u32)> {
-    let mut decoder = JpegDecoder::new(ZCursor::new(jpeg));
+    let options = DecoderOptions::default()
+        .set_max_width(usize::from(u16::MAX))
+        .set_max_height(usize::from(u16::MAX));
+    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(jpeg), options);
     decoder.decode_headers().ok()?;
     let (width, height) = decoder.dimensions()?;
     Some((u32::try_from(width).ok()?, u32::try_from(height).ok()?))
