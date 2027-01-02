@@ -672,7 +672,7 @@ mod tests {
             ("codex -m exec-model fork id", Some(1)),
             ("codex resume id review", Some(1)),
             ("codex -- --remote", Some(1)),
-            ("env -u TOKEN CODEX_HOME=/c codex resume id", Some(4)),
+            ("env -u TOKEN CODEX_HOME=/c codex resume id", Some(5)),
             ("codex resume --no-daemon id", None),
             ("codex --remote ws://host resume id", None),
             ("codex resume id --remote=ws://host", None),
