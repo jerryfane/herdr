@@ -5027,6 +5027,57 @@ mod tests {
         (client, api_stream)
     }
 
+    /// A named pipe does not say how much of an unfinished write was taken, so
+    /// sending the rest again must not repeat a part of the line.
+    #[cfg(windows)]
+    #[test]
+    fn windows_slow_pipe_client_gets_each_byte_of_a_line_once() {
+        use interprocess::local_socket::traits::Listener as _;
+
+        let path =
+            std::env::temp_dir().join(format!("herdr-slow-pipe-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = crate::ipc::bind_local_listener(&path).unwrap();
+        let mut client = crate::ipc::connect_local_stream(&path).unwrap();
+        let mut server = ApiStream::Local(listener.accept().unwrap());
+
+        // 160 KB in which no part occurs twice.
+        let event = SiteHttpStreamEvent::Chunk {
+            data_base64: (0..20_000).map(|number| format!("{number:08}")).collect(),
+        };
+        let mut line = serde_json::to_vec(&event).unwrap();
+        line.push(b'\n');
+        let wanted = line.len();
+        let reader = std::thread::spawn(move || {
+            let mut received = Vec::new();
+            let mut piece = [0; 1024];
+            while received.len() < wanted {
+                let read = client.read(&mut piece).unwrap();
+                assert_ne!(read, 0, "the line ended early");
+                received.extend_from_slice(&piece[..read]);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            received
+        });
+
+        let written = write_http_stream_event(
+            &mut server,
+            &event,
+            &AtomicBool::new(false),
+            &Arc::new(AtomicBool::new(true)),
+            &mut None,
+            Duration::from_secs(15),
+        );
+        let received = reader.join().unwrap();
+        let first_wrong = received
+            .iter()
+            .zip(&line)
+            .position(|(got, sent)| got != sent);
+        assert_eq!(first_wrong, None, "the line repeats or misses bytes");
+        written.unwrap();
+        let _ = std::fs::remove_file(&path);
+    }
+
     /// A client that stays connected but takes nothing more must not keep its
     /// slot until it disconnects.
     #[cfg(unix)]
