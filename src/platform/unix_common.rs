@@ -1000,16 +1000,12 @@ fn changed_after(path: &Path, since: SystemTime) -> std::io::Result<bool> {
             let target = std::fs::read_link(&at)?;
             at.pop();
             ahead.extend(steps(&target));
-        } else if newer(&file) {
-            // A folder's time also changes with every file that comes or goes
-            // in it, such as another package. One that took another's place
-            // was made since.
-            let same = file.is_dir()
-                && !in_package(&at)
-                && file.created().is_ok_and(|created| created <= since);
-            if !same {
-                return Ok(true);
-            }
+        } else if newer(&file) && (!file.is_dir() || in_package(&at)) {
+            // Any other folder's time also changes with every file that comes
+            // or goes in it, such as another package. A new install in its
+            // place shows in the files; one made before `since` and moved
+            // there later does not.
+            return Ok(true);
         }
     }
     Ok(false)
@@ -1101,6 +1097,17 @@ mod file_unchanged_tests {
         later(|| {
             std::fs::rename(&package, dir.0.join("lib/old")).unwrap();
             std::fs::rename(&next, &package).unwrap();
+        });
+        assert!(!package_file_unchanged(&script, since));
+    }
+
+    #[test]
+    fn a_new_install_in_the_place_of_the_whole_folder_is_seen() {
+        let (dir, script, since) = installed("whole");
+        later(|| {
+            std::fs::rename(dir.0.join("lib"), dir.0.join("old")).unwrap();
+            std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+            std::fs::write(&script, "2").unwrap();
         });
         assert!(!package_file_unchanged(&script, since));
     }
