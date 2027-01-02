@@ -329,7 +329,7 @@ fn cached_omp_mentions(path: &Path) -> Result<(String, Vec<RawMention>), Transcr
 
     // The stamps do not tell when an unreadable archive part can be read again,
     // so without that part the archive is read anew next time.
-    let (final_stamp, archive_key) = if delta.archive_readable {
+    let (final_stamp, archive_key) = if delta.archive_settled {
         let stamp = stamp.or_else(|| FileStamp::of_omp_session(path));
         (stamp, archive_key)
     } else {

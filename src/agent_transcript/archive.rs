@@ -291,9 +291,9 @@ impl Archive {
         }
     }
 
-    /// Whether every part indexed so far could be read.
-    pub(super) fn all_readable(&self) -> bool {
-        self.parts.iter().all(|part| part.readable)
+    /// Whether reading every part indexed so far again gives the same.
+    pub(super) fn all_settled(&self) -> bool {
+        self.parts.iter().all(|part| part.settled)
     }
 
     /// The part holding the archived record `number`, and its number there.
