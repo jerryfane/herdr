@@ -643,6 +643,20 @@ impl App {
             // so the pane survives both rollback failure and a later normal agent exit.
             // Ordinary restore/restart resumes retain the historical shell lifetime.
             terminal.respawn_shell_on_exit = transfer_resume;
+            // Codex reports its session only with the next prompt, and a restarted
+            // agent's exit cleared the saved one. The resumed chat stays readable
+            // meanwhile. A transfer waits for the target's own report.
+            if !transfer_resume && terminal.current_session().is_none() {
+                if let Some((source, "codex", session_ref)) = plan.session() {
+                    terminal.set_persisted_agent_session(
+                        crate::agent_resume::PersistedAgentSession {
+                            source: source.to_string(),
+                            agent: "codex".to_string(),
+                            session_ref,
+                        },
+                    );
+                }
+            }
             terminal.account_resume_blocked = None;
             // A restart after a failed restore: the pane runs again, so the old reason no
             // longer describes it.
@@ -1217,6 +1231,51 @@ mod tests {
         assert_eq!(started, AgentResumeStart::Started);
         assert!(app.terminal_runtimes.get(&waiting).is_some());
         assert!(app.state.terminals[&waiting].restore_dir_wait.is_none());
+    }
+
+    /// Issue #1388: Codex reports a resumed chat only with the next prompt.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_restarted_codex_keeps_its_session_until_it_reports() {
+        use crate::detect::{Agent, AgentState};
+
+        let dir = missing_restore_dir("codex-session");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (mut app, terminal_id, _healthy) = app_with_missing_dir_restore(&dir);
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let session_ref = crate::agent_resume::AgentSessionRef::id("resume-test").unwrap();
+        let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+        terminal.set_detected_state(Some(Agent::Codex), AgentState::Idle);
+        terminal.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+            source: "herdr:codex".into(),
+            agent: "codex".into(),
+            session_ref: session_ref.clone(),
+        });
+        terminal.arm_restart(crate::agent_resume::AgentResumePlan {
+            agent: "codex".into(),
+            argv: long_running_test_argv(),
+            dedupe_key: crate::agent_resume::dedupe_key("herdr:codex", "codex", &session_ref),
+        });
+        terminal.set_detected_state_with_visible_blocker(
+            Some(Agent::Codex),
+            AgentState::Idle,
+            false,
+            false,
+            true, // process_exited
+        );
+
+        let started = app.resume_pending_agent_for_pane(pane_id);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(started, AgentResumeStart::Started);
+
+        // The new shell is seen first, then the resumed agent.
+        let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+        terminal.set_detected_state(None, AgentState::Unknown);
+        terminal.set_detected_state(Some(Agent::Codex), AgentState::Idle);
+        assert_eq!(
+            terminal.current_session(),
+            Some(("herdr:codex", "codex", &session_ref))
+        );
     }
 
     /// A restored agent pane whose saved directory is missing (issue #477), plus a
