@@ -24,7 +24,8 @@ import time
 import urllib.request
 from pathlib import Path
 
-INSTALL_LINE = "curl -fsSL https://herdrup.app/install.sh | sh"
+INSTALL_URL = "https://herdrup.app/install.sh"
+INSTALL_LINE = f"curl -fsSL {INSTALL_URL} | sh"
 MANIFEST_URL = "https://raw.githubusercontent.com/jerryfane/herdr/master/distribution/preview.json"
 RELEASES_URL = "https://github.com/jerryfane/herdr/releases/download"
 OMP_INSTALLER_URL = "https://omp.sh/install"
@@ -134,10 +135,14 @@ def wait_for_release() -> dict:
     Each one is cached by itself for some minutes. Returns the public manifest.
     """
     ours = {
-        "https://herdrup.app/install.sh": Path("install.sh").read_bytes(),
+        INSTALL_URL: Path("install.sh").read_bytes(),
         MANIFEST_URL: Path("distribution/preview.json").read_bytes(),
         f"{MANIFEST_URL}.minisig": Path("distribution/preview.json.minisig").read_bytes(),
     }
+    if os.environ.get("GITHUB_BASE_REF"):
+        # A pull request may change the install script; the public one stays
+        # as it is until the merge.
+        del ours[INSTALL_URL]
     released = json.loads(ours[MANIFEST_URL])["commit_time"]
     manifest = {}
 
