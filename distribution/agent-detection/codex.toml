@@ -1,7 +1,7 @@
 id = "codex"
-version = "2026.12.27.3"
+version = "2027.01.02.1"
 min_engine_version = 3
-updated_at = "2026-12-27T00:00:00Z"
+updated_at = "2027-01-02T00:00:00Z"
 
 [[rules]]
 id = "osc_title_blocked"
@@ -72,6 +72,24 @@ any = [
     { regex = ['(?m)^\s*Update\s+available\s+·'] },
     { regex = ['enter\s+continue\s+·\s+esc\s+skip\s*\z'] },
   ] },
+]
+
+[[rules]]
+id = "background_server_settings"
+state = "blocked"
+priority = 950
+region = "bottom_non_empty_lines(30)"
+visible_blocker = true
+# Newer codex asks this before the chat opens when its shared background process
+# cannot serve it. The restart choice can be disabled and lose its number, so it is
+# no gate. Cancel is the last row: nothing below it means the picker is still open.
+all = [
+  { any = [
+    { regex = ['(?m)^ *Background\s+server\s+has\s+incompatible\s+feature\s+settings\s*$'] },
+    { regex = ['(?m)^ *Cannot\s+use\s+the\s+background\s+server\s*$'] },
+  ] },
+  { regex = ['(?m)^(?:›| ) [0-9]\. Run\s+without\s+daemon\s+this\s+time\s*$'] },
+  { regex = ['(?m)^(?:›| ) [0-9]\. Cancel\s*\z'] },
 ]
 
 [[rules]]
