@@ -105,7 +105,8 @@ pub(crate) fn check_address(address: &str) -> Result<(), ErrorBody> {
 }
 
 /// Answers `agent.transcript.image` for `address`. Takes up to twice
-/// [`TIMEOUT`]: worker thread only.
+/// [`TIMEOUT`], and a guest's up to three times when the owner asks for the same
+/// picture meanwhile: worker thread only.
 pub(crate) fn respond(
     address: &str,
     thumbnail: Option<GramThumbnailParams>,
@@ -144,7 +145,7 @@ struct Fetcher {
     is_public: fn(IpAddr) -> bool,
     timeout: Duration,
     state: Mutex<State>,
-    /// Signalled when a fetch ends.
+    /// Signalled when a fetch ends, or stops waiting as a guest's.
     changed: Condvar,
     /// The certificate of the test server.
     #[cfg(test)]
@@ -154,9 +155,18 @@ struct Fetcher {
 struct State {
     running: usize,
     /// The addresses being fetched or waiting for their turn.
-    flights: Vec<(String, Arc<OnceLock<Outcome>>)>,
+    flights: Vec<Asked>,
     /// Finished pictures, the one used last at the back.
     kept: VecDeque<Kept>,
+}
+
+struct Asked {
+    address: String,
+    result: Arc<OnceLock<Outcome>>,
+    /// Only guests asked so far.
+    guest: bool,
+    /// Since when it waits for its turn.
+    since: Instant,
 }
 
 struct Kept {
@@ -215,7 +225,7 @@ impl Drop for Flight<'_> {
         }
         state
             .flights
-            .retain(|(_, result)| !Arc::ptr_eq(result, &self.result));
+            .retain(|asked| !Arc::ptr_eq(&asked.result, &self.result));
         if let Ok(image) = self.result.get_or_init(|| Err(Refusal::Failed)) {
             state.keep(self.address, Arc::clone(image));
         }
@@ -242,8 +252,14 @@ impl Fetcher {
         if let Some(image) = state.kept(address) {
             return Ok(image);
         }
-        if let Some((_, flight)) = state.flights.iter().find(|(other, _)| other == address) {
-            let flight = Arc::clone(flight);
+        let same = |asked: &&mut Asked| asked.address == address;
+        if let Some(asked) = state.flights.iter_mut().find(same) {
+            let flight = Arc::clone(&asked.result);
+            if asked.guest && !guest {
+                // It goes on as the owner's, who would wait behind the guests.
+                (asked.guest, asked.since) = (false, Instant::now());
+                self.changed.notify_all();
+            }
             drop(
                 self.changed
                     .wait_while(state, |_| flight.get().is_none())
@@ -252,22 +268,37 @@ impl Fetcher {
             return flight.get().cloned().unwrap_or(Err(Refusal::Failed));
         }
         let result = Arc::<OnceLock<Outcome>>::default();
-        state
-            .flights
-            .push((address.to_owned(), Arc::clone(&result)));
-        let most = if guest {
-            MAX_FETCHES_FOR_GUESTS
-        } else {
-            MAX_FETCHES
+        state.flights.push(Asked {
+            address: address.to_owned(),
+            result: Arc::clone(&result),
+            guest,
+            since: Instant::now(),
+        });
+        let running = loop {
+            let mine = |asked: &&Asked| Arc::ptr_eq(&asked.result, &result);
+            let (guest, since) = state
+                .flights
+                .iter()
+                .find(mine)
+                .map_or((guest, Instant::now()), |asked| (asked.guest, asked.since));
+            let most = if guest {
+                MAX_FETCHES_FOR_GUESTS
+            } else {
+                MAX_FETCHES
+            };
+            if state.running < most {
+                state.running += 1;
+                break true;
+            }
+            let left = self.timeout.saturating_sub(since.elapsed());
+            if left.is_zero() {
+                break false;
+            }
+            (state, _) = self
+                .changed
+                .wait_timeout(state, left)
+                .unwrap_or_else(PoisonError::into_inner);
         };
-        let (mut state, waited) = self
-            .changed
-            .wait_timeout_while(state, self.timeout, |state| state.running >= most)
-            .unwrap_or_else(PoisonError::into_inner);
-        let running = !waited.timed_out();
-        if running {
-            state.running += 1;
-        }
         // Before the flight, which takes the lock when it ends.
         drop(state);
         let flight = Flight {
@@ -1115,7 +1146,20 @@ mod tests {
             );
             assert!(server.paths().is_empty());
             server.fetcher.timeout = TIMEOUT;
-            assert!(server.fetcher.fetch(&address, false).is_ok());
+
+            // The owner does not wait behind a guest for the same picture.
+            std::thread::scope(|scope| {
+                let (fetcher, address) = (&server.fetcher, &address);
+                let guest = scope.spawn(move || fetcher.fetch(address, true));
+                while fetcher.state().flights.is_empty() {
+                    std::thread::yield_now();
+                }
+                let asked = Instant::now();
+                assert!(fetcher.fetch(address, false).is_ok());
+                assert!(asked.elapsed() < TIMEOUT / 2);
+                assert!(guest.join().unwrap().is_ok());
+            });
+            assert_eq!(server.paths().len(), 1);
         }
 
         #[test]
