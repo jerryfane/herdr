@@ -2317,7 +2317,10 @@ impl App {
             .and_then(|terminal_id| self.state.terminals.get(terminal_id))
             .map(|terminal| {
                 (
-                    terminal.state == crate::detect::AgentState::Working,
+                    matches!(
+                        terminal.state,
+                        crate::detect::AgentState::Working | crate::detect::AgentState::Blocked
+                    ),
                     terminal.displaced_submit_unknown,
                     std::sync::Arc::clone(&terminal.agy_survey_dismiss),
                 )
@@ -5311,7 +5314,7 @@ mod tests {
                 &mut app,
                 "req",
                 AgentPromptParams {
-                    input_source: None,
+                    input_source: Some(crate::api::schema::InputSource::App),
                     guest_prompt: None,
                     expected_occupant: None,
                     target: "reviewer".into(),
@@ -5327,6 +5330,11 @@ mod tests {
                     ResponseResult::AgentPrompted { .. }
                 ));
                 assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"for later"));
+                assert_eq!(app.state.prompt_log.entries().len(), 1);
+                assert_eq!(
+                    app.state.prompt_log.entries()[0].state,
+                    crate::api::schema::PromptLogState::Queued
+                );
             } else {
                 let error: crate::api::schema::ErrorResponse =
                     serde_json::from_str(&response).unwrap();
