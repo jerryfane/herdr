@@ -1424,10 +1424,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("herdr-running-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (program, next) = (dir.join("omp"), dir.join("next"));
-        std::fs::copy("/bin/sleep", &program).unwrap();
-        std::fs::copy("/bin/sleep", &next).unwrap();
+        // Not `sleep`: some systems have one file for all small programs,
+        // which refuses an unknown name.
+        std::fs::copy("/bin/bash", &program).unwrap();
+        std::fs::copy("/bin/bash", &next).unwrap();
         let mut child = std::process::Command::new(&program)
-            .arg("60")
+            .args(["-c", "read"])
+            .stdin(std::process::Stdio::piped())
             .spawn()
             .unwrap();
         let pid = child.id();
