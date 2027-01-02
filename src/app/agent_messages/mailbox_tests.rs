@@ -12,16 +12,16 @@ use crate::terminal::{TerminalId, TerminalRuntime, TerminalState};
 use crate::workspace::Workspace;
 
 /// What omp 19.8 shows while it waits for a prompt.
-const OMP_INPUT: &str = " done\n\n π > opus > ~/work ─────────╮\n ╰─ ";
+pub(super) const OMP_INPUT: &str = " done\n\n π > opus > ~/work ─────────╮\n ╰─ ";
 
 /// A server whose worker is the test.
-struct Herdr {
-    app: App,
+pub(super) struct Herdr {
+    pub(super) app: App,
     orders: Receiver<Order>,
 }
 
 impl Herdr {
-    fn with_agents(count: usize) -> Self {
+    pub(super) fn with_agents(count: usize) -> Self {
         let (_api, requests) = tokio::sync::mpsc::unbounded_channel();
         let mut app = App::new(
             &crate::config::Config::default(),
@@ -55,7 +55,7 @@ impl Herdr {
         herdr
     }
 
-    fn id(&self, index: usize) -> String {
+    pub(super) fn id(&self, index: usize) -> String {
         let workspace = &self.app.state.workspaces[index];
         workspace
             .terminal_id(workspace.tabs[0].root_pane)
@@ -153,7 +153,7 @@ impl Herdr {
     }
 
     /// Puts an idle omp that shows `screen` in the place of an agent.
-    fn runs_omp(&mut self, index: usize, screen: &str) {
+    pub(super) fn runs_omp(&mut self, index: usize, screen: &str) {
         let id = self.id(index);
         let screen = screen.replace('\n', "\r\n");
         self.app.terminal_runtimes.insert(
@@ -705,4 +705,46 @@ async fn an_omp_that_started_before_the_add_on_reads_it_once_while_it_waits() {
         None
     );
     assert_eq!(herdr.app.agent_messages.late_omps.deadline(), None);
+}
+
+#[tokio::test]
+async fn a_late_omp_is_remembered_while_messages_are_off() {
+    let mut herdr = Herdr::with_agents(1);
+    herdr.runs_omp(0, OMP_INPUT);
+    herdr.omp_says(0, AgentState::Working, 2);
+    herdr
+        .app
+        .handle_internal_event(crate::events::AppEvent::OmpAddOnInstalled);
+
+    herdr.app.agent_messages.enabled = false;
+    herdr.omp_says(0, AgentState::Idle, 3);
+    let soon = || Instant::now() + Duration::from_secs(1);
+    assert_eq!(herdr.reloads(soon()), None);
+    assert_eq!(herdr.app.agent_messages.deadline(), None);
+
+    herdr.app.agent_messages.enabled = true;
+    assert_eq!(herdr.reloads(soon()), Some(herdr.id(0)));
+}
+
+#[tokio::test]
+async fn both_settings_reach_the_worker_in_one_order() {
+    let mut herdr = Herdr::with_agents(1);
+    let config = crate::config::AgentMessagesConfig {
+        enabled: false,
+        manage_gitmoot: false,
+    };
+    herdr.app.agent_messages.configure(&config);
+    herdr.app.sync_agent_messages(Instant::now());
+    let orders: Vec<Order> = herdr.orders.try_iter().collect();
+    assert!(
+        matches!(
+            orders[..],
+            [Order::Configure {
+                enabled: false,
+                manage: false
+            }]
+        ),
+        "{} orders",
+        orders.len()
+    );
 }

@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub(crate) struct ChildPipe(std::fs::File);
 
@@ -940,6 +941,183 @@ impl Drop for PinnedSshControlSocket {
         if let Some(directory) = self.alias.parent() {
             let _ = std::fs::remove_dir(directory);
         }
+    }
+}
+
+/// Whether a script that belongs to an installed package is certainly the one
+/// it was at `since`. In any other folder somebody may work on the files the
+/// script loads, which its own time does not show.
+pub(super) fn package_file_unchanged(script: &Path, since: SystemTime) -> bool {
+    std::fs::canonicalize(script).is_ok_and(|file| in_package(&file))
+        && file_unchanged(script, since)
+}
+
+/// Whether `path` certainly leads to the same file as at `since`, with the
+/// same content.
+pub(super) fn file_unchanged(path: &Path, since: SystemTime) -> bool {
+    // Some file systems keep whole seconds only.
+    since
+        .checked_sub(Duration::from_secs(1))
+        .is_some_and(|since| !changed_after(path, since).unwrap_or(true))
+}
+
+/// Walks to the file like the system does, as a new version may also come as
+/// another folder or link on the way. Only the change time tells: installers
+/// set the modification time back.
+fn changed_after(path: &Path, since: SystemTime) -> std::io::Result<bool> {
+    use std::path::Component;
+
+    const MAX_LINKS: u32 = 40;
+    let newer = |file: &std::fs::Metadata| {
+        use std::os::unix::fs::MetadataExt as _;
+        let changed = u64::try_from(file.ctime())
+            .ok()
+            .zip(u32::try_from(file.ctime_nsec()).ok())
+            .and_then(|(secs, nanos)| UNIX_EPOCH.checked_add(Duration::new(secs, nanos)));
+        changed.is_none_or(|changed| changed > since)
+    };
+    let steps = |path: &Path| -> Vec<PathBuf> {
+        path.components()
+            .rev()
+            .map(|step| PathBuf::from(step.as_os_str()))
+            .collect()
+    };
+    let mut at = PathBuf::new();
+    let mut ahead = steps(path);
+    let mut links = 0;
+    while let Some(step) = ahead.pop() {
+        if step.components().next() == Some(Component::ParentDir) {
+            at.pop();
+            continue;
+        }
+        at.push(step);
+        let file = std::fs::symlink_metadata(&at)?;
+        if file.is_symlink() {
+            links += 1;
+            if newer(&file) || links > MAX_LINKS {
+                return Ok(true);
+            }
+            let target = std::fs::read_link(&at)?;
+            at.pop();
+            ahead.extend(steps(&target));
+        } else if newer(&file) {
+            // A folder's time also changes with every file that comes or goes
+            // in it. One that took another's place changed its parent too.
+            let replaced = !file.is_dir()
+                || in_package(&at)
+                || match at.parent() {
+                    Some(parent) => newer(&std::fs::symlink_metadata(parent)?),
+                    None => false,
+                };
+            if replaced {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Whether `path` is inside a folder that holds installed packages.
+fn in_package(path: &Path) -> bool {
+    path.parent()
+        .is_some_and(|folder| folder.iter().any(|name| name == "node_modules"))
+}
+
+#[cfg(test)]
+mod file_unchanged_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    struct Dir(PathBuf);
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const SCRIPT: &str = "lib/node_modules/omp/dist/cli.js";
+
+    /// An installed package, and a time by which it was there.
+    fn installed(tag: &str) -> (Dir, PathBuf, SystemTime) {
+        let dir =
+            std::env::temp_dir().join(format!("herdr-unchanged-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dir = Dir(dir);
+        let script = dir.0.join(SCRIPT);
+        std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+        std::fs::write(&script, "1").unwrap();
+        (dir, script, SystemTime::now() + Duration::from_secs(2))
+    }
+
+    /// Changes something later than the time `installed` gave.
+    fn later(change: impl FnOnce()) {
+        std::thread::sleep(Duration::from_millis(2200));
+        change();
+    }
+
+    #[test]
+    fn a_package_nobody_touched_is_the_same_and_one_never_there_is_not() {
+        let (dir, script, since) = installed("same");
+        assert!(package_file_unchanged(&script, since));
+        later(|| std::fs::create_dir(dir.0.join("lib/node_modules/other")).unwrap());
+        assert!(package_file_unchanged(&script, since), "another package");
+        assert!(!package_file_unchanged(&dir.0.join("gone"), since));
+    }
+
+    #[test]
+    fn a_script_outside_a_package_is_never_certain() {
+        let (dir, _, since) = installed("source");
+        let script = dir.0.join("cli.js");
+        std::fs::write(&script, "1").unwrap();
+        assert!(file_unchanged(&script, since));
+        assert!(!package_file_unchanged(&script, since));
+    }
+
+    #[test]
+    fn a_new_text_with_an_old_modification_time_is_seen() {
+        let (_dir, script, since) = installed("text");
+        later(|| {
+            std::fs::write(&script, "2").unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&script)
+                .unwrap()
+                .set_modified(UNIX_EPOCH + Duration::from_secs(500_000_000))
+                .unwrap();
+        });
+        assert!(!package_file_unchanged(&script, since));
+    }
+
+    #[test]
+    fn a_package_folder_put_in_the_place_of_another_is_seen() {
+        let (dir, script, since) = installed("folder");
+        let package = dir.0.join("lib/node_modules/omp");
+        let next = dir.0.join("lib/next");
+        std::fs::create_dir_all(next.join("dist")).unwrap();
+        std::fs::write(next.join("dist/cli.js"), "2").unwrap();
+        later(|| {
+            std::fs::rename(&package, dir.0.join("lib/old")).unwrap();
+            std::fs::rename(&next, &package).unwrap();
+        });
+        assert!(!package_file_unchanged(&script, since));
+    }
+
+    #[test]
+    fn a_link_that_leads_to_another_version_is_seen() {
+        let (dir, _, since) = installed("link");
+        let versions = dir.0.join("lib/node_modules");
+        std::fs::create_dir_all(versions.join("omp-2/dist")).unwrap();
+        std::fs::write(versions.join("omp-2/dist/cli.js"), "2").unwrap();
+        let link = dir.0.join("lib/omp");
+        symlink("node_modules/omp/dist/cli.js", &link).unwrap();
+        assert!(package_file_unchanged(&link, since));
+        later(|| {
+            let next = dir.0.join("lib/omp-next");
+            symlink("../lib/node_modules/omp-2/dist/cli.js", &next).unwrap();
+            std::fs::rename(next, &link).unwrap();
+        });
+        assert!(!package_file_unchanged(&link, since));
     }
 }
 

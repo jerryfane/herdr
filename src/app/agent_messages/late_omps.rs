@@ -111,7 +111,7 @@ impl App {
     }
 
     pub(super) fn reload_late_omps(&mut self, now: Instant) {
-        let due = self.agent_messages.late_omps.deadline();
+        let due = self.agent_messages.late_omp_due();
         if due.is_none_or(|due| now < due) {
             return;
         }
@@ -138,9 +138,6 @@ impl App {
     /// when to look again; a busy one is looked at once it is idle.
     pub(super) fn next_late_omp(&mut self, now: Instant) -> Option<AgentInfo> {
         let mut late = std::mem::take(&mut self.agent_messages.late_omps);
-        if !self.agent_messages.enabled {
-            return None;
-        }
         late.due = None;
         let starting = late.appear_until.is_some_and(|until| now < until);
         late.agents.retain(|id, omp| {

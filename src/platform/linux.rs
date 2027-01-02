@@ -909,6 +909,41 @@ pub(crate) fn process_start(pid: u32) -> Option<super::ProcessStart> {
     })
 }
 
+/// When process `pid` was started, by the clock files get their times from.
+pub(super) fn process_start_time(pid: u32) -> Option<std::time::SystemTime> {
+    use std::time::Duration;
+
+    let ticks = process_start_token(pid)?;
+    // SAFETY: `sysconf` takes no pointers.
+    let per_second = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) })
+        .ok()
+        .filter(|per_second| *per_second > 0)?;
+    let started = Duration::from_secs(ticks / per_second)
+        + Duration::from_millis(ticks % per_second * 1000 / per_second);
+    let mut up = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `up` is writable. This clock counts sleep, as the start time does.
+    if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut up) } != 0 {
+        return None;
+    }
+    let up = Duration::new(
+        u64::try_from(up.tv_sec).ok()?,
+        u32::try_from(up.tv_nsec).ok()?,
+    );
+    std::time::SystemTime::now().checked_sub(up.checked_sub(started)?)
+}
+
+/// Whether `program` is the very file that process `pid` runs.
+pub(super) fn runs_unchanged_program(pid: u32, program: &std::path::Path) -> Option<bool> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let running = std::fs::metadata(format!("/proc/{pid}/exe")).ok()?;
+    let same = |file: std::fs::Metadata| (file.dev(), file.ino()) == (running.dev(), running.ino());
+    Some(std::fs::metadata(program).is_ok_and(same))
+}
+
 /// Every process in `child_pid`'s session with its parent and command line. A
 /// process whose argv cannot be read reports its `comm` name. `None` when the
 /// session cannot be read.

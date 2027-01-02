@@ -25,7 +25,6 @@ use crate::api::schema::{
 };
 use crate::app::App;
 use crate::detect::Agent;
-use catalog::Catalog;
 use omp::{MaxAge, Omp};
 use screen::{Input, Outcome, Screen, Watch};
 
@@ -45,21 +44,39 @@ type Frames = Arc<dyn Fn() -> Option<crate::pane::InputFrame> + Send + Sync>;
 type Check = Arc<dyn Fn() -> bool + Send + Sync>;
 
 /// Why a request failed: an error code and what to tell.
+#[derive(Debug, Clone)]
 struct Refusal {
     code: &'static str,
     message: String,
+    lasts: Lasts,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lasts {
+    /// The same request may work a moment later.
+    ForNow,
+    /// This run of the agent will refuse it every time.
+    ForGood,
 }
 
 impl Refusal {
-    fn new(code: &'static str, message: impl Into<String>) -> Self {
+    fn for_now(code: &'static str, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),
+            lasts: Lasts::ForNow,
+        }
+    }
+
+    fn for_good(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            lasts: Lasts::ForGood,
+            ..Self::for_now(code, message)
         }
     }
 
     fn not_ready(message: &str) -> Self {
-        Self::new(NOT_READY, message)
+        Self::for_now(NOT_READY, message)
     }
 }
 
@@ -103,7 +120,9 @@ impl App {
         }
     }
 
-    /// Runs one of omp's own commands for herdr itself, with the same checks.
+    /// Runs one of omp's own commands for herdr itself, with the same checks
+    /// and one more: an omp that may be another version than the one on disk
+    /// gets nothing, as it could take the command for a prompt.
     /// `false`: the agent cannot take it now. Otherwise `ended` hears on a
     /// worker thread whether it makes sense to try again.
     pub(in crate::app) fn run_omp_command(
@@ -116,20 +135,23 @@ impl App {
             target: pane_id,
             command: command.to_owned(),
         };
-        let Ok(job) = self.run_job(command, params) else {
+        let Ok(mut job) = self.run_job(command, params) else {
             return false;
         };
+        job.only_same_version = true;
         let spawned = crate::thread_spawn::spawn_named("herdr-agent-commands", move || {
             ended(match job.work() {
                 Ok(_) => false,
-                Err(refusal) if refusal.code == NOT_READY => true,
                 Err(refusal) => {
-                    tracing::info!(
-                        command,
-                        reason = refusal.message,
-                        "omp cannot run a command"
-                    );
-                    false
+                    let try_again = refusal.lasts == Lasts::ForNow;
+                    if !try_again {
+                        tracing::info!(
+                            command,
+                            reason = refusal.message,
+                            "omp cannot run a command"
+                        );
+                    }
+                    try_again
                 }
             });
         });
@@ -245,6 +267,7 @@ impl App {
             text,
             enter,
             delay: super::agents::agent_prompt_submit_delay(command),
+            only_same_version: false,
         })
     }
 }
@@ -265,7 +288,7 @@ struct ListJob {
 
 impl ListJob {
     fn work(self) -> Result<ResponseResult, Refusal> {
-        let catalog = catalog_of(self.shell_pid, MaxAge::Fresh)?;
+        let catalog = omp_of(self.shell_pid)?.catalog(MaxAge::Fresh)?;
         let session = session_file(self.session);
         Ok(ResponseResult::AgentCommands {
             commands: catalog.commands.clone(),
@@ -276,11 +299,12 @@ impl ListJob {
     }
 }
 
-fn catalog_of(shell_pid: u32, max_age: MaxAge) -> Result<Arc<Catalog>, Refusal> {
-    Omp::in_pane(shell_pid)
-        .ok_or_else(|| Refusal::new(UNAVAILABLE, "herdr does not see the agent's omp right now"))?
-        .catalog(max_age)
-        .map_err(|message| Refusal::new(UNAVAILABLE, message))
+fn omp_of(shell_pid: u32) -> Result<Omp, Refusal> {
+    Omp::in_pane(shell_pid).ok_or_else(omp_not_seen)
+}
+
+fn omp_not_seen() -> Refusal {
+    Refusal::for_now(UNAVAILABLE, "herdr does not see the agent's omp right now")
 }
 
 struct RunJob {
@@ -295,6 +319,8 @@ struct RunJob {
     text: Vec<u8>,
     enter: Vec<u8>,
     delay: Duration,
+    /// Type nothing unless the omp that runs is the version that was asked.
+    only_same_version: bool,
 }
 
 impl RunJob {
@@ -327,12 +353,17 @@ impl RunJob {
     /// What kind of command this is, and its argument.
     fn look_up(&self) -> Result<(AgentCommandKind, String), Refusal> {
         for max_age in [MaxAge::Any, MaxAge::Now] {
-            let catalog = catalog_of(self.shell_pid, max_age)?;
+            let omp = omp_of(self.shell_pid)?;
+            let catalog = omp.catalog(max_age)?;
             if let Some((command, argument)) = catalog.find(&self.command) {
+                // Only now: omp may be replaced while the second one starts.
+                if self.only_same_version {
+                    omp.runs_what_is_on_disk()?;
+                }
                 return Ok((command.kind, argument.to_owned()));
             }
         }
-        Err(Refusal::new(
+        Err(Refusal::for_good(
             "invalid_params",
             "the agent has no such command, or it only works in its terminal",
         ))

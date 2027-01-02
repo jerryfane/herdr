@@ -56,10 +56,12 @@ impl Default for Pace {
 }
 
 pub(super) enum Order {
-    /// Whether herdr also installs gitmoot's add-on and starts its daemon.
-    Manage(bool),
-    /// Use gitmoot (and look at it now), or leave it alone.
-    Enabled(bool),
+    Configure {
+        /// Use gitmoot (and look at it now), or leave it alone.
+        enabled: bool,
+        /// Whether herdr also installs gitmoot's add-on and starts its daemon.
+        manage: bool,
+    },
     /// The agents there are now; only the newest list matters.
     Agents(Vec<Mailbox>),
     /// What to remember of the agents across a server restart.
@@ -254,9 +256,9 @@ impl Worker {
 
     fn take(&mut self, order: Order) {
         match order {
-            Order::Manage(manage) => self.manage = manage,
-            Order::Enabled(enabled) => {
+            Order::Configure { enabled, manage } => {
                 self.enabled = enabled;
+                self.manage = manage;
                 self.ready = None;
                 self.failures = 0;
                 self.look_at = Instant::now();
@@ -270,7 +272,11 @@ impl Worker {
                 self.agents = Some(agents);
                 self.unsent = true;
                 // The first omp was started since the last look.
-                if self.ready.is_some() && self.omp_add_on == AddOn::Unknown && self.lists_omp() {
+                if self.manage
+                    && self.ready.is_some()
+                    && self.omp_add_on == AddOn::Unknown
+                    && self.lists_omp()
+                {
                     self.look_at = Instant::now();
                 }
             }

@@ -1107,6 +1107,20 @@ pub(crate) fn process_start(pid: u32) -> Option<super::ProcessStart> {
     })
 }
 
+/// When process `pid` was started.
+pub(super) fn process_start_time(pid: u32) -> Option<std::time::SystemTime> {
+    let started = std::time::Duration::from_micros(process_start_token(pid)?);
+    std::time::UNIX_EPOCH.checked_add(started)
+}
+
+/// Whether `program` is still the file that process `pid` was started from.
+pub(super) fn runs_unchanged_program(pid: u32, program: &Path) -> Option<bool> {
+    Some(super::unix_common::file_unchanged(
+        program,
+        process_start_time(pid)?,
+    ))
+}
+
 fn procargs2_argv_start(rest: &[u8]) -> Option<usize> {
     let exec_end = rest.iter().position(|&byte| byte == 0)?;
     let mut pos = exec_end;

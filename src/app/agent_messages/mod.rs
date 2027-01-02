@@ -9,6 +9,8 @@ mod late_omps;
 mod mailboxes;
 mod worker;
 
+#[cfg(all(test, target_os = "linux"))]
+mod late_omp_tests;
 #[cfg(all(test, unix))]
 mod mailbox_tests;
 #[cfg(all(test, unix))]
@@ -159,7 +161,12 @@ impl AgentMessages {
     }
 
     pub(crate) fn deadline(&self) -> Option<Instant> {
-        self.due.into_iter().chain(self.late_omps.deadline()).min()
+        self.due.into_iter().chain(self.late_omp_due()).min()
+    }
+
+    /// The late omps wait while messages are off, and are not forgotten.
+    fn late_omp_due(&self) -> Option<Instant> {
+        self.late_omps.deadline().filter(|_| self.enabled)
     }
 
     fn tell_worker(&mut self, events: &AppEventSender) {
@@ -198,8 +205,10 @@ impl AgentMessages {
         }
         match &self.orders {
             Some(orders) => {
-                let _ = orders.send(Order::Manage(self.manage_gitmoot));
-                let _ = orders.send(Order::Enabled(self.enabled));
+                let _ = orders.send(Order::Configure {
+                    enabled: self.enabled,
+                    manage: self.manage_gitmoot,
+                });
             }
             None => set_status(AgentMessagesStatus {
                 status: AgentMessagesState::Off,

@@ -1,5 +1,6 @@
 use std::cell::Cell;
 
+use super::super::Lasts;
 use super::*;
 
 fn catalog(models: &[&str]) -> Catalog {
@@ -44,9 +45,11 @@ fn a_sign_in_shows_soon_and_a_list_is_kept_for_minutes() {
 
 fn omp_script(script: &str) -> Omp {
     Omp {
+        pid: std::process::id(),
+        script: None,
         key: Key {
             program: "/bin/sh".into(),
-            modified: None,
+            changed: None,
             args: vec!["-c".into(), script.into(), "omp".into()],
             env: 0,
             folder: "/".into(),
@@ -104,6 +107,27 @@ fn an_omp_without_version_2_still_lists_everything() {
         cat >/dev/null"#,
     );
     assert_eq!(omp.ask().unwrap().models.len(), 1);
+}
+
+#[test]
+fn an_omp_that_refuses_will_always_and_one_that_broke_may_answer_later() {
+    let lasts = |script: &str| omp_script(script).ask().map(drop).unwrap_err().lasts;
+    assert_eq!(
+        lasts(
+            r#"echo '{"type":"response","id":"commands","success":false,"error":"no"}'; cat >/dev/null"#
+        ),
+        Lasts::ForGood
+    );
+    assert_eq!(
+        lasts(
+            r#"echo '{"type":"response","id":"commands","success":true,"data":7}'; cat >/dev/null"#
+        ),
+        Lasts::ForGood
+    );
+    assert_eq!(lasts("exit 1"), Lasts::ForNow);
+    let mut gone = omp_script("");
+    gone.key.program = "/nonexistent/omp".into();
+    assert_eq!(gone.ask().map(drop).unwrap_err().lasts, Lasts::ForNow);
 }
 
 #[test]
