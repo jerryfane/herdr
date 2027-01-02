@@ -129,6 +129,8 @@ herdr integration install codex
 
 The Codex hook reports session identity through the same local socket API used by other integrations. Codex state comes from Herdr's screen manifest detection.
 
+Newer Codex versions run all windows in one shared background process, which does not know which pane a chat is in. The hook reports nothing from there. On Linux and macOS, Herdr starts and resumes Codex with `--no-daemon` when your Codex supports it, so those chats are reported for their own pane. If you start Codex yourself, use `codex --no-daemon`.
+
 Herdr uses `~/.codex` by default, or `CODEX_HOME` when set. The Codex config directory must already exist. Install writes `herdr-agent-state.sh`, updates `hooks.json`, and ensures `[features] hooks = true` in `config.toml`. It also removes the deprecated top-level `codex_hooks` flag when present. Uninstall removes Herdr entries from `hooks.json`, leaves `config.toml` unchanged and deletes the script when it is safe to do so. If an older script might still be shared, Herdr keeps it and prints its path. Delete it only if no other config directory uses it.
 
 ## GitHub Copilot CLI

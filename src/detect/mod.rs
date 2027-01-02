@@ -308,7 +308,7 @@ pub fn identify_agent_process_in_job(
     {
         let candidate = normalized_process_name(process);
         if let Some(agent) = identify_agent(&candidate) {
-            if agent != Agent::Letta || is_interactive_letta_process(process) {
+            if runs_agent_session(agent, process) {
                 return Some((agent, candidate, process.pid));
             }
         }
@@ -321,7 +321,7 @@ pub fn identify_agent_process_in_job(
         let Some(agent) = identify_agent(&candidate) else {
             continue;
         };
-        if agent == Agent::Letta && !is_interactive_letta_process(process) {
+        if !runs_agent_session(agent, process) {
             continue;
         }
         let score = process_priority(process, &candidate);
@@ -865,6 +865,35 @@ fn letta_first_arg_after_backend_selection(args: &[String]) -> Option<&str> {
     None
 }
 
+/// What Herdr asks a pane's Codex before it starts a chat there: one that does
+/// not know the flag refuses it. See `platform::codex_own_process_flag`.
+pub(crate) const CODEX_NO_DAEMON_PROBE_ARGS: [&str; 2] = ["--no-daemon", "--version"];
+
+/// Whether a process with an agent's name is that agent, not a helper run of
+/// the same program.
+fn runs_agent_session(agent: Agent, process: &crate::platform::ForegroundProcess) -> bool {
+    match agent {
+        Agent::Letta => is_interactive_letta_process(process),
+        Agent::Codex => !is_codex_no_daemon_probe(process),
+        _ => true,
+    }
+}
+
+/// The probe runs in the pane's shell just before the chat. Seen as the agent,
+/// its exit would look like the agent's and end the launch.
+fn is_codex_no_daemon_probe(process: &crate::platform::ForegroundProcess) -> bool {
+    match (process.argv.as_deref(), process.cmdline.as_deref()) {
+        (Some(argv), _) => argv
+            .len()
+            .checked_sub(CODEX_NO_DAEMON_PROBE_ARGS.len())
+            .is_some_and(|start| argv[start..] == CODEX_NO_DAEMON_PROBE_ARGS),
+        (None, Some(cmdline)) => cmdline
+            .trim_end()
+            .ends_with(&CODEX_NO_DAEMON_PROBE_ARGS.join(" ")),
+        (None, None) => false,
+    }
+}
+
 fn is_interactive_letta_process(process: &crate::platform::ForegroundProcess) -> bool {
     let parsed_cmdline;
     let argv = if let Some(argv) = process.argv.as_deref() {
@@ -1406,6 +1435,23 @@ mod tests {
             )],
         };
         assert_eq!(identify_agent_in_job(&source_checkout), None);
+    }
+
+    #[test]
+    fn identify_agent_in_job_ignores_the_codex_flag_probe() {
+        let probe = ["node", "/opt/node/bin/codex", "--no-daemon", "--version"];
+        for (argv, expected) in [
+            (&probe[..], None),
+            (&probe[..3], Some((Agent::Codex, "codex".to_string()))),
+        ] {
+            let mut job = crate::platform::ForegroundJob {
+                process_group_id: 123,
+                processes: vec![foreground_process(124, "node", argv)],
+            };
+            assert_eq!(identify_agent_in_job(&job), expected, "argv: {argv:?}");
+            job.process_group_id = 124;
+            assert_eq!(identify_agent_in_job(&job), expected, "argv: {argv:?}");
+        }
     }
 
     #[test]

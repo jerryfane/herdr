@@ -2,7 +2,7 @@
 # managed by herdr; reinstalling or updating the integration overwrites this file.
 # add custom hooks beside this file instead of editing it.
 # HERDR_INTEGRATION_ID=codex
-# HERDR_INTEGRATION_VERSION=12
+# HERDR_INTEGRATION_VERSION=13
 
 param([string]$Action = "")
 
@@ -26,31 +26,6 @@ $sessionId = $payload.session_id
 if ([string]::IsNullOrWhiteSpace($sessionId)) { exit 0 }
 if ([string]::IsNullOrWhiteSpace($payload.transcript_path)) { exit 0 }
 if (-not [string]::IsNullOrWhiteSpace($env:CODEX_THREAD_ID) -and $env:CODEX_THREAD_ID -ne $sessionId) { exit 0 }
-
-$seq = [DateTimeOffset]::UtcNow.Ticks
-$herdr = if ([string]::IsNullOrWhiteSpace($env:HERDR_BIN_PATH)) { "herdr" } else { $env:HERDR_BIN_PATH }
-try {
-    $args = @(
-        "pane",
-        "report-agent-session",
-        $env:HERDR_PANE_ID,
-        "--source",
-        "herdr:codex",
-        "--agent",
-        "codex",
-        "--seq",
-        "$seq",
-        "--agent-session-id",
-        "$sessionId",
-        "--agent-session-path",
-        "$($payload.transcript_path)"
-    )
-    if ($payload.hook_event_name -eq "SessionStart" -and $payload.source -is [string] -and -not [string]::IsNullOrWhiteSpace($payload.source)) {
-        $args += @("--session-start-source", "$($payload.source)")
-    }
-    & $herdr @args 2>$null | Out-Null
-} catch {
-}
 
 function Split-CommandLine([string]$Line) {
     $backslash = [char]92
@@ -97,10 +72,11 @@ function ConvertTo-AsciiJson([string]$Json) {
     )
 }
 
-function Test-HeadlessCodex {
+# The first word the Codex above this hook was started with (a prompt counts
+# too), "" when it has none, $null when its process cannot be read.
+function Get-CodexSubcommand {
     $codexNames = @("codex", "codex.exe")
     $interpreters = '^(node|bun|deno|python3?|sh|bash|zsh)(\.exe)?$'
-    $headlessSubcommands = @("exec", "e", "review", "exec-server", "app-server", "mcp-server")
     $shortValueFlags = @("-c", "-i", "-m", "-p", "-s", "-C", "-a")
     $longValueFlags = @(
         "--config", "--enable", "--disable", "--remote", "--remote-auth-token-env",
@@ -111,7 +87,7 @@ function Test-HeadlessCodex {
         $processId = $PID
         for ($depth = 0; $depth -lt 8; $depth++) {
             $proc = Get-CimInstance Win32_Process -Filter "ProcessId=$processId" -ErrorAction Stop
-            if ($null -eq $proc -or $null -eq $proc.CommandLine) { return $true }
+            if ($null -eq $proc -or $null -eq $proc.CommandLine) { return $null }
             $argv = @(Split-CommandLine "$($proc.CommandLine)")
             $skip = 0
             if ($argv.Count -gt 0) {
@@ -129,7 +105,7 @@ function Test-HeadlessCodex {
                 while ($index -lt $args.Count) {
                     $arg = $args[$index]
                     $index++
-                    if ($arg -ceq "--") { return $false }
+                    if ($arg -ceq "--") { return "" }
                     if ($arg.StartsWith("--")) {
                         if ($arg.IndexOf("=") -lt 0 -and $longValueFlags -ccontains $arg) {
                             $index++
@@ -142,22 +118,54 @@ function Test-HeadlessCodex {
                         }
                         continue
                     }
-                    return ($headlessSubcommands -ccontains $arg)
+                    return $arg
                 }
-                return $false
+                return ""
             }
             $processId = [int]$proc.ParentProcessId
             if ($processId -le 0) { break }
         }
     } catch {
-        return $true
+        return $null
     }
-    return $false
+    return ""
 }
 
+$subcommand = Get-CodexSubcommand
+# The background process behind all Codex windows runs its hooks with the pane
+# of the window that started it, not of the one this chat is in.
+if ($subcommand -ceq "app-server") { exit 0 }
+
+$seq = [DateTimeOffset]::UtcNow.Ticks
+$herdr = if ([string]::IsNullOrWhiteSpace($env:HERDR_BIN_PATH)) { "herdr" } else { $env:HERDR_BIN_PATH }
+try {
+    $args = @(
+        "pane",
+        "report-agent-session",
+        $env:HERDR_PANE_ID,
+        "--source",
+        "herdr:codex",
+        "--agent",
+        "codex",
+        "--seq",
+        "$seq",
+        "--agent-session-id",
+        "$sessionId",
+        "--agent-session-path",
+        "$($payload.transcript_path)"
+    )
+    if ($payload.hook_event_name -eq "SessionStart" -and $payload.source -is [string] -and -not [string]::IsNullOrWhiteSpace($payload.source)) {
+        $args += @("--session-start-source", "$($payload.source)")
+    }
+    & $herdr @args 2>$null | Out-Null
+} catch {
+}
+
+$headlessSubcommands = @("exec", "e", "review", "exec-server", "app-server", "mcp-server")
+$isChat = $null -ne $subcommand -and $headlessSubcommands -cnotcontains $subcommand
 $wantReplyHint = $env:HERDR_REPLY_HINT -ne "0"
 $wantMessagesHint = $env:HERDR_AGENT_MESSAGES -eq "1" -and [string]::IsNullOrWhiteSpace($env:GITMOOT_ORG_ROLE)
-if (($wantReplyHint -or $wantMessagesHint) -and -not (Test-HeadlessCodex)) {
+if (($wantReplyHint -or $wantMessagesHint) -and $isChat) {
     $hints = New-Object System.Collections.Generic.List[string]
     if ($wantReplyHint) {
         $herdrReplyHint = @'

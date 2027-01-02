@@ -317,6 +317,70 @@ any = [
     });
 }
 
+// A startup question: one of two headings, a fixed choice and the last row must
+// all be there, and a title that reads as idle must not win over it.
+#[test]
+fn startup_picker_gates_need_heading_choice_and_last_row() {
+    with_manifest_dirs("startup-picker", || {
+        write_local_codex(&rules_manifest(
+            r#"
+[[rules]]
+id = "picker"
+state = "blocked"
+priority = 20
+region = "bottom_non_empty_lines(6)"
+visible_blocker = true
+all = [
+  { any = [
+    { regex = ['(?m)^ *alpha\s+heading\s*$'] },
+    { regex = ['(?m)^ *beta\s+heading\s*$'] },
+  ] },
+  { regex = ['(?m)^(?:›| ) [0-9]\. go\s+on\s*$'] },
+  { regex = ['(?m)^(?:›| ) [0-9]\. stop\s*\z'] },
+]
+
+[[rules]]
+id = "title"
+state = "idle"
+priority = 10
+region = "osc_title"
+visible_idle = true
+regex = ['\S']
+"#,
+        ));
+        for (screen, blocked) in [
+            (
+                "  alpha heading\n\n  1. go on\n  2. more\n› 3. stop\n",
+                true,
+            ),
+            ("  beta\n  heading\n› 1. go\n  on\n  2. stop", true),
+            ("  gamma heading\n  1. go on\n› 2. stop", false),
+            ("  alpha heading\n  1. other\n› 2. stop", false),
+            (
+                "  alpha heading\n  1. go on\n› 2. stop\n\n› composer",
+                false,
+            ),
+            ("• alpha heading\n  1. go on\n› 2. stop", false),
+        ] {
+            let result = explain_with_input(
+                Agent::Codex,
+                DetectionInput {
+                    screen,
+                    osc_title: "title",
+                    osc_progress: "",
+                },
+            );
+            let expected = if blocked {
+                AgentState::Blocked
+            } else {
+                AgentState::Idle
+            };
+            assert_eq!(result.state, expected, "{screen}");
+            assert_eq!(result.visible_blocker, blocked, "{screen}");
+        }
+    });
+}
+
 #[test]
 fn remote_manifest_loads_between_local_override_and_bundled() {
     with_manifest_dirs("remote-source", || {

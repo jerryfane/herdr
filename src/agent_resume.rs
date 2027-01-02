@@ -187,10 +187,15 @@ pub fn persisted_session_from_launch_args(
     agent: crate::detect::Agent,
     args: &[String],
 ) -> Option<PersistedAgentSession> {
-    let [command, session_id] = args else {
+    if agent != crate::detect::Agent::Codex {
+        return None;
+    }
+    // The caller may already ask for Codex's own process, before or after `resume`.
+    let mut words = args.iter().filter(|arg| *arg != "--no-daemon");
+    let (Some(command), Some(session_id), None) = (words.next(), words.next(), words.next()) else {
         return None;
     };
-    if agent != crate::detect::Agent::Codex || command != "resume" || session_id.starts_with('-') {
+    if command != "resume" || session_id.starts_with('-') {
         return None;
     }
 
@@ -199,6 +204,85 @@ pub fn persisted_session_from_launch_args(
         agent: "codex".into(),
         session_ref: AgentSessionRef::id(session_id.clone())?,
     })
+}
+
+/// Codex subcommands that are no chat window. They have no use for
+/// `--no-daemon`, and some refuse it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const CODEX_NON_CHAT_COMMANDS: &[&str] = &[
+    "a",
+    "agents",
+    "app",
+    "app-server",
+    "apply",
+    "archive",
+    "cloud",
+    "completion",
+    "debug",
+    "delete",
+    "doctor",
+    "e",
+    "exec",
+    "exec-server",
+    "execpolicy",
+    "features",
+    "help",
+    "login",
+    "logout",
+    "mcp",
+    "mcp-server",
+    "migrate-nfs-db",
+    "migrate-rollouts",
+    "plugin",
+    "queue",
+    "remote-control",
+    "review",
+    "sandbox",
+    "unarchive",
+    "update",
+];
+
+/// Where `--no-daemon` goes in a command line that opens a Codex chat, or
+/// `None` when it must not be added: another program, a subcommand that is no
+/// chat, a remote server, or the flag is already there.
+///
+/// Newer Codex CLIs run all windows in one background process, whose hooks
+/// carry the environment of the window that started it. They then report every
+/// chat for that window's pane (#1388). The flag keeps a chat in its own process.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn codex_no_daemon_index(argv: &[String]) -> Option<usize> {
+    // An account launch is `env [-u VAR]… [KEY=value]… codex …`.
+    let mut program = 0;
+    if argv.first().is_some_and(|arg| arg == "env") {
+        program = 1;
+        while let Some(arg) = argv.get(program) {
+            if arg == "-u" {
+                program += 2;
+            } else if arg.contains('=') {
+                program += 1;
+            } else {
+                break;
+            }
+        }
+    }
+    if argv.get(program)?.rsplit('/').next() != Some("codex") {
+        return None;
+    }
+
+    let args = &argv[program + 1..];
+    let end = args.iter().position(|arg| arg == "--");
+    let args = &args[..end.unwrap_or(args.len())];
+    if args
+        .iter()
+        .any(|arg| arg == "--no-daemon" || arg == "--remote" || arg.starts_with("--remote="))
+    {
+        return None;
+    }
+    let opens_chat = args
+        .iter()
+        .take_while(|arg| !matches!(arg.as_str(), "resume" | "fork"))
+        .all(|arg| !CODEX_NON_CHAT_COMMANDS.contains(&arg.as_str()));
+    opens_chat.then_some(program + 1)
 }
 
 pub fn normalize_session_start_source(value: Option<String>) -> Option<String> {
@@ -547,6 +631,21 @@ mod tests {
             &["resume".into(), "--last".into()]
         )
         .is_none());
+        for args in [
+            ["--no-daemon", "resume", "codex-session"],
+            ["resume", "--no-daemon", "codex-session"],
+        ] {
+            assert_eq!(
+                persisted_session_from_launch_args(
+                    crate::detect::Agent::Codex,
+                    &args.map(String::from)
+                )
+                .expect("the chat is still named")
+                .session_ref
+                .value,
+                "codex-session"
+            );
+        }
         assert!(persisted_session_from_launch_args(
             crate::detect::Agent::Codex,
             &["resume".into(), "not-a-session".into(), "--last".into()]
@@ -562,6 +661,33 @@ mod tests {
             ]
         )
         .is_none());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn codex_no_daemon_flag_is_only_for_chats_that_can_take_it() {
+        for (command, expected) in [
+            ("codex", Some(1)),
+            ("/opt/codex/bin/codex resume id", Some(1)),
+            ("codex -m exec-model fork id", Some(1)),
+            ("codex resume id review", Some(1)),
+            ("codex -- --remote", Some(1)),
+            ("env -u TOKEN CODEX_HOME=/c codex resume id", Some(5)),
+            ("codex resume --no-daemon id", None),
+            ("codex --remote ws://host resume id", None),
+            ("codex resume id --remote=ws://host", None),
+            ("codex exec prompt", None),
+            ("codex -m gpt review", None),
+            ("claude --resume id", None),
+            ("env -u", None),
+            ("", None),
+        ] {
+            let argv = command
+                .split_whitespace()
+                .map(String::from)
+                .collect::<Vec<_>>();
+            assert_eq!(codex_no_daemon_index(&argv), expected, "{command}");
+        }
     }
 
     #[test]

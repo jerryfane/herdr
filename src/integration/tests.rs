@@ -7510,11 +7510,30 @@ if mode == "darwin":
         ("darwin", &["codex", "exec", "hi"], false),
         ("darwin", &["codex", "-a", "never", "exec", "hi"], false),
         ("darwin", &["codex", "-m", "gpt-5"], true),
+        ("linux", &["codex", "app-server", "--managed-daemon"], false),
+        (
+            "darwin",
+            &[
+                "node",
+                "/usr/local/bin/codex",
+                "app-server",
+                "--managed-daemon",
+            ],
+            false,
+        ),
         ("unreadable", &["codex"], false),
     ];
 
     for (mode, argv, expect_hint) in codex_cases {
         let out = run_case(&codex_hook, "session", codex_payload, mode, argv);
+        // The process behind all Codex windows does not know which pane a chat
+        // is in. Everything else reports, also when nothing can be read.
+        let reported = std::iter::from_fn(|| listener.accept().ok()).count() > 0;
+        assert_eq!(
+            reported,
+            !argv.contains(&"app-server"),
+            "codex {mode} {argv:?}"
+        );
         if *expect_hint {
             let parsed: Value = serde_json::from_str(out.trim()).unwrap_or_else(|e| {
                 panic!("codex {mode} {argv:?} expected JSON hint, got {out:?}: {e}")
@@ -7685,7 +7704,12 @@ fn windows_hooks_emit_reply_hint_for_chats_and_not_for_one_off_runs() {
     )
     .unwrap();
     let fake_herdr = base.join("herdr-nothing.ps1");
-    fs::write(&fake_herdr, "# takes the session report\n").unwrap();
+    let reported = base.join("reported");
+    fs::write(
+        &fake_herdr,
+        "Set-Content -LiteralPath $env:HERDR_TEST_REPORTED -Value 1\n",
+    )
+    .unwrap();
 
     // `None`: the command line cannot be read, so nothing may be added.
     type Cases = &'static [(Option<&'static str>, bool)];
@@ -7710,6 +7734,7 @@ fn windows_hooks_emit_reply_hint_for_chats_and_not_for_one_off_runs() {
         (Some("codex.exe -- exec"), true),
         (Some(r#"codex.exe -C "C:\Jo Li" exec hi"#), false),
         (Some("codex.exe --config=a=b review"), false),
+        (Some("codex.exe app-server --managed-daemon"), false),
         (None, false),
     ];
     let agy: Cases = &[
@@ -7777,6 +7802,7 @@ fn windows_hooks_emit_reply_hint_for_chats_and_not_for_one_off_runs() {
                 .env("HERDR_ENV", "1")
                 .env("HERDR_PANE_ID", "w1:p2")
                 .env("HERDR_BIN_PATH", &fake_herdr)
+                .env("HERDR_TEST_REPORTED", &reported)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
@@ -7797,6 +7823,11 @@ fn windows_hooks_emit_reply_hint_for_chats_and_not_for_one_off_runs() {
                 "{case}: {}",
                 String::from_utf8_lossy(&output.stderr)
             );
+            let has_reported = fs::remove_file(&reported).is_ok();
+            if name == "codex" {
+                let app_server = command_line.is_some_and(|line| line.contains("app-server"));
+                assert_eq!(has_reported, !app_server, "{case}: session report");
+            }
             let printed = String::from_utf8(output.stdout).unwrap();
             let parsed: Option<Value> = (!printed.trim().is_empty()).then(|| {
                 serde_json::from_str(printed.trim())
