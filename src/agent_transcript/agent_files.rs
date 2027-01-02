@@ -808,14 +808,8 @@ pub(crate) fn extract_reply_file_mentions(markdown: &str) -> Vec<ExtractedMentio
                 }
                 i += 1;
             }
-            b'[' if in_html || !is_escaped(bytes, i) => {
+            b'[' if !in_html && !is_escaped(bytes, i) => {
                 if let Some((label, dest, next)) = parse_markdown_link_or_image(text, i) {
-                    // In HTML this is literal text, not a link. Don't rediscover
-                    // its destination as a bare path when scanning the line.
-                    if in_html {
-                        i = next;
-                        continue;
-                    }
                     if let Some(path) = normalize_link_dest(dest, true) {
                         let title = clean_label_title(label, &path);
                         out.push(ExtractedMention { path, title });
@@ -907,7 +901,12 @@ fn extract_single_code_span_path(inner: &str) -> Option<PathBuf> {
 }
 
 fn normalize_bare_path(token: &str) -> Option<PathBuf> {
-    if !token.starts_with('/') || token.len() < 4 || token.len() > MAX_DEST_LEN {
+    // After a scheme, as in `https://host/file.pdf`, `//` starts a host name.
+    if !token.starts_with('/')
+        || token.starts_with("//")
+        || token.len() < 4
+        || token.len() > MAX_DEST_LEN
+    {
         return None;
     }
     let path = normalize_local_image_path(token)?;
@@ -961,8 +960,10 @@ fn clean_label_title(label: &str, path: &Path) -> Option<String> {
     (!collapsed.is_empty()).then_some(collapsed)
 }
 
+/// Whether a bare path can start at `pos`. An HTML block has no code spans, so
+/// backticks are plain text in there.
 fn is_bare_path_boundary(bytes: &[u8], pos: usize, in_html: bool) -> bool {
-    if pos == 0 || (in_html && bytes[pos - 1] == b'>') {
+    if pos == 0 || (in_html && matches!(bytes[pos - 1], b'>' | b'`')) {
         return true;
     }
     matches!(
@@ -2001,7 +2002,6 @@ mod tests {
             "<title> is now set from config.\n\nSee [report](/tmp/report.pdf)",
             "<title> is now set from config.\n\nSee [report](/tmp/report.pdf)\n\nIt renders `<title>Foo</title>` now.",
             "<title> is now set from config.\n\nSee [report](/tmp/report.pdf)\n\n```html\n<title>Foo</title>\n```",
-            "<script> is now set from config.\n\nSee [report](/tmp/report.pdf)\n\n~~~html\n<script>Foo</script>\n~~~",
             "<script> is now set from config.\n\nSee [report](/tmp/report.pdf)\n\nIt renders ``<script>Foo</script>`` now.",
             "Set the page <title> from config.\n\nSee [report](/tmp/report.pdf)",
             "Removed the <?php opener.\n\nSee [report](/tmp/report.pdf)",
@@ -2033,11 +2033,8 @@ mod tests {
     fn raw_closers_decide_which_files_are_visible() {
         for text in [
             "<textarea>\n\n```\n</textarea>\n\n[p](/tmp/p.pdf)\n\n```sh\nls /tmp/no.txt\n```\n",
+            "<textarea> text\n\n```\n</textarea>\n\n[p](/tmp/p.pdf)\n\n```\n/tmp/no.txt\n```",
             "<title> in prose\n\n[p](/tmp/p.pdf)\n\n```html\n<title>x</title>\n/tmp/no.txt",
-            "<title>\n\n</title>\n[no](/tmp/no.txt)\n\n[p](/tmp/p.pdf)",
-            "<iframe>\n\n</iframe>\n[no](/tmp/no.txt)\n\n[p](/tmp/p.pdf)",
-            "<iframe>\n\n</iframe>\n[no](file:///tmp/no.txt)\n<a href='/tmp/p.pdf'>p</a>",
-            "<div>\n[no](/no/example.pdf) ![no](file:///tmp/no.txt)\n</div>\n\nfile:///tmp/p.pdf",
         ] {
             let mentions = extract_reply_file_mentions(text);
             let paths: Vec<_> = mentions.iter().map(|m| m.path.as_path()).collect();
@@ -2046,17 +2043,45 @@ mod tests {
     }
 
     #[test]
-    fn visible_html_paths_are_not_literal_markdown_destinations() {
-        for text in [
-            "<details>\n<summary>Files</summary>\n/home/u/report.pdf\n</details>",
-            "<p>/home/u/report.pdf</p>",
-            "<widget>\nfile:///home/u/report.pdf [no]( /tmp/not.pdf )\n</widget>",
-            "<div>\n[no](/tmp/not.pdf) ![img](file:///tmp/no.png) /home/u/report.pdf\n</div>",
-            "<script> tags are deferred. Example:\n\n```\n<script></script>\n```\n\n[r](/home/u/report.pdf)",
+    fn paths_in_html_blocks_are_listed_as_they_are_shown() {
+        for (text, shown) in [
+            (
+                "<details>\n<summary>Files</summary>\n/w/a.pdf\n</details>",
+                &["/w/a.pdf"][..],
+            ),
+            ("<p>/w/a.pdf</p>", &["/w/a.pdf"]),
+            // Markdown links and code spans are plain text in there.
+            ("<p>[/w/a.pdf](/w/b.pdf)</p>", &["/w/a.pdf", "/w/b.pdf"]),
+            (
+                "<table>\n<tr><td>[<a href=\"/w/a.pdf\">a</a>](https://x.y/no.pdf)</td></tr>\n</table>",
+                &["/w/a.pdf"],
+            ),
+            (
+                "<p>[<img src=\"/w/a.png\">](/w/b.png)</p>",
+                &["/w/a.png", "/w/b.png"],
+            ),
+            (
+                "<div>\n![a](file:///w/a.png) [b]( /w/b.pdf )\n</div>",
+                &["/w/a.png", "/w/b.pdf"],
+            ),
+            (
+                "<details>\n<summary>Files</summary>\n- `/w/a.pdf`\n- `file:///w/b.pdf`\n</details>",
+                &["/w/a.pdf", "/w/b.pdf"],
+            ),
+            ("<div>\n<!-- `/w/no.pdf` -->\n`/w/a.pdf`\n</div>", &["/w/a.pdf"]),
+            // The line of a closing tag starts an HTML block of its own.
+            (
+                "<title>\n\n</title>\n[a](/w/a.pdf)\n\n[b](/w/b.pdf)",
+                &["/w/a.pdf", "/w/b.pdf"],
+            ),
+            (
+                "<iframe>\n/w/no.pdf\n</iframe>\n[a](file:///w/a.pdf)\n<a href='/w/b.pdf'>b</a>",
+                &["/w/a.pdf", "/w/b.pdf"],
+            ),
         ] {
             let mentions = extract_reply_file_mentions(text);
-            let paths: Vec<_> = mentions.iter().map(|m| m.path.as_path()).collect();
-            assert_eq!(paths, [Path::new("/home/u/report.pdf")], "{text}");
+            let paths: Vec<_> = mentions.iter().filter_map(|m| m.path.to_str()).collect();
+            assert_eq!(paths, shown, "{text}");
         }
     }
 

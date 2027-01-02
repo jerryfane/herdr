@@ -85,13 +85,11 @@ pub fn render(source: &[u8], max_px: u32) -> Result<Thumbnail, String> {
 pub(crate) fn render_admitted(
     sha256: String,
     max_px: u32,
-    source: impl AsRef<[u8]>,
+    source: &[u8],
 ) -> Result<Thumbnail, ErrorBody> {
     let max_px = max_px.clamp(MIN_MAX_PX, MAX_MAX_PX);
     RENDERER.run((sha256, max_px), move || {
-        let rendered = render(source.as_ref(), max_px);
-        drop(source);
-        rendered.map_err(|message| {
+        render(source, max_px).map_err(|message| {
             Failure::Refused(ErrorBody {
                 code: "thumbnail_unavailable".into(),
                 message,

@@ -5,12 +5,15 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
-use super::{call, request, text, user_origins, user_texts, Fixture};
+use super::{
+    call, request, suggest, suggestion_state, text, the_suggestion, user_origins, user_texts,
+    Fixture,
+};
 use crate::agent_transcript::inline_images::ReplyImage;
 use crate::agent_transcript::{
     archive, contains_reply_image, read_page, BrokeredPrompt, ImageScope, Page, PageRequest,
 };
-use crate::api::schema::TranscriptEntry;
+use crate::api::schema::{TopicSuggestionState, TranscriptEntry};
 use crate::terminal::TurnOrigin;
 
 fn part_path(session: &Path, part: u32) -> PathBuf {
@@ -304,6 +307,67 @@ fn a_side_branch_kept_in_the_file_leaves_no_gap() {
     let (archived, first, fork, kept) = build("archive-fork");
     archive_before(&archived, 1, &kept, &[], &[&first, &fork]);
     assert_eq!(walk(&archived, &turns(1)), walk(&whole, &turns(1)));
+}
+
+#[test]
+fn a_suggestion_shown_from_the_archive_is_resent_when_its_state_changes() {
+    let mut session = Fixture::new("archive-suggestion");
+    session.user("prompt one");
+    suggest(&mut session, "sg_first", &[]);
+    let second = session.user("prompt two");
+    suggest(&mut session, "sg_second", &[]);
+    let third = session.user("prompt three");
+    session.assistant(vec![text("reply three")], "stop");
+    archive_before(&session, 1, &second, &[], &[]);
+    archive_before(&session, 2, &third, &[], &[]);
+
+    let newest = session.newest();
+    assert_eq!(user_texts(&newest.entries), ["prompt three"]);
+    let older = session.page(newest.before.as_deref(), None, Some(1));
+    assert_eq!(user_texts(&older.entries), ["prompt two"]);
+    let state = |entries: &[TranscriptEntry], id| match the_suggestion(entries, id) {
+        Some(TranscriptEntry::TopicSuggestion { state, .. }) => Some(state),
+        _ => None,
+    };
+    assert_eq!(
+        state(&older.entries, "sg_second"),
+        Some(TopicSuggestionState::Open)
+    );
+
+    for id in ["sg_second", "sg_first"] {
+        let data = json!({"id": id, "state": "dismissed", "by": "owner"});
+        suggestion_state(&mut session, data);
+    }
+    let poll = |after: &str, held_from: Option<&str>| {
+        let request = PageRequest {
+            held_from: held_from.map(str::to_owned),
+            ..request(None, Some(after), None)
+        };
+        read_page(&session.path, &request).unwrap()
+    };
+    // Each client gets the suggestions it holds, whatever is indexed by then.
+    let held_older = older.before.as_deref();
+    let cases: [(Option<&str>, &[&str]); 5] = [
+        (None, &[]),
+        (newest.before.as_deref(), &[]),
+        (held_older, &["sg_second"]),
+        (Some(""), &["sg_second", "sg_first"]),
+        (held_older, &["sg_second"]),
+    ];
+    for (held_from, resent) in cases {
+        let page = poll(&newest.after, held_from);
+        assert_eq!(page.resent.unwrap(), resent, "{held_from:?}");
+        assert_eq!(page.entries.len(), resent.len());
+        for &id in resent {
+            assert_eq!(
+                state(&page.entries, id),
+                Some(TopicSuggestionState::Dismissed)
+            );
+        }
+        // Nothing changed since: nothing is sent again.
+        let quiet = poll(&page.after, held_from);
+        assert_eq!(quiet.resent, Some(Vec::new()), "{held_from:?}");
+    }
 }
 
 #[test]

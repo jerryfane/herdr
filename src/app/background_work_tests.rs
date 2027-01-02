@@ -295,6 +295,9 @@ fn an_agent_running_background_jobs_refuses_to_hibernate() {
 fn hibernating_an_agent_nobody_followed_waits_for_its_count() {
     let session = session_with_a_running_subagent("bgwork-hibernate-unfollowed");
     let (mut app, terminal_id) = app_with_omp_agent(&session.path);
+    // A real worker could answer before or after the counts given here.
+    let (worker, _queue, _alive) = BackgroundWorker::by_hand();
+    app.background_work.worker = Some(worker);
     let pane_id = listed_agent(&mut app)["pane_id"]
         .as_str()
         .expect("pane id")
@@ -389,6 +392,9 @@ async fn the_idle_sweep_hibernates_an_agent_only_once_its_work_is_counted_clear(
 fn an_agent_whose_work_cannot_be_counted_may_still_hibernate() {
     let session = session_with_a_running_subagent("bgwork-hibernate-uncountable");
     let (mut app, terminal_id) = app_with_omp_agent(&session.path);
+    // A real worker counts the subagent, and could answer after the count given here.
+    let (worker, _queue, _alive) = BackgroundWorker::by_hand();
+    app.background_work.worker = Some(worker);
     let pane_id = listed_agent(&mut app)["pane_id"]
         .as_str()
         .expect("pane id")

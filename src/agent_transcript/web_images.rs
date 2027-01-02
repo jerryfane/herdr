@@ -31,10 +31,15 @@ const MAX_BYTES: usize = 10 * 1024 * 1024;
 const MAX_ADDRESS_LEN: usize = 4096;
 const MAX_REDIRECTS: usize = 5;
 const MAX_FETCHES: usize = 3;
+/// A guest's request waits while this many run, so that one is left for the owner.
+const MAX_FETCHES_FOR_GUESTS: usize = MAX_FETCHES - 1;
 /// One picture, from the first lookup to the last byte, redirects included.
 const TIMEOUT: Duration = Duration::from_secs(15);
-/// What the finished pictures kept in memory may take together.
-const KEPT_BYTES: usize = 32 * 1024 * 1024;
+/// What the finished pictures kept in memory may take together: six of the
+/// largest, as a client reads the large ones of a page in chunks side by side.
+const KEPT_BYTES: usize = 64 * 1024 * 1024;
+/// How long a picture is kept, from its fetch. The site may have a new one then.
+const KEPT_FOR: Duration = Duration::from_secs(5 * 60);
 /// Room for what curl writes after the picture: a status and the next address.
 const MAX_TRAILER: usize = 16 * 1024;
 
@@ -105,18 +110,11 @@ pub(crate) fn respond(
     address: &str,
     thumbnail: Option<GramThumbnailParams>,
     offset: u64,
+    guest: bool,
 ) -> Result<ResponseResult, ErrorBody> {
-    let image = FETCHER.fetch(address)?;
+    let image = FETCHER.fetch(address, guest)?;
     if let Some(thumbnail) = thumbnail {
-        return inline_images::build_thumbnail_response(
-            VerifiedImage {
-                name: image.name.clone(),
-                mime: image.mime,
-                sha256: image.sha256.clone(),
-                bytes: image.bytes.as_slice(),
-            },
-            thumbnail,
-        );
+        return inline_images::build_thumbnail_response(&image, thumbnail);
     }
     let size = image.bytes.len();
     let Some(rest) = usize::try_from(offset)
@@ -158,31 +156,44 @@ struct State {
     /// The addresses being fetched or waiting for their turn.
     flights: Vec<(String, Arc<OnceLock<Outcome>>)>,
     /// Finished pictures, the one used last at the back.
-    kept: VecDeque<(String, Arc<VerifiedImage>)>,
+    kept: VecDeque<Kept>,
+}
+
+struct Kept {
+    address: String,
+    image: Arc<VerifiedImage>,
+    fetched: Instant,
+}
+
+impl Kept {
+    /// The constant stands for what an entry takes besides these two.
+    fn size(&self) -> usize {
+        self.address.len() + self.image.bytes.len() + 512
+    }
 }
 
 impl State {
     fn kept(&mut self, address: &str) -> Option<Arc<VerifiedImage>> {
-        let at = self.kept.iter().position(|(kept, _)| kept == address)?;
+        self.kept.retain(|kept| kept.fetched.elapsed() < KEPT_FOR);
+        let at = self.kept.iter().position(|kept| kept.address == address)?;
         let entry = self.kept.remove(at)?;
-        let image = Arc::clone(&entry.1);
+        let image = Arc::clone(&entry.image);
         self.kept.push_back(entry);
         Some(image)
     }
 
     fn keep(&mut self, address: &str, image: Arc<VerifiedImage>) {
-        self.kept.push_back((address.to_owned(), image));
-        // The constant stands for what an entry takes besides these two.
-        let mut total: usize = self
-            .kept
-            .iter()
-            .map(|(address, image)| address.len() + image.bytes.len() + 512)
-            .sum();
+        self.kept.push_back(Kept {
+            address: address.to_owned(),
+            image,
+            fetched: Instant::now(),
+        });
+        let mut total: usize = self.kept.iter().map(Kept::size).sum();
         while total > KEPT_BYTES {
-            let Some((address, image)) = self.kept.pop_front() else {
+            let Some(oldest) = self.kept.pop_front() else {
                 break;
             };
-            total -= address.len() + image.bytes.len() + 512;
+            total -= oldest.size();
         }
     }
 }
@@ -226,7 +237,7 @@ impl Fetcher {
 
     /// The picture at `address`: kept from before, from the fetch of it that is
     /// under way, or fetched now, once one of the [`MAX_FETCHES`] is free.
-    fn fetch(&self, address: &str) -> Outcome {
+    fn fetch(&self, address: &str, guest: bool) -> Outcome {
         let mut state = self.state();
         if let Some(image) = state.kept(address) {
             return Ok(image);
@@ -244,9 +255,14 @@ impl Fetcher {
         state
             .flights
             .push((address.to_owned(), Arc::clone(&result)));
+        let most = if guest {
+            MAX_FETCHES_FOR_GUESTS
+        } else {
+            MAX_FETCHES
+        };
         let (mut state, waited) = self
             .changed
-            .wait_timeout_while(state, self.timeout, |state| state.running >= MAX_FETCHES)
+            .wait_timeout_while(state, self.timeout, |state| state.running >= most)
             .unwrap_or_else(PoisonError::into_inner);
         let running = !waited.timed_out();
         if running {
@@ -418,15 +434,23 @@ fn exchange(child: &mut Child, config: &str, deadline: Instant) -> Result<Vec<u8
 }
 
 /// The address as a line of curl configuration: on the command line, every user
-/// of the host could read it. Escaped as a browser does before it asks.
+/// of the host could read it. Escaped as a browser does before it asks (path
+/// and query of the URL standard).
 fn curl_config(address: &str) -> String {
     let mut line = String::with_capacity(address.len() + 16);
     line.push_str("url = \"");
+    let mut in_query = false;
     for byte in address.bytes() {
         match byte {
+            b'\\' if !in_query => line.push('/'),
             b'\\' => line.push_str("\\\\"),
             b' ' | b'"' | b'<' | b'>' | 0x80.. => line.push_str(&format!("%{byte:02X}")),
-            _ => line.push(byte as char),
+            b'^' | b'`' | b'{' | b'}' if !in_query => line.push_str(&format!("%{byte:02X}")),
+            b'\'' if in_query => line.push_str("%27"),
+            _ => {
+                in_query |= byte == b'?';
+                line.push(byte as char);
+            }
         }
     }
     line.push_str("\"\n");
@@ -690,8 +714,8 @@ mod tests {
     #[test]
     fn the_address_cannot_add_to_the_curl_configuration() {
         assert_eq!(
-            curl_config("https://a.example/x y\"\\\u{fc}<&[1-9]{a,b}%20"),
-            "url = \"https://a.example/x%20y%22\\\\%C3%BC%3C&[1-9]{a,b}%20\"\n"
+            curl_config("https://a.example/x y\"\\\u{fc}<&[1-9]{a}'|%20^?\"\\{b}'^?"),
+            "url = \"https://a.example/x%20y%22/%C3%BC%3C&[1-9]%7Ba%7D'|%20%5E?%22\\\\{b}%27^?\"\n"
         );
     }
 
@@ -737,7 +761,7 @@ mod tests {
     }
 
     #[test]
-    fn kept_pictures_are_bounded_and_the_least_used_goes_first() {
+    fn kept_pictures_are_bounded_in_size_and_time_and_the_least_used_goes_first() {
         let mut state = State {
             running: 0,
             flights: Vec::new(),
@@ -748,15 +772,24 @@ mod tests {
             bytes.resize(MAX_BYTES, 0);
             Arc::new(verify(bytes).unwrap())
         };
-        for address in ["a", "b", "c"] {
+        for address in ["a", "b", "c", "d", "e", "f"] {
             state.keep(address, image());
         }
         assert!(state.kept("a").is_some());
-        state.keep("d", image());
+        state.keep("g", image());
         assert!(state.kept("b").is_none());
-        for address in ["a", "c", "d"] {
+        for address in ["a", "c", "d", "e", "f", "g"] {
             assert!(state.kept(address).is_some(), "{address}");
         }
+
+        // Reading it does not make a picture younger.
+        for kept in &mut state.kept {
+            if kept.address == "c" {
+                kept.fetched = Instant::now().checked_sub(KEPT_FOR).unwrap();
+            }
+        }
+        assert!(state.kept("c").is_none());
+        assert!(state.kept("d").is_some());
     }
 
     /// Real requests by curl to an HTTPS server on 127.0.0.1.
@@ -884,7 +917,7 @@ mod tests {
             }
 
             fn refusal(&self, path: &str) -> Refusal {
-                match self.fetcher.fetch(&self.address(path)) {
+                match self.fetcher.fetch(&self.address(path), false) {
                     Ok(_) => panic!("{path} was fetched"),
                     Err(refusal) => refusal,
                 }
@@ -930,7 +963,8 @@ mod tests {
                 ),
             });
             for _ in 0..2 {
-                let image = server.fetcher.fetch(&server.address("/start")).unwrap();
+                let address = server.address("/start");
+                let image = server.fetcher.fetch(&address, false).unwrap();
                 assert_eq!(image.bytes, expected);
                 assert_eq!((image.mime, &*image.name), ("image/png", "image.png"));
             }
@@ -981,7 +1015,7 @@ mod tests {
             server.refusal("/file");
             assert_eq!(server.paths().len(), refused.len() + 1, "no second request");
 
-            assert!(server.fetcher.fetch(&server.address("/5")).is_ok());
+            assert!(server.fetcher.fetch(&server.address("/5"), false).is_ok());
             assert_eq!(server.refusal("/6"), Refusal::Failed);
         }
 
@@ -991,20 +1025,23 @@ mod tests {
             for host in ["private.test", "mixed.test"] {
                 let address = format!("https://{host}:{}/a.png", server.port);
                 assert_eq!(
-                    server.fetcher.fetch(&address).err(),
+                    server.fetcher.fetch(&address, false).err(),
                     Some(Refusal::Address),
                     "{host}"
                 );
             }
             let address = format!("https://unknown.test:{}/a.png", server.port);
-            assert_eq!(server.fetcher.fetch(&address).err(), Some(Refusal::Failed));
+            assert_eq!(
+                server.fetcher.fetch(&address, false).err(),
+                Some(Refusal::Failed)
+            );
             assert!(server.paths().is_empty());
 
             // What production uses refuses the test server itself, as a number
             // in any notation.
             for host in ["127.0.0.1", "127.1", "2130706433", "[::ffff:127.0.0.1]"] {
                 let address = format!("https://{host}:{}/a.png", server.port);
-                let refusal = FETCHER.fetch(&address).err();
+                let refusal = FETCHER.fetch(&address, false).err();
                 assert_eq!(refusal, Some(Refusal::Address), "{host}");
             }
             assert!(server.paths().is_empty());
@@ -1066,6 +1103,22 @@ mod tests {
         }
 
         #[test]
+        fn guests_leave_one_fetch_for_the_owner() {
+            let mut server = Server::start("guests", |_, _, stream| ok(stream, &png(1, 1)));
+            server.fetcher.timeout = Duration::from_millis(1500);
+            let address = server.address("/a.png");
+            // As many slow ones run already as guests may have.
+            server.fetcher.state().running = MAX_FETCHES_FOR_GUESTS;
+            assert_eq!(
+                server.fetcher.fetch(&address, true).err(),
+                Some(Refusal::Busy)
+            );
+            assert!(server.paths().is_empty());
+            server.fetcher.timeout = TIMEOUT;
+            assert!(server.fetcher.fetch(&address, false).is_ok());
+        }
+
+        #[test]
         fn a_few_run_at_once_and_the_same_address_only_once() {
             let running = Arc::new(AtomicUsize::new(0));
             let most = Arc::new(AtomicUsize::new(0));
@@ -1086,7 +1139,7 @@ mod tests {
                     scope.spawn(move || {
                         let path = format!("/{}", caller % 5);
                         start.wait();
-                        let fetched = server.fetcher.fetch(&server.address(&path));
+                        let fetched = server.fetcher.fetch(&server.address(&path), false);
                         assert_eq!(fetched.is_ok(), path != "/0");
                     });
                 }

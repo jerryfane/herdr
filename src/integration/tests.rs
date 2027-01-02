@@ -7658,6 +7658,162 @@ if mode == "darwin":
     let _ = fs::remove_dir_all(base);
 }
 
+/// The PowerShell hooks find the agent's command line through CIM. The stand-in
+/// shows the hook's own shell first and the agent as its parent.
+#[cfg(windows)]
+#[test]
+fn windows_hooks_emit_reply_hint_for_chats_and_not_for_one_off_runs() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    // Other tests change PATH, which finds the shell started here.
+    let _lock = integration_env_lock();
+    let base = unique_base_without_clearing_env();
+    fs::create_dir_all(&base).unwrap();
+    let wrapper = base.join("under-agent.ps1");
+    fs::write(
+        &wrapper,
+        r#"function Get-CimInstance {
+    if ("$args" -match "ProcessId=$PID\b") {
+        [pscustomobject]@{ CommandLine = "powershell -NoProfile -File hook.ps1 session"; ParentProcessId = 4 }
+    } else {
+        [pscustomobject]@{ CommandLine = $env:HERDR_TEST_COMMAND_LINE; ParentProcessId = 0 }
+    }
+}
+& $env:HERDR_TEST_HOOK $env:HERDR_TEST_ACTION
+"#,
+    )
+    .unwrap();
+    let fake_herdr = base.join("herdr-nothing.ps1");
+    fs::write(&fake_herdr, "# takes the session report\n").unwrap();
+
+    // `None`: the command line cannot be read, so nothing may be added.
+    type Cases = &'static [(Option<&'static str>, bool)];
+    let claude: Cases = &[
+        (Some(r#""C:\Program Files\claude.exe" --model opus"#), true),
+        (Some("claude.exe --model -p"), true),
+        (
+            Some(r#"claude.exe --append-system-prompt "say \"hi\" -p""#),
+            true,
+        ),
+        (Some("claude.exe -- -p"), true),
+        (Some("claude.exe --model opus -p hi"), false),
+        (
+            Some(r#""C:\Program Files\nodejs\node.exe" "C:\Jo Li\claude" --print=text hi"#),
+            false,
+        ),
+        (None, false),
+    ];
+    let codex: Cases = &[
+        (Some(r#""C:\Program Files\codex.exe""#), true),
+        (Some("codex.exe -m exec"), true),
+        (Some("codex.exe -- exec"), true),
+        (Some(r#"codex.exe -C "C:\Jo Li" exec hi"#), false),
+        (Some("codex.exe --config=a=b review"), false),
+        (None, false),
+    ];
+    let agy: Cases = &[
+        (Some(r#""C:\Program Files\agy.exe""#), true),
+        (Some("agy.exe --model -p"), true),
+        (Some("agy.exe --model gemini-3-pro -p hi"), false),
+        (None, false),
+    ];
+    let session = json!({
+        "hook_event_name": "SessionStart",
+        "session_id": "sess-1",
+        "transcript_path": r"C:\tmp\1.jsonl",
+        "source": "startup",
+    });
+    let hint = reply_hint::full_hint();
+    let for_session = json!({
+        "hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": hint}
+    });
+    let for_agy = json!({"injectSteps": [{"systemMessage": {"systemMessage": hint}}]});
+
+    for (name, asset, action, payload, cases, with_hint, without_hint) in [
+        (
+            "claude",
+            rendered_claude_hook_asset(),
+            "session",
+            &session,
+            claude,
+            &for_session,
+            None,
+        ),
+        (
+            "codex",
+            rendered_codex_hook_asset(),
+            "session",
+            &session,
+            codex,
+            &for_session,
+            None,
+        ),
+        (
+            "agy",
+            rendered_antigravity_cli_hook_asset(),
+            "session_start",
+            &json!({"conversationId": "conv-1"}),
+            agy,
+            &for_agy,
+            Some(json!({})),
+        ),
+    ] {
+        let hook = base.join(format!("{name}.ps1"));
+        fs::write(&hook, asset).unwrap();
+        for (command_line, expect_hint) in cases {
+            let mut command = Command::new("powershell");
+            command
+                .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+                .arg(&wrapper)
+                .env_remove("HERDR_REPLY_HINT")
+                .env_remove("HERDR_AGENT_MESSAGES")
+                .env_remove("CURSOR_VERSION")
+                .env_remove("CODEX_THREAD_ID")
+                .env_remove("CLAUDE_CODE_ENTRYPOINT")
+                .env_remove("HERDR_TEST_COMMAND_LINE")
+                .env("HERDR_TEST_HOOK", &hook)
+                .env("HERDR_TEST_ACTION", action)
+                .env("HERDR_ENV", "1")
+                .env("HERDR_PANE_ID", "w1:p2")
+                .env("HERDR_BIN_PATH", &fake_herdr)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            if let Some(command_line) = command_line {
+                command.env("HERDR_TEST_COMMAND_LINE", command_line);
+            }
+            let mut child = command.spawn().unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(payload.to_string().as_bytes())
+                .unwrap();
+            let output = child.wait_with_output().unwrap();
+            let case = format!("{name} {command_line:?}");
+            assert!(
+                output.status.success(),
+                "{case}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let printed = String::from_utf8(output.stdout).unwrap();
+            let parsed: Option<Value> = (!printed.trim().is_empty()).then(|| {
+                serde_json::from_str(printed.trim())
+                    .unwrap_or_else(|error| panic!("{case}: {error}: {printed:?}"))
+            });
+            let expected = if *expect_hint {
+                Some(with_hint)
+            } else {
+                without_hint.as_ref()
+            };
+            assert_eq!(parsed.as_ref(), expected, "{case}");
+        }
+    }
+
+    let _ = fs::remove_dir_all(base);
+}
+
 #[test]
 fn rendered_agent_messages_hint_assets_embed_single_source_without_placeholder() {
     let expected = reply_hint::encode_json_ascii(&agent_messages_hint::hint());

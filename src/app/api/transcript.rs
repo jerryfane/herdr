@@ -24,14 +24,16 @@ static INFLIGHT_IMAGE_READS: AtomicUsize = AtomicUsize::new(0);
 /// Those for images on the web, counted by themselves: a slow site must not
 /// keep local images away.
 static INFLIGHT_WEB_IMAGES: AtomicUsize = AtomicUsize::new(0);
+/// How many of these there may be when a guest asks: the rest is the owner's.
+const MAX_INFLIGHT_GUEST_WEB_IMAGES: usize = MAX_INFLIGHT_IMAGE_READS / 2;
 
 struct InFlightImageGuard(&'static AtomicUsize);
 
 impl InFlightImageGuard {
-    fn try_acquire(inflight: &'static AtomicUsize) -> Option<Self> {
+    fn try_acquire(inflight: &'static AtomicUsize, most: usize) -> Option<Self> {
         let mut current = inflight.load(Ordering::Acquire);
         loop {
-            if current >= MAX_INFLIGHT_IMAGE_READS {
+            if current >= most {
                 return None;
             }
             match inflight.compare_exchange_weak(
@@ -512,10 +514,14 @@ impl App {
                         return true;
                     }
                 };
-                let Some(guard) = InFlightImageGuard::try_acquire(match image {
-                    ReplyImage::Local(_) => &INFLIGHT_IMAGE_READS,
-                    ReplyImage::Web(_) => &INFLIGHT_WEB_IMAGES,
-                }) else {
+                let (inflight, most) = match image {
+                    ReplyImage::Local(_) => (&INFLIGHT_IMAGE_READS, MAX_INFLIGHT_IMAGE_READS),
+                    ReplyImage::Web(_) if params.guest => {
+                        (&INFLIGHT_WEB_IMAGES, MAX_INFLIGHT_GUEST_WEB_IMAGES)
+                    }
+                    ReplyImage::Web(_) => (&INFLIGHT_WEB_IMAGES, MAX_INFLIGHT_IMAGE_READS),
+                };
+                let Some(guard) = InFlightImageGuard::try_acquire(inflight, most) else {
                     let _ = respond_to.send(encode_error(
                         id,
                         "busy",
@@ -608,6 +614,7 @@ fn transcript_image_response(
                 address,
                 params.thumbnail,
                 params.offset.unwrap_or(0),
+                params.guest,
             ) {
                 Ok(result) => encode_success(id, result),
                 Err(error) => encode_error_body(id, error),
@@ -642,7 +649,7 @@ fn transcript_image_response(
             Ok(image) => image,
             Err(error) => return encode_error_body(id, error),
         };
-        match agent_transcript::inline_images::build_thumbnail_response(image, thumb_params) {
+        match agent_transcript::inline_images::build_thumbnail_response(&image, thumb_params) {
             Ok(result) => encode_success(id, result),
             Err(error) => encode_error_body(id, error),
         }
