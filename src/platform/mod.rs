@@ -1054,18 +1054,60 @@ pub(crate) fn interactive_unix_shell_command(
     shell_name: &str,
     quote_posix_arg: fn(&str) -> String,
 ) -> Option<String> {
+    if argv.is_empty() {
+        return None;
+    }
     let quote = if is_powershell_process_name(shell_name) {
         quote_powershell_arg
     } else {
         quote_posix_arg
     };
-    let mut parts = argv.iter();
-    let mut command = quote(parts.next()?);
-    for part in parts {
-        command.push(' ');
-        command.push_str(&quote(part));
+    Some(unix_shell_words(argv, shell_name, "", quote))
+}
+
+/// `argv` quoted for `shell_name`. A Codex chat also gets [`codex_own_process_flag`]:
+/// it is part of the typed line only, never of the argv Herdr saves or returns.
+/// `runner` is how the shell is told to skip aliases and functions, or empty.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn unix_shell_words(
+    argv: &[String],
+    shell_name: &str,
+    runner: &str,
+    quote: fn(&str) -> String,
+) -> String {
+    let flag_index = crate::agent_resume::codex_no_daemon_index(argv);
+    let mut words = String::new();
+    for (index, arg) in argv.iter().enumerate() {
+        if index > 0 {
+            words.push(' ');
+        }
+        words.push_str(&quote(arg));
+        if flag_index == Some(index + 1) {
+            if let Some(flag) = codex_own_process_flag(shell_name, runner, &words) {
+                words.push(' ');
+                words.push_str(&flag);
+            }
+        }
     }
-    Some(command)
+    words
+}
+
+/// A command substitution that yields `--no-daemon` when `codex`, run as the
+/// pane's own shell runs it, knows that flag, and nothing otherwise. Only that
+/// shell knows which Codex its PATH, aliases and functions lead to. A Codex
+/// without the flag refuses it with an error before it does anything.
+/// `--version`, because fish answers `--help` after `command` itself.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn codex_own_process_flag(shell_name: &str, runner: &str, codex: &str) -> Option<String> {
+    let (open, and) = match normalized_process_name(shell_name).as_str() {
+        "bash" | "zsh" | "sh" | "dash" | "ksh" | "mksh" | "ash" => ("$(", " &&"),
+        "fish" => ("(", "; and"),
+        _ => return None,
+    };
+    let probe = crate::detect::CODEX_NO_DAEMON_PROBE_ARGS.join(" ");
+    Some(format!(
+        "{open}{runner}{codex} {probe} </dev/null >/dev/null 2>&1{and} echo --no-daemon)"
+    ))
 }
 
 pub(crate) fn quote_powershell_arg(value: &str) -> String {
@@ -1121,16 +1163,17 @@ pub(crate) fn managed_unix_resume_shell_command(
         return managed_unix_powershell_resume_shell_command(argv, replace_shell);
     }
 
-    let command = argv
-        .iter()
-        .map(|arg| quote_posix_arg(arg))
-        .collect::<Vec<_>>()
-        .join(" ");
-    if command.is_empty() {
+    if argv.is_empty() {
         return None;
     }
 
     let shell = normalized_process_name(shell_name);
+    let runner = match shell.as_str() {
+        "bash" | "zsh" => r"\builtin command ",
+        "fish" => "command ",
+        _ => r"\command ",
+    };
+    let command = unix_shell_words(argv, shell_name, runner, quote_posix_arg);
     if shell == "fish" {
         // Fish resolves functions before builtins. Select its real `command`
         // and `exec` builtins so a function with either name cannot intercept
@@ -1638,39 +1681,39 @@ mod tests {
     #[test]
     fn managed_resume_command_bypasses_aliases_and_replaces_transfer_shell() {
         let argv = vec![
-            "codex".into(),
-            "resume".into(),
+            "claude".into(),
+            "--resume".into(),
             "session with ' quote".into(),
         ];
         assert_eq!(
             managed_resume_shell_command(&argv, "bash", false).as_deref(),
-            Some("\\builtin command codex resume 'session with '\\'' quote'")
+            Some("\\builtin command claude --resume 'session with '\\'' quote'")
         );
         assert_eq!(
             managed_resume_shell_command(&argv, "bash", true).as_deref(),
             Some(
-                "\\builtin exec codex resume 'session with '\\'' quote'; __herdr_resume_status=$?; \\builtin exit \"$__herdr_resume_status\""
+                "\\builtin exec claude --resume 'session with '\\'' quote'; __herdr_resume_status=$?; \\builtin exit \"$__herdr_resume_status\""
             )
         );
         assert_eq!(
             managed_resume_shell_command(&argv, "/bin/sh", true).as_deref(),
             Some(
-                "\\command exec codex resume 'session with '\\'' quote'; __herdr_resume_status=$?; \\command exit \"$__herdr_resume_status\""
+                "\\command exec claude --resume 'session with '\\'' quote'; __herdr_resume_status=$?; \\command exit \"$__herdr_resume_status\""
             )
         );
         assert_eq!(
             managed_resume_shell_command(&argv, "/usr/bin/fish", false).as_deref(),
-            Some("builtin command codex resume 'session with '\\'' quote'")
+            Some("builtin command claude --resume 'session with '\\'' quote'")
         );
         assert_eq!(
             managed_resume_shell_command(&argv, "/usr/bin/fish", true).as_deref(),
             Some(
-                "builtin exec codex resume 'session with '\\'' quote'; set -l __herdr_resume_status $status; builtin exit $__herdr_resume_status"
+                "builtin exec claude --resume 'session with '\\'' quote'; set -l __herdr_resume_status $status; builtin exit $__herdr_resume_status"
             )
         );
         assert_eq!(
             managed_resume_shell_command(&argv, "/usr/bin/nu", true).as_deref(),
-            Some("codex resume 'session with '\\'' quote'")
+            Some("claude --resume 'session with '\\'' quote'")
         );
         let powershell = managed_resume_shell_command(&argv, "pwsh", true)
             .expect("PowerShell managed resume command");
@@ -1735,9 +1778,83 @@ mod tests {
         assert!(status.success(), "managed resume command should run");
         assert_eq!(
             std::fs::read_to_string(&capture).expect("read captured argv"),
-            "resume\nsession id\n"
+            "--no-daemon\nresume\nsession id\n"
         );
         assert!(!hijack.exists(), "alias or function intercepted the resume");
+
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn codex_gets_its_own_process_only_when_the_panes_codex_knows_the_flag() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = std::env::temp_dir().join(format!("herdr-codex-daemon-{}", std::process::id()));
+        // A Codex that knows the flag takes it once; an older one refuses it.
+        for (name, refuse_from) in [("new", 2), ("old", 1)] {
+            let bin = root.join(name);
+            std::fs::create_dir_all(&bin).expect("create fake executable directory");
+            let executable = bin.join("codex");
+            std::fs::write(
+                &executable,
+                format!(
+                    "#!/bin/sh\nseen=0\nfor arg in \"$@\"; do [ \"$arg\" = --no-daemon ] && seen=$((seen + 1)); done\n\
+                     [ \"$seen\" -ge {refuse_from} ] && exit 2\n\
+                     printf '%s|' \"${{CODEX_HOME-}}\" \"$@\"\n"
+                ),
+            )
+            .expect("write fake codex");
+            std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755))
+                .expect("make fake codex runnable");
+        }
+
+        let argv = |args: &[&str]| args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
+        let resume = argv(&["codex", "resume", "a b"]);
+        let account = argv(&["env", "-u", "X", "CODEX_HOME=/c d", "codex", "-m", "gpt"]);
+        let given = argv(&["codex", "resume", "--no-daemon", "id"]);
+        let with_flag = "codex() { command codex --no-daemon \"$@\"; }; ";
+        for shell in ["bash", "sh"] {
+            let typed = |argv: &[String]| interactive_shell_command(argv, shell).expect("command");
+            let managed = |transfer| {
+                managed_resume_shell_command(&resume, shell, transfer).expect("managed command")
+            };
+            for (name, command, expected) in [
+                ("new", typed(&resume), "|--no-daemon|resume|a b|"),
+                ("old", typed(&resume), "|resume|a b|"),
+                ("new", typed(&account), "/c d|--no-daemon|-m|gpt|"),
+                ("old", typed(&account), "/c d|-m|gpt|"),
+                ("new", typed(&given), "|resume|--no-daemon|id|"),
+                // The user's own function already adds it: not a second time.
+                (
+                    "new",
+                    format!("{with_flag}{}", typed(&resume)),
+                    "|--no-daemon|resume|a b|",
+                ),
+                ("new", managed(false), "|--no-daemon|resume|a b|"),
+                ("old", managed(false), "|resume|a b|"),
+                ("new", managed(true), "|--no-daemon|resume|a b|"),
+                ("old", managed(true), "|resume|a b|"),
+            ] {
+                let path = std::env::var("PATH").unwrap_or_default();
+                let output = std::process::Command::new(shell)
+                    .args(["-c", &command])
+                    .env("PATH", format!("{}:{path}", root.join(name).display()))
+                    .env_remove("CODEX_HOME")
+                    .output()
+                    .expect("run typed command");
+                assert_eq!(
+                    String::from_utf8_lossy(&output.stdout),
+                    expected,
+                    "{shell}, {name} codex: {command}"
+                );
+            }
+        }
+        // Shells whose command substitution Herdr does not write start as before.
+        assert_eq!(
+            interactive_shell_command(&resume, "nu").as_deref(),
+            Some("codex resume 'a b'")
+        );
 
         std::fs::remove_dir_all(root).ok();
     }
