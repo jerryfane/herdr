@@ -2007,7 +2007,7 @@ fn write_http_stream_event(
     stream: &mut ApiStream,
     event: &SiteHttpStreamEvent,
     cancel: &AtomicBool,
-    running: &AtomicBool,
+    running: &Arc<AtomicBool>,
     guard: &mut Option<SiteStreamGuard<'_>>,
     write_stall: Duration,
 ) -> Result<(), ProxyError> {
@@ -2015,6 +2015,14 @@ fn write_http_stream_event(
         .map_err(|err| proxy_err("site_closed", format!("failed to encode json: {err}")))?;
     line.push(b'\n');
     let closed = |err: std::io::Error| proxy_err("site_closed", err.to_string());
+    // A named pipe does not say how much of an unfinished write the client took,
+    // so the rest cannot be sent again: a line goes out whole or ends the stream.
+    #[cfg(windows)]
+    if matches!(stream, ApiStream::Local(_)) {
+        return stream
+            .write_all_with_deadline(&line, Instant::now() + write_stall, Some(running))
+            .map_err(closed);
+    }
     stream.set_polling(true).map_err(closed)?;
     let mut written = 0;
     let mut last_progress = Instant::now();
@@ -2081,7 +2089,7 @@ struct StreamBodySink<'a> {
     max_bytes: Option<u64>,
     bytes_sent: &'a mut u64,
     truncated: &'a mut bool,
-    running: &'a AtomicBool,
+    running: &'a Arc<AtomicBool>,
     cancel: &'a AtomicBool,
     write_stall: Duration,
     /// Writing stopped inside a line; nothing may follow it.
