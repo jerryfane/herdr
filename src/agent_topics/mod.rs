@@ -30,7 +30,7 @@ pub(crate) const CONTROL_PROTOCOL: u32 = 1;
 
 /// `topics_unreachable` for a live omp that offered no control socket. The
 /// guest gate passes this text on.
-pub(crate) const NOT_OFFERED: &str = "the agent has not offered its topics (omp needs `topics.enabled` and the current Herdr integration)";
+pub(crate) const NOT_OFFERED: &str = "the agent has not offered its topics (omp needs `topics.enabled` and the current herdrup integration)";
 
 /// Where one agent process serves its topics, and the secret it asks for.
 /// `Debug` redacts the token.

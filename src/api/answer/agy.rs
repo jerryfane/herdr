@@ -108,7 +108,7 @@ fn screen_error_body(err: &AgyScreenError, total_q: usize) -> ErrorBody {
             "more than one matching ask dialog appeared on screen; answer in the terminal",
         ),
         AgyScreenError::UnclearOrder => ui_error(
-            "the ask options on screen look alike, so herdr cannot tell which row is which; answer in the terminal",
+            "the ask options on screen look alike, so herdrup cannot tell which row is which; answer in the terminal",
         ),
         AgyScreenError::WrongQuestion { found, expected } => ui_error(format!(
             "the ask dialog is on question {found}/{total_q} instead of {expected}/{total_q}; answer in the terminal"

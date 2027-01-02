@@ -86,7 +86,7 @@ fn a_guest_is_told_what_an_agent_without_topics_needs() {
         )),
         json!({
             "code": "topics_unreachable",
-            "message": "the agent has not offered its topics (omp needs `topics.enabled` and the current Herdr integration)",
+            "message": "the agent has not offered its topics (omp needs `topics.enabled` and the current herdrup integration)",
         })
     );
 }

@@ -309,9 +309,9 @@ fn update_manifest_url(channel: UpdateChannel) -> Result<&'static str, String> {
 /// Why a HerdrUp build cannot follow the stable channel, with the paths that work.
 pub(crate) fn stable_channel_refusal() -> String {
     format!(
-        "HerdrUp publishes no stable release channel, and the upstream stable channel \
+        "herdrup publishes no stable release channel, and the upstream stable channel \
          (herdr.dev) would replace this build with upstream Herdr. Run `herdr channel set \
-         preview` to follow HerdrUp builds, or reinstall with `{FORK_INSTALL_COMMAND}`"
+         preview` to follow herdrup builds, or reinstall with `{FORK_INSTALL_COMMAND}`"
     )
 }
 
@@ -323,7 +323,7 @@ pub(crate) fn ensure_fork_release_asset(url: &str) -> Result<(), String> {
     }
     Err(format!(
         "refusing to install {url}: it is not published by jerryfane/herdr, and installing \
-         it would replace HerdrUp with a foreign build. Install HerdrUp with \
+         it would replace herdrup with a foreign build. Install herdrup with \
          `{FORK_INSTALL_COMMAND}`"
     ))
 }
@@ -382,8 +382,8 @@ fn check_latest() -> Result<(ReleaseInfo, Standing), String> {
     let running = verify::RunningBuild::current();
     if running.commit_time.is_none() {
         return Err(format!(
-            "this build carries no commit time, so herdr can't tell whether {} is newer. \
-             Install HerdrUp with `{FORK_INSTALL_COMMAND}`",
+            "this build carries no commit time, so herdrup can't tell whether {} is newer. \
+             Install herdrup with `{FORK_INSTALL_COMMAND}`",
             release.label()
         ));
     }
@@ -613,7 +613,7 @@ fn windows_installed_herdr_exe_path() -> Result<PathBuf, String> {
     }
 
     let local_app_data = env::var_os("LOCALAPPDATA")
-        .ok_or("LOCALAPPDATA is not set; cannot locate Herdr install")?;
+        .ok_or("LOCALAPPDATA is not set; cannot locate herdrup install")?;
     Ok(PathBuf::from(local_app_data)
         .join("Programs")
         .join("Herdr")
@@ -1515,7 +1515,11 @@ fn wait_for_server_shutdown_at(socket_path: &Path, timeout: Duration) -> Result<
 
 #[cfg(not(windows))]
 fn stop_running_server_for_update(plan: &RunningServerUpdatePlan) -> Result<(), String> {
-    eprintln!("stopping herdr {} {}...", plan.target_noun(), plan.label());
+    eprintln!(
+        "stopping herdrup {} {}...",
+        plan.target_noun(),
+        plan.label()
+    );
     stop_server_via_api_at(plan.socket_path(), SERVER_STOP_RESPONSE_TIMEOUT)?;
     wait_for_server_shutdown_at(plan.socket_path(), SERVER_HANDOFF_CONFIRM_TIMEOUT)?;
     Ok(())

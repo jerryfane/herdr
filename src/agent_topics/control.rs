@@ -89,7 +89,7 @@ impl ControlError {
                 "the agent's control socket is served by process {}, not the agent (pid {expected}); refused to connect",
                 actual.map_or_else(|| "unknown".to_owned(), |pid| pid.to_string())
             ),
-            Self::Unauthorized => "the agent refused Herdr's control token".into(),
+            Self::Unauthorized => "the agent refused herdrup's control token".into(),
             Self::Protocol(why) => format!("the agent's control socket answered unexpectedly: {why}"),
             Self::TimedOut => "the agent did not answer in time".into(),
             Self::Rejected { message, .. } => message.clone(),
