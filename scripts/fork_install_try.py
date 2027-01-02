@@ -119,27 +119,44 @@ class Home:
             return {}
 
 
-def until(what: str, seconds: float, true) -> None:
+def until(what: str, seconds: float, true, pause: float = 0.5) -> None:
     start = time.monotonic()
     while not true():
         if time.monotonic() - start > seconds:
             raise Failed(f"{what}: not within {seconds:.0f} s")
-        time.sleep(0.5)
+        time.sleep(pause)
     print(f"ok: {what} ({time.monotonic() - start:.1f} s)", flush=True)
 
 
-def offered_build(manifest: dict) -> str:
-    return manifest["build_id"]
+def wait_for_release() -> dict:
+    """Waits until the public files are those of this checkout, or of a later release.
 
-
-def wait_for_manifest(expected: str) -> None:
-    """The public copy of the manifest is cached for some minutes after a release."""
+    Each one is cached by itself for some minutes. Returns the public manifest.
+    """
+    ours = {
+        "https://herdrup.app/install.sh": Path("install.sh").read_bytes(),
+        MANIFEST_URL: Path("distribution/preview.json").read_bytes(),
+        f"{MANIFEST_URL}.minisig": Path("distribution/preview.json.minisig").read_bytes(),
+    }
+    released = json.loads(ours[MANIFEST_URL])["commit_time"]
+    manifest = {}
 
     def is_offered() -> bool:
-        with urllib.request.urlopen(MANIFEST_URL, timeout=30) as answer:
-            return offered_build(json.load(answer)) == expected
+        public = {}
+        try:
+            for url in ours:
+                # The website refuses Python's own name.
+                asked = urllib.request.Request(url, headers={"User-Agent": "herdrup-install-try"})
+                with urllib.request.urlopen(asked, timeout=30) as answer:
+                    public[url] = answer.read()
+        except OSError as error:
+            print(f"not yet: {error}", flush=True)
+            return False
+        manifest.update(json.loads(public[MANIFEST_URL]))
+        return public == ours or manifest["commit_time"] > released
 
-    until(f"the public page offers {expected}", 900, is_offered)
+    until("the public files are there", 900, is_offered, pause=20)
+    return manifest
 
 
 def install(home: Home) -> None:
@@ -233,15 +250,15 @@ def main() -> int:
     parser.add_argument("--update-from", metavar="TAG", help="put this release there first and update it")
     options = parser.parse_args()
 
-    manifest = json.loads(Path("distribution/preview.json").read_text())
-    build = offered_build(manifest)
-    wait_for_manifest(build)
     # Short, because a socket path may have about 100 characters on a Mac.
     home = Home(Path(tempfile.mkdtemp(prefix="herdrup-", dir="/tmp")).resolve())
     ai = PretendAI()
     threading.Thread(target=ai.serve_forever, daemon=True).start()
     server = None
     try:
+        manifest = wait_for_release()
+        build = manifest["build_id"]
+        print(f"offered: {build}", flush=True)
         if options.update_from:
             # An update brings gitmoot; omp comes only with a new install, so
             # this user has one of their own already.
@@ -283,6 +300,8 @@ def main() -> int:
             except subprocess.TimeoutExpired:
                 os.killpg(server.pid, signal.SIGKILL)
         ai.shutdown()
+        # omp leaves a helper process of its own behind.
+        subprocess.run(["pkill", "-KILL", "-f", f"{home.path}/"], check=False)
         shutil.rmtree(home.path, ignore_errors=True)
 
 
