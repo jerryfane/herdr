@@ -208,7 +208,7 @@ pub(super) fn answer_not_running(requests: impl BufRead + Send + 'static, out: &
         let reply = error_envelope(
             &request_id(&line),
             super::API_BRIDGE_NOT_RUNNING,
-            &format!("Herdr is not running on {host}"),
+            &format!("herdrup is not running on {host}"),
         );
         let _ = writeln!(out, "{reply}").and_then(|()| out.flush());
     }
@@ -1181,7 +1181,10 @@ mod tests {
         assert_eq!(reply["id"], "r1");
         assert_eq!(reply["error"]["code"], "server_not_running");
         let message = reply["error"]["message"].as_str().unwrap();
-        assert!(message.starts_with("Herdr is not running on "), "{message}");
+        assert!(
+            message.starts_with("herdrup is not running on "),
+            "{message}"
+        );
 
         let mut out = Vec::new();
         super::answer_not_running(io::empty(), &mut out);

@@ -424,7 +424,8 @@ impl Worker {
         if !daemon_runs(&program)? {
             if !self.manage {
                 return Err(Trouble::Failing(
-                    "the gitmoot daemon does not run, and herdr is set not to start it".to_owned(),
+                    "the gitmoot daemon does not run, and herdrup is set not to start it"
+                        .to_owned(),
                 ));
             }
             self.tell(AgentMessagesState::Starting);

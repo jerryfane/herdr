@@ -213,7 +213,10 @@ agent_messages_disabled() {
             sub(/^[[:space:]]+/, "", line)
             sub(/[[:space:]]+$/, "", line)
             if (line == "") next
-            if (line ~ /^\[/) {
+            # A row of a list ends with a comma. Names may be in quotes.
+            row = (line ~ /,$/)
+            gsub(/["\047]/, "", line)
+            if (line ~ /^\[/ && !row) {
                 in_section = (line ~ /^\[[[:space:]]*agent_messages[[:space:]]*\]$/)
                 top_level = 0
                 next
@@ -228,6 +231,8 @@ agent_messages_disabled() {
                 sub(/^agent_messages[[:space:]]*\.[[:space:]]*enabled[[:space:]]*=[[:space:]]*/, "", val)
                 if (val == "false") disabled = 1
                 else if (val == "true") disabled = 0
+            } else if (top_level && line ~ /^agent_messages[[:space:]]*=[[:space:]]*\{/) {
+                disabled = (line ~ /[{,][[:space:]]*enabled[[:space:]]*=[[:space:]]*false[[:space:]]*[,}]/)
             }
         }
         END { exit !disabled }

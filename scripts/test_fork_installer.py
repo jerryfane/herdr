@@ -717,6 +717,30 @@ esac
         self._assert_herdr_installed(result)
         self.assertEqual(self._gitmoot().read_text(encoding="utf-8"), GITMOOT_CONTENT)
 
+    def test_agent_messages_are_off_in_every_common_spelling(self) -> None:
+        self._publish_gitmoot()
+        off = (
+            "['agent_messages']\n'enabled' = false\n",
+            '["agent_messages"]\r\n"enabled" = false # off\r\n',
+            "\"agent_messages\" . 'enabled' = false\n",
+            "agent_messages = { enabled = false }\n",
+            'agent_messages = { manage_gitmoot = true, "enabled" = false }\n',
+            "keys = [\n  ['a', 'b'],\n  ['c'],\n]\nagent_messages.enabled = false\n",
+        )
+        on = (
+            "agent_messages = { enabled = true }\n",
+            "agent_messages = { manage_gitmoot = false }\n",
+            "[agent_messages.extra]\nenabled = false\n",
+            "[other]\nagent_messages = { enabled = false }\n",
+            "# agent_messages = { enabled = false }\n",
+        )
+        for config, installed in [(c, False) for c in off] + [(c, True) for c in on]:
+            with self.subTest(config=config):
+                self._gitmoot().unlink(missing_ok=True)
+                self._write_config(config)
+                self._assert_herdr_installed(self._run())
+                self.assertEqual(self._gitmoot().exists(), installed)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1898,7 +1898,7 @@ impl<P: FormPane> Driver<'_, P> {
         if self.keys_sent > MAX_FIELD_KEYS {
             return Err(moved(
                 Moved::TooManyKeys,
-                "a field took more keys than herdr sends to one field; stopped without submitting (answer in the terminal)",
+                "a field took more keys than herdrup sends to one field; stopped without submitting (answer in the terminal)",
             ));
         }
         Ok(self.pane.send(&Action::Keys(keys))?)
@@ -1909,7 +1909,7 @@ impl<P: FormPane> Driver<'_, P> {
         if self.reads > MAX_FIELD_READS {
             return Err(moved(
                 Moved::TooManyReads,
-                "a field took more screen reads than herdr makes for one field; stopped without submitting (answer in the terminal)",
+                "a field took more screen reads than herdrup makes for one field; stopped without submitting (answer in the terminal)",
             ));
         }
         let screen = self.pane.read_screen()?;

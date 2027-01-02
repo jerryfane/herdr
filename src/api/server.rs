@@ -214,7 +214,7 @@ fn prepare_federated_expected_occupant(
         return Err((
             "precondition_unsupported",
             format!(
-                "machine {alias} has not advertised agent_prompt_expected_occupant, so it cannot verify occupant identity at delivery; nothing was sent; update Herdr there"
+                "machine {alias} has not advertised agent_prompt_expected_occupant, so it cannot verify occupant identity at delivery; nothing was sent; update herdrup there"
             ),
         ));
     }
@@ -1680,7 +1680,7 @@ fn federation_rename_preconditions_unsupported_error(id: String, alias: &str) ->
         error: ErrorBody {
             code: "precondition_unsupported".into(),
             message: format!(
-                "machine {alias} has not advertised rename_preconditions, so it would ignore expected_name and expect_inactive; update Herdr there"
+                "machine {alias} has not advertised rename_preconditions, so it would ignore expected_name and expect_inactive; update herdrup there"
             ),
         },
     }
@@ -1813,7 +1813,7 @@ fn retired_pane_graphics_method_error(line: &str, id: &str) -> Option<ErrorRespo
 fn prepare_socket_path(path: &Path) -> std::io::Result<()> {
     crate::ipc::prepare_socket_path(path, |path| {
         format!(
-            "herdr is already running (socket busy at {})",
+            "herdrup is already running (socket busy at {})",
             path.display()
         )
     })
@@ -2854,7 +2854,7 @@ fn maybe_route_to_peer(
             error: ErrorBody {
                 code: "bracketed_paste_unavailable".into(),
                 message: format!(
-                    "machine {alias} has not advertised {capability}, so it would not write the text bracketed; nothing was written; update Herdr there"
+                    "machine {alias} has not advertised {capability}, so it would not write the text bracketed; nothing was written; update herdrup there"
                 ),
             },
         };
@@ -2919,7 +2919,7 @@ fn maybe_route_to_peer(
             error: ErrorBody {
                 code: code.into(),
                 message: format!(
-                    "machine {alias} has not advertised {capability}, so it cannot serve {feature}; update Herdr there"
+                    "machine {alias} has not advertised {capability}, so it cannot serve {feature}; update herdrup there"
                 ),
             },
         };
@@ -2946,7 +2946,7 @@ fn maybe_route_to_peer(
             error: ErrorBody {
                 code: "ask_unsupported".into(),
                 message: format!(
-                    "machine {alias} has not advertised ask_form, so it cannot answer HTML form asks; update Herdr there"
+                    "machine {alias} has not advertised ask_form, so it cannot answer HTML form asks; update herdrup there"
                 ),
             },
         };
@@ -2969,7 +2969,7 @@ fn maybe_route_to_peer(
             error: ErrorBody {
                 code: "ask_unsupported".into(),
                 message: format!(
-                    "machine {alias} has not advertised ask_dismiss, so it cannot dismiss asks; update Herdr there"
+                    "machine {alias} has not advertised ask_dismiss, so it cannot dismiss asks; update herdrup there"
                 ),
             },
         };
@@ -2996,7 +2996,7 @@ fn maybe_route_to_peer(
             error: ErrorBody {
                 code: "agent_commands_unavailable".into(),
                 message: format!(
-                    "machine {alias} has not advertised agent_commands, so it cannot list or run agent commands; update Herdr there"
+                    "machine {alias} has not advertised agent_commands, so it cannot list or run agent commands; update herdrup there"
                 ),
             },
         };

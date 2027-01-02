@@ -311,7 +311,7 @@ impl SiteRegistry {
         if herdr_ports().contains(&port) {
             return Err((
                 "site_port_forbidden",
-                format!("port {port} belongs to herdr itself and cannot be opened"),
+                format!("port {port} belongs to herdrup itself and cannot be opened"),
             ));
         }
         let mut guard = self.lock();
@@ -1004,7 +1004,7 @@ where
         registry.invalidate_site(site_id);
         return Err((
             "site_port_forbidden",
-            "target port belongs to herdr itself".into(),
+            "target port belongs to herdrup itself".into(),
         ));
     }
 

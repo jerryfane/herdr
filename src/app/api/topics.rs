@@ -269,14 +269,14 @@ mod control {
                 return refused(id, "only omp agents offer a control socket");
             }
             let Some(omp) = self.live_omp_pid(ws_idx, pane_id) else {
-                return refused(id, "herdr identifies no omp process in the pane");
+                return refused(id, "herdrup identifies no omp process in the pane");
             };
             // A local caller always has a peer pid; a request without one
             // (TCP, a relay, an in-process sender) never registers a control.
             if params.reporter_pid != Some(omp) || params.agent_process_pid != omp {
                 return refused(
                     id,
-                    "the report does not come from the pane's omp process, as herdr identifies it",
+                    "the report does not come from the pane's omp process, as herdrup identifies it",
                 );
             }
             let Some(socket_path) = params.socket_path else {
@@ -303,7 +303,7 @@ mod control {
                 return encode_error(
                     id,
                     "unsupported_protocol",
-                    format!("this Herdr speaks control protocol {CONTROL_PROTOCOL}"),
+                    format!("this herdrup speaks control protocol {CONTROL_PROTOCOL}"),
                 );
             }
             self.agent_controls.register(
@@ -389,7 +389,7 @@ mod control {
                         ErrorBody {
                             code: "topics_unreachable".into(),
                             message:
-                                "herdr does not see the agent's omp in its pane right now; try again"
+                                "herdrup does not see the agent's omp in its pane right now; try again"
                                     .into(),
                         }
                     }

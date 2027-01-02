@@ -379,11 +379,11 @@ async fn finish_server_startup(mut server: HeadlessServer) -> io::Result<()> {
 
 fn print_ready_message(api_socket: &Path, client_socket: &Path) {
     let message = format!(
-        "herdr server running; you can use any herdr CLI command in another terminal.\n\
+        "herdrup server running; you can use any herdr CLI command in another terminal.\n\
          api socket: {}\n\
          client socket: {}\n\
          logs: {}\n\
-         did you mean to open the Herdr TUI? run `herdr`; you do not need `herdr server`.\n",
+         did you mean to open the herdrup TUI? run `herdr`; you do not need `herdr server`.\n",
         api_socket.display(),
         client_socket.display(),
         crate::session::data_dir()

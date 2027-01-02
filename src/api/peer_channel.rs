@@ -557,7 +557,7 @@ fn bridge_failure(error: BridgeError) -> ProxyError {
     if nobody_listens {
         return ProxyError::Connect(io::Error::new(
             io::ErrorKind::ConnectionRefused,
-            "Herdr is not running there",
+            "herdrup is not running there",
         ));
     }
     ProxyError::Read(io::Error::other(message))
@@ -1527,7 +1527,7 @@ mod tests {
         ] {
             let failure = failure(message, reason);
             assert!(matches!(failure, ProxyError::Connect(_)), "{message}");
-            assert_eq!(failure.to_string(), "Herdr is not running there");
+            assert_eq!(failure.to_string(), "herdrup is not running there");
         }
         let reset = failure("api-bridge: Connection reset by peer (os error 104)", None);
         assert!(matches!(reset, ProxyError::Read(_)));
