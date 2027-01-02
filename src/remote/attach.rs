@@ -155,7 +155,7 @@ pub(crate) fn check_saved_ssh(target: &str, session: &str) -> io::Result<()> {
                 Ok(())
             }
             _ => Err(io::Error::other(format!(
-                "remote Herdr server is stopped or incompatible; run `{}`",
+                "remote herdrup server is stopped or incompatible; run `{}`",
                 super::saved_ssh_bootstrap_command(target, session),
             ))),
         }
@@ -228,7 +228,7 @@ impl SavedSshSetup {
             }
         }
         Err(io::Error::other(format!(
-            "could not discover remote Herdr sessions: {failure}; specify --remote-session to continue"
+            "could not discover remote herdrup sessions: {failure}; specify --remote-session to continue"
         )))
     }
 
@@ -683,7 +683,7 @@ pub(crate) fn ssh_authentication_command(target: &str) -> io::Result<SshAuthenti
         ));
     }
     if !crate::platform::remote_ssh_config_paths().multiplexing {
-        return Err(io::Error::new(io::ErrorKind::Unsupported, "interactive SSH recovery requires Unix OpenSSH multiplexing; authenticate outside Herdr on this platform"));
+        return Err(io::Error::new(io::ErrorKind::Unsupported, "interactive SSH recovery requires Unix OpenSSH multiplexing; authenticate outside herdrup on this platform"));
     }
     if !crate::config::Config::load()
         .config
@@ -1605,7 +1605,7 @@ pub(super) fn discover_remote_api_metadata(
         if !metadata.is_valid() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "invalid remote Herdr executable path",
+                "invalid remote herdrup executable path",
             ));
         }
         return Ok(metadata);
@@ -1629,7 +1629,7 @@ pub(super) fn discover_remote_api_metadata(
     }
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
-        "remote Herdr does not support machine API forwarding; update Herdr on this machine",
+        "remote herdrup does not support machine API forwarding; update herdrup on this machine",
     ))
 }
 
@@ -2017,7 +2017,7 @@ fn install_source_description_for(
     }
 
     if local_binary_can_seed_remote {
-        "the current local herdr binary".to_string()
+        "the current local herdrup binary".to_string()
     } else {
         format!(
             "the {} {} asset for {}",
@@ -2158,13 +2158,13 @@ fn confirm_remote_install_with_running_server(
         Err(err) => {
             if !io::stdin().is_terminal() {
                 return Err(io::Error::other(format!(
-                    "could not inspect the running remote herdr server on {target} before installing: {err}; run from an interactive terminal to approve updating the remote binary"
+                    "could not inspect the running remote herdrup server on {target} before installing: {err}; run from an interactive terminal to approve updating the remote binary"
                 )));
             }
             eprintln!(
-                "could not inspect the running remote herdr server on {target} before installing: {err}"
+                "could not inspect the running remote herdrup server on {target} before installing: {err}"
             );
-            eprint!("continue installing the remote herdr binary? [y/N] ");
+            eprint!("continue installing the remote herdrup binary? [y/N] ");
             io::stderr().flush()?;
 
             let mut answer = String::new();
@@ -2202,10 +2202,10 @@ fn confirm_remote_install_with_running_server(
 
     if plan == RemoteInstallRunningServerPlan::KeepRunning {
         if io::stdin().is_terminal() {
-            eprintln!("remote herdr server on {target} is already compatible:");
+            eprintln!("remote herdrup server on {target} is already compatible:");
             eprintln!("  server: v{}", version_label(version.as_deref()));
             eprintln!(
-                "Herdr will install {} without stopping the running remote server.",
+                "herdrup will install {} without stopping the running remote server.",
                 current_version()
             );
         }
@@ -2229,7 +2229,7 @@ fn confirm_remote_install_with_running_server(
         eprintln!("remote herdrup server on {target} is currently running:");
         eprintln!("  server: v{}", version_label(version.as_deref()));
         eprintln!(
-            "Herdr will install {} and hand off live pane processes to the prepared server.",
+            "herdrup will install {} and hand off live pane processes to the prepared server.",
             current_version()
         );
         return Ok(false);
@@ -2238,7 +2238,7 @@ fn confirm_remote_install_with_running_server(
     eprintln!("remote herdrup server on {target} is currently running:");
     eprintln!("  server: v{}", version_label(version.as_deref()));
     eprintln!(
-        "To complete the remote update, Herdr must stop the running remote server after installing."
+        "To complete the remote update, herdrup must stop the running remote server after installing."
     );
     eprintln!("This stops active remote pane processes, including shells, agents, dev servers, and tests.");
     eprintln!();
@@ -2460,7 +2460,7 @@ fn confirm_remote_server_stop(
     match reason {
         RemoteServerRestartReason::EndpointProtocol => {
             eprintln!(
-                "the remote server predates Herdr's stable endpoint protocol and must update before this client can attach."
+                "the remote server predates herdrup's stable endpoint protocol and must update before this client can attach."
             );
         }
         RemoteServerRestartReason::SurfaceInterest => {
@@ -2678,7 +2678,7 @@ fn private_download_dir(asset_key: &str) -> io::Result<PathBuf> {
 
     Err(io::Error::new(
         io::ErrorKind::AlreadyExists,
-        "failed to create private herdr remote download directory",
+        "failed to create private herdrup remote download directory",
     ))
 }
 
@@ -2757,7 +2757,7 @@ for candidate in $candidates; do
         exit 0
     fi
 done
-printf '%s\n' 'remote Herdr does not support machine API forwarding; update Herdr on this machine' >&2
+printf '%s\n' 'remote herdrup does not support machine API forwarding; update herdrup on this machine' >&2
 exit 2"#,
         discovery = known_remote_binary_candidate_script(platform),
         session = shell_quote(session),
@@ -6469,7 +6469,7 @@ function Get-Process {
 
         assert_eq!(
             install_source_description_for(&platform, None, true),
-            "the current local herdr binary"
+            "the current local herdrup binary"
         );
     }
 

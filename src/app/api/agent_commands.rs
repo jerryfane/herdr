@@ -273,7 +273,11 @@ impl App {
 }
 
 fn no_commands(id: String) -> String {
-    encode_error(id, UNAVAILABLE, "this agent has no commands herdr can list")
+    encode_error(
+        id,
+        UNAVAILABLE,
+        "this agent has no commands herdrup can list",
+    )
 }
 
 enum Job {
@@ -304,7 +308,10 @@ fn omp_of(shell_pid: u32) -> Result<Omp, Refusal> {
 }
 
 fn omp_not_seen() -> Refusal {
-    Refusal::for_now(UNAVAILABLE, "herdr does not see the agent's omp right now")
+    Refusal::for_now(
+        UNAVAILABLE,
+        "herdrup does not see the agent's omp right now",
+    )
 }
 
 struct RunJob {

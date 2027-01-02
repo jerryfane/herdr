@@ -1187,7 +1187,7 @@ fn fail_closed(err: &io::Error) -> ! {
     let mut stderr = io::stderr();
     let _ = writeln!(
         stderr,
-        "\r\nherdr fence: {err}\r\nNot starting the pane command (fence enabled, failing closed).\r\nPress Enter to close this pane."
+        "\r\nherdrup fence: {err}\r\nNot starting the pane command (fence enabled, failing closed).\r\nPress Enter to close this pane."
     );
     let _ = stderr.flush();
     let mut line = String::new();

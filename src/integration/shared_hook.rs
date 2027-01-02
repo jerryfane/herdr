@@ -180,7 +180,7 @@ pub(crate) fn uninstall_script(
     if incomplete && !unused.is_empty() {
         let files: Vec<String> = unused.iter().map(|f| f.display().to_string()).collect();
         return keep(format!(
-            "an older herdr did not list the config homes that share it and another one may use it; if none does, delete {}",
+            "an older herdrup did not list the config homes that share it and another one may use it; if none does, delete {}",
             files.join(" and ")
         ));
     }

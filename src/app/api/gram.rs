@@ -2850,7 +2850,7 @@ fn gram_unavailable(id: String) -> String {
     encode_error(id, "gram_unavailable", GRAM_UNAVAILABLE)
 }
 
-const GRAM_UNAVAILABLE: &str = "gram requires the shared herdr server";
+const GRAM_UNAVAILABLE: &str = "gram requires the shared herdrup server";
 
 /// The reply to `gram.get_file` (full attachment or thumbnail). Loads the gram
 /// store, checks agent visibility, and reads/encodes the attachment off the app

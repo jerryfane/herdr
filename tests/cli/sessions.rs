@@ -382,7 +382,7 @@ fn integration_status_outdated_only_prints_action_for_legacy_install() {
     assert_eq!(output.status.code(), Some(0));
     assert!(output.stdout.is_empty());
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("installed herdr integrations need updating"));
+    assert!(stderr.contains("installed herdrup integrations need updating"));
     assert!(stderr.contains("herdr integration install pi"));
 
     cleanup_test_base(&base);
