@@ -954,7 +954,7 @@ pub(super) fn package_file_unchanged(script: &Path, since: SystemTime) -> bool {
 
 /// Whether `path` certainly leads to the same file as at `since`, with the
 /// same content.
-pub(super) fn file_unchanged(path: &Path, since: SystemTime) -> bool {
+fn file_unchanged(path: &Path, since: SystemTime) -> bool {
     // Some file systems keep whole seconds only.
     since
         .checked_sub(Duration::from_secs(1))
