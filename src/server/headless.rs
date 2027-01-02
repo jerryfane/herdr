@@ -84,6 +84,7 @@ mod native_graphics;
 mod notifications;
 mod render;
 mod retained_surface;
+mod shown_panes;
 mod surface_interest;
 mod wake_input;
 
@@ -598,6 +599,7 @@ impl HeadlessServer {
             self.app.run_hibernate_sweep(now);
             self.app.progress_hibernation_wakes(now);
             self.deliver_held_wake_input();
+            self.sync_sizes_of_panes_left_by_clients(now);
 
             self.poll_pending_alt_screen_reads(now);
             if self.process_deferred_alt_screen_reads() {

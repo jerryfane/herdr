@@ -891,6 +891,19 @@ pub(crate) const PTY_LEASE_TTL_MAX_MS: u64 = 86_400_000;
 /// SIGWINCH thrash as viewers come and go. Grows always apply immediately.
 pub(crate) const PTY_SHRINK_DEBOUNCE: std::time::Duration = std::time::Duration::from_secs(20);
 
+/// A pane a client shows, or showed until a moment ago.
+pub(crate) struct ShownPane {
+    /// When the last client that showed it left. `None` while one shows it.
+    pub(crate) left_at: Option<std::time::Instant>,
+    /// Its tab has not been laid out for a client since the pane came into view.
+    pub(crate) layout_due: bool,
+}
+
+/// The least rows and columns of an agent's terminal that nobody views, when herdr
+/// learns the agent's state from the screen: with fewer, the parts of the screen that
+/// tell its state are cut off.
+pub(crate) const UNVIEWED_AGENT_MIN_SIZE: (u16, u16) = (24, 80);
+
 /// One active `pane.stream` attachment recorded at open time so close always
 /// releases the exact terminal, output ring, and viewer attached at open even
 /// if the pane's ordinal spelling (e.g. `1-1`) was rebound by `workspace.move`.
@@ -907,6 +920,9 @@ pub struct AppState {
         std::collections::HashMap<crate::terminal::TerminalId, crate::terminal::TerminalState>,
     /// Terminal ids whose size is currently owned by a direct attach client.
     pub direct_attach_resize_locks: std::collections::HashSet<crate::terminal::TerminalId>,
+    /// The panes connected clients show, and those the last client left only a moment
+    /// ago. Kept by the server; a pane that is missing here is viewed by nobody.
+    pub(crate) shown_panes: std::collections::HashMap<crate::layout::PaneId, ShownPane>,
     /// Per-viewer width leases owned by API `pane.set_pty_size` callers, keyed by
     /// terminal then by [`ViewerId`]. The effective winsize is the widest active
     /// lease's full geometry (see [`AppState::effective_pty_size`]); a lease dies
@@ -1131,6 +1147,39 @@ impl AppState {
                 .get(terminal_id)
                 .is_some_and(|viewers| !viewers.is_empty())
             || (!self.pty_ask_leases.is_empty() && self.pty_ask_leases.contains_key(terminal_id))
+    }
+
+    /// The rows and columns the server gives a pane's terminal, for the size its layout
+    /// has for it. `None`: an external client owns the size, leave it alone.
+    ///
+    /// Every resize the layout causes asks here, so this is the one place that decides
+    /// it: a viewed pane gets exactly its layout's size, and a pane nobody views gets at
+    /// least [`UNVIEWED_AGENT_MIN_SIZE`] if its agent's state is read from the screen.
+    /// Plain shells keep the layout's size: nothing is read from their screen.
+    ///
+    /// Runs for every pane of a resized tab: map lookups only.
+    pub(crate) fn terminal_size_for_layout(
+        &self,
+        terminal_id: &crate::terminal::TerminalId,
+        pane_id: crate::layout::PaneId,
+        rows: u16,
+        cols: u16,
+    ) -> Option<(u16, u16)> {
+        if self.pty_geometry_externally_owned(terminal_id) {
+            return None;
+        }
+        let (min_rows, min_cols) = UNVIEWED_AGENT_MIN_SIZE;
+        let raise = (rows < min_rows || cols < min_cols)
+            && !self.shown_panes.contains_key(&pane_id)
+            && self
+                .terminals
+                .get(terminal_id)
+                .is_some_and(crate::terminal::TerminalState::agent_state_read_from_screen);
+        Some(if raise {
+            (rows.max(min_rows), cols.max(min_cols))
+        } else {
+            (rows, cols)
+        })
     }
 
     /// Whether `terminal_id` currently holds any external width lease or
@@ -1503,6 +1552,7 @@ impl AppState {
         Self {
             terminals: std::collections::HashMap::new(),
             direct_attach_resize_locks: std::collections::HashSet::new(),
+            shown_panes: std::collections::HashMap::new(),
             pty_width_leases: std::collections::HashMap::new(),
             pty_ask_leases: std::collections::HashMap::new(),
             pty_stream_viewers: std::collections::HashMap::new(),

@@ -329,14 +329,7 @@ pub(super) fn resize_tab_panes(
         {
             let pane_inner = pane_inner_rect(area, zoomed_pane_borders(app, multi_pane));
             let inner_rect = terminal_inner_rect(rt, pane_inner, app.pane_scrollbars);
-            if !app.pty_geometry_externally_owned(terminal_id) {
-                rt.resize(
-                    inner_rect.height,
-                    inner_rect.width,
-                    cell_size.width_px,
-                    cell_size.height_px,
-                );
-            }
+            resize_to_layout(app, rt, terminal_id, focused_id, inner_rect, cell_size);
         }
         return;
     }
@@ -353,15 +346,25 @@ pub(super) fn resize_tab_panes(
             runtime_for_tab_pane(app, terminal_runtimes, workspace_index, tab, info.id)
         {
             let inner_rect = terminal_inner_rect(rt, pane_inner, app.pane_scrollbars);
-            if !app.pty_geometry_externally_owned(terminal_id) {
-                rt.resize(
-                    inner_rect.height,
-                    inner_rect.width,
-                    cell_size.width_px,
-                    cell_size.height_px,
-                );
-            }
+            resize_to_layout(app, rt, terminal_id, info.id, inner_rect, cell_size);
         }
+    }
+}
+
+/// Resize a pane's terminal for the place its layout gives it, unless an external client
+/// owns its size.
+fn resize_to_layout(
+    app: &AppState,
+    rt: &TerminalRuntime,
+    terminal_id: &crate::terminal::TerminalId,
+    pane_id: crate::layout::PaneId,
+    inner_rect: Rect,
+    cell_size: crate::kitty_graphics::HostCellSize,
+) {
+    if let Some((rows, cols)) =
+        app.terminal_size_for_layout(terminal_id, pane_id, inner_rect.height, inner_rect.width)
+    {
+        rt.resize(rows, cols, cell_size.width_px, cell_size.height_px);
     }
 }
 
@@ -394,17 +397,8 @@ pub(super) fn compute_pane_infos_for_tab(
         if let Some(rt) = app.runtime_for_pane_in_workspace(terminal_runtimes, ws_idx, focused_id) {
             (inner_rect, scrollbar_rect) =
                 stable_scrollbar_gutter(rt, pane_inner, app.pane_scrollbars);
-            if resize_panes
-                && tab
-                    .terminal_id(focused_id)
-                    .is_some_and(|terminal_id| !app.pty_geometry_externally_owned(terminal_id))
-            {
-                rt.resize(
-                    inner_rect.height,
-                    inner_rect.width,
-                    cell_size.width_px,
-                    cell_size.height_px,
-                );
+            if let Some(terminal_id) = tab.terminal_id(focused_id).filter(|_| resize_panes) {
+                resize_to_layout(app, rt, terminal_id, focused_id, inner_rect, cell_size);
             }
         }
         return vec![PaneInfo {
@@ -432,17 +426,8 @@ pub(super) fn compute_pane_infos_for_tab(
         if let Some(rt) = app.runtime_for_pane_in_workspace(terminal_runtimes, ws_idx, info.id) {
             (inner_rect, scrollbar_rect) =
                 stable_scrollbar_gutter(rt, pane_inner, app.pane_scrollbars);
-            if resize_panes
-                && tab
-                    .terminal_id(info.id)
-                    .is_some_and(|terminal_id| !app.pty_geometry_externally_owned(terminal_id))
-            {
-                rt.resize(
-                    inner_rect.height,
-                    inner_rect.width,
-                    cell_size.width_px,
-                    cell_size.height_px,
-                );
+            if let Some(terminal_id) = tab.terminal_id(info.id).filter(|_| resize_panes) {
+                resize_to_layout(app, rt, terminal_id, info.id, inner_rect, cell_size);
             }
         }
 

@@ -562,11 +562,12 @@ impl HeadlessServer {
         true
     }
 
-    fn resize_shell_tab_geometry_to_target(
+    pub(super) fn resize_shell_tab_geometry_to_target(
         &mut self,
         client_id: u64,
         target: crate::ui::TabSurfaceTarget,
     ) -> bool {
+        self.note_shown_panes(Instant::now());
         let Some(client) = self.clients.get(&client_id) else {
             return false;
         };
@@ -607,6 +608,7 @@ impl HeadlessServer {
         {
             let _ = resize_popup_runtime(&self.app, Rect::new(0, 0, cols, rows), cell_size);
         }
+        self.note_tab_laid_out(target);
         true
     }
 
