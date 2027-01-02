@@ -3,7 +3,7 @@
 # managed by herdr; reinstalling or updating the integration overwrites this file.
 # add custom hooks beside this file instead of editing it.
 # HERDR_INTEGRATION_ID=codex
-# HERDR_INTEGRATION_VERSION=12
+# HERDR_INTEGRATION_VERSION=13
 
 set -eu
 
@@ -89,19 +89,6 @@ if agent_session_id:
 else:
     raise SystemExit(0)
 
-try:
-    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    client.settimeout(0.5)
-    client.connect(socket_path)
-    client.sendall((json.dumps(request) + "\n").encode())
-    try:
-        client.recv(4096)
-    except Exception:
-        pass
-    client.close()
-except Exception:
-    pass
-
 CODEX_NAMES = {"codex", "codex.exe"}
 INTERPRETERS = re.compile(r"(node|bun|deno|python3?|sh|bash|zsh)(\.exe)?\Z")
 HEADLESS_SUBCOMMANDS = {"exec", "e", "review", "exec-server", "app-server", "mcp-server"}
@@ -175,14 +162,16 @@ def codex_args(argv):
         return argv[2:]
     return None
 
-def is_headless_helper():
+def codex_subcommand():
+    # The first word the Codex above this hook was started with (a prompt
+    # counts too), "" when it has none, None when its process cannot be read.
     pid = os.getppid()
     for _ in range(8):
         if pid <= 1:
             break
         argv, parent = process_argv(pid)
         if argv is None:
-            return True
+            return None
         args = codex_args(argv)
         if args is not None:
             index = 0
@@ -190,7 +179,7 @@ def is_headless_helper():
                 arg = args[index]
                 index += 1
                 if arg == "--":
-                    return False
+                    return ""
                 if arg.startswith("--"):
                     if "=" not in arg and arg in LONG_VALUE_FLAGS:
                         index += 1
@@ -199,13 +188,33 @@ def is_headless_helper():
                     if arg in SHORT_VALUE_FLAGS:
                         index += 1
                     continue
-                return arg in HEADLESS_SUBCOMMANDS
-            return False
+                return arg
+            return ""
         if parent is None:
-            return True
+            return None
         pid = parent
-    return False
+    return ""
 
+subcommand = codex_subcommand()
+# The background process behind all Codex windows runs its hooks with the pane
+# of the window that started it, not of the one this chat is in.
+if subcommand == "app-server":
+    raise SystemExit(0)
+
+try:
+    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    client.settimeout(0.5)
+    client.connect(socket_path)
+    client.sendall((json.dumps(request) + "\n").encode())
+    try:
+        client.recv(4096)
+    except Exception:
+        pass
+    client.close()
+except Exception:
+    pass
+
+is_chat = subcommand is not None and subcommand not in HEADLESS_SUBCOMMANDS
 reply_hint = "__HERDR_REPLY_HINT_JSON__"
 agent_messages_hint = "__HERDR_AGENT_MESSAGES_HINT_JSON__"
 want_reply_hint = (
@@ -219,7 +228,7 @@ want_messages_hint = (
     and bool(agent_messages_hint)
     and agent_messages_hint != "__HERDR_AGENT_MESSAGES_HINT_" + "JSON__"
 )
-if (want_reply_hint or want_messages_hint) and not is_headless_helper():
+if (want_reply_hint or want_messages_hint) and is_chat:
     hints = []
     if want_reply_hint:
         hints.append(reply_hint)
