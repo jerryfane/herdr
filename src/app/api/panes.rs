@@ -1135,6 +1135,8 @@ impl App {
                     // reclaims the layout width via the render gate on the next frame
                     // (this is not an orphan pin). Clear any pending shrink first.
                     self.state.pty_pending_shrinks.remove(&terminal_id);
+                    // The caller may never have held a lease.
+                    self.state.mark_layout_due(&terminal_id);
                     if let Some(runtime) = self.state.runtime_for_pane_in_workspace(
                         &self.terminal_runtimes,
                         ws_idx,
