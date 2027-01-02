@@ -1175,15 +1175,14 @@ pub(crate) fn managed_unix_resume_shell_command(
     };
     let command = unix_shell_words(argv, shell_name, runner, quote_posix_arg);
     if shell == "fish" {
-        // Fish resolves functions before builtins. Select its real `command`
-        // and `exec` builtins so a function with either name cannot intercept
-        // the managed launch.
+        // `command` and `exec` are reserved words in fish: no function can take
+        // either name, and `builtin command X` prints help instead of running X.
         return if replace_shell {
             Some(format!(
-                "builtin exec {command}; set -l __herdr_resume_status $status; builtin exit $__herdr_resume_status"
+                "exec {command}; set -l __herdr_resume_status $status; builtin exit $__herdr_resume_status"
             ))
         } else {
-            Some(format!("builtin command {command}"))
+            Some(format!("command {command}"))
         };
     }
 
@@ -1703,12 +1702,12 @@ mod tests {
         );
         assert_eq!(
             managed_resume_shell_command(&argv, "/usr/bin/fish", false).as_deref(),
-            Some("builtin command claude --resume 'session with '\\'' quote'")
+            Some("command claude --resume 'session with '\\'' quote'")
         );
         assert_eq!(
             managed_resume_shell_command(&argv, "/usr/bin/fish", true).as_deref(),
             Some(
-                "builtin exec claude --resume 'session with '\\'' quote'; set -l __herdr_resume_status $status; builtin exit $__herdr_resume_status"
+                "exec claude --resume 'session with '\\'' quote'; set -l __herdr_resume_status $status; builtin exit $__herdr_resume_status"
             )
         );
         assert_eq!(
