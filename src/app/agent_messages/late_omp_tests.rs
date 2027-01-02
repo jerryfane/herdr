@@ -121,6 +121,13 @@ impl LateOmp {
 async fn an_omp_whose_files_are_its_own_is_told_to_reload() {
     let mut omp = LateOmp::with("same", "reload").await;
     assert!(!omp.add_on_installed().await);
+    // The omp writes down what it reads after herdr has typed it.
+    let _ = tokio::time::timeout(Duration::from_secs(20), async {
+        while omp.typed().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
     assert_eq!(omp.typed(), "/reload keep\n");
 }
 
