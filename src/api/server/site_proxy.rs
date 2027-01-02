@@ -296,7 +296,7 @@ impl SiteRegistry {
             .filter(|rec| rec.pane_id == pane_id)
             .map(SiteRecord::to_info)
             .collect();
-        sites.sort_by_key(|s| (s.port, s.pid.unwrap_or(0)));
+        sites.sort_by(|a, b| (a.port, a.pid, &a.id).cmp(&(b.port, b.pid, &b.id)));
         (sites, guard.revision)
     }
 
@@ -704,6 +704,12 @@ where
     out
 }
 
+/// What must stay the same for a pane's site list to count as unchanged. The id
+/// covers pane, process, address and port: a client opens a site by it.
+fn site_list_signature(sites: &[SiteInfo]) -> Vec<(String, SiteSource)> {
+    sites.iter().map(|s| (s.id.clone(), s.source)).collect()
+}
+
 fn filter_targets_for_watch(
     targets: Vec<SitePaneTarget>,
     filter: &WatchFilter,
@@ -730,8 +736,7 @@ pub(crate) fn ensure_site_watcher_started(
         return;
     }
     let _ = crate::thread_spawn::spawn_named("site-watcher", move || {
-        let mut last_snapshots: HashMap<String, Vec<(u16, Option<u32>, SiteSource)>> =
-            HashMap::new();
+        let mut last_snapshots: HashMap<String, Vec<(String, SiteSource)>> = HashMap::new();
         while running.load(Ordering::Relaxed) {
             let filter = {
                 let (lock, cvar) = &*SITE_WATCH_STATE;
@@ -758,8 +763,7 @@ pub(crate) fn ensure_site_watcher_started(
                     platform::discover_panes_loopback_listeners,
                 );
                 for (pane_id, sites, revision) in scanned {
-                    let sig: Vec<(u16, Option<u32>, SiteSource)> =
-                        sites.iter().map(|s| (s.port, s.pid, s.source)).collect();
+                    let sig = site_list_signature(&sites);
                     let changed = last_snapshots.get(&pane_id) != Some(&sig);
                     if changed {
                         let had_prev = last_snapshots.insert(pane_id.clone(), sig).is_some();
@@ -1810,7 +1814,18 @@ where
                         SiteHttpStreamInput::End {} => break,
                     }
                 }
-                Ok(None) => break,
+                // Only `end` completes a body; half an upload never reaches the site.
+                Ok(None) => {
+                    end_channel_reads(stream, read_mode);
+                    return write_json_line_allow_disconnect(
+                        stream,
+                        &site_error_resp(
+                            request_id,
+                            "site_closed",
+                            "request body stopped before its end frame",
+                        ),
+                    );
+                }
                 Err(_) => {
                     end_channel_reads(stream, read_mode);
                     return write_json_line(
@@ -1932,9 +1947,10 @@ where
             truncated: &mut truncated,
             running,
             cancel: &lease.cancel,
+            line_cut: false,
         };
 
-        if let Err((code, msg)) = stream_http_body_inner(
+        let result = stream_http_body_inner(
             &mut reader,
             head.chunked,
             head.content_length,
@@ -1943,26 +1959,35 @@ where
             guard,
             None,
             &mut sink,
-        ) {
-            let _ = write_json_line_allow_disconnect(
-                stream,
-                &SiteHttpStreamEvent::Error {
-                    error: ErrorBody {
-                        code: code.into_owned(),
-                        message: msg,
+        );
+        let line_cut = sink.line_cut;
+        if let Err((code, msg)) = result {
+            // Never put an error line in the middle of a partially written one.
+            if !line_cut {
+                let _ = write_ws_json_line(
+                    stream,
+                    &SiteHttpStreamEvent::Error {
+                        error: ErrorBody {
+                            code: code.into_owned(),
+                            message: msg,
+                        },
                     },
-                },
-            );
+                    running,
+                );
+            }
             return Ok(());
         }
     }
 
-    let _ = write_json_line_allow_disconnect(
+    let _ = write_http_stream_event(
         stream,
         &SiteHttpStreamEvent::End {
             bytes_sent,
             truncated,
         },
+        &lease.cancel,
+        running,
+        guard,
     );
     Ok(())
 }
@@ -1971,8 +1996,48 @@ fn is_api_stream_closed(stream: &mut ApiStream) -> bool {
     matches!(stream.peer_closed(), Ok(true) | Err(_))
 }
 
+/// Writes one stream line, however slowly the client reads it, and keeps asking
+/// meanwhile whether the stream may go on: a client that stopped reading must not
+/// hold the slot of a stream that was cancelled.
+fn write_http_stream_event(
+    stream: &mut ApiStream,
+    event: &SiteHttpStreamEvent,
+    cancel: &AtomicBool,
+    running: &AtomicBool,
+    guard: &mut Option<SiteStreamGuard<'_>>,
+) -> Result<(), ProxyError> {
+    let mut line = serde_json::to_vec(event)
+        .map_err(|err| proxy_err("site_closed", format!("failed to encode json: {err}")))?;
+    line.push(b'\n');
+    let closed = |err: std::io::Error| proxy_err("site_closed", err.to_string());
+    stream.set_polling(true).map_err(closed)?;
+    let mut written = 0;
+    let mut backoff = Duration::from_millis(1);
+    while written < line.len() {
+        match stream.poll_write(&line[written..]).map_err(closed)? {
+            ApiStreamWrite::Written(n) => {
+                written += n;
+                backoff = Duration::from_millis(1);
+            }
+            ApiStreamWrite::Pending => {
+                check_stream_alive(cancel, running, guard)?;
+                std::thread::sleep(backoff);
+                backoff = (backoff * 2).min(WS_POLL_STEP);
+            }
+            ApiStreamWrite::Closed => {
+                return Err(proxy_err("site_closed", "client disconnected"));
+            }
+        }
+    }
+    stream.set_polling(false).map_err(closed)
+}
+
 trait HttpBodySink {
-    fn emit(&mut self, chunk: &[u8]) -> Result<bool, ProxyError>;
+    fn emit(
+        &mut self,
+        chunk: &[u8],
+        guard: &mut Option<SiteStreamGuard<'_>>,
+    ) -> Result<bool, ProxyError>;
     fn is_client_gone(&mut self) -> bool {
         false
     }
@@ -1985,7 +2050,11 @@ struct BufferedBodySink<'a> {
 }
 
 impl HttpBodySink for BufferedBodySink<'_> {
-    fn emit(&mut self, chunk: &[u8]) -> Result<bool, ProxyError> {
+    fn emit(
+        &mut self,
+        chunk: &[u8],
+        _guard: &mut Option<SiteStreamGuard<'_>>,
+    ) -> Result<bool, ProxyError> {
         let remaining = self.max_body.saturating_sub(self.body.len());
         if chunk.len() > remaining {
             self.body.extend_from_slice(&chunk[..remaining]);
@@ -2004,10 +2073,16 @@ struct StreamBodySink<'a> {
     truncated: &'a mut bool,
     running: &'a AtomicBool,
     cancel: &'a AtomicBool,
+    /// Writing stopped inside a line; nothing may follow it.
+    line_cut: bool,
 }
 
 impl HttpBodySink for StreamBodySink<'_> {
-    fn emit(&mut self, chunk: &[u8]) -> Result<bool, ProxyError> {
+    fn emit(
+        &mut self,
+        chunk: &[u8],
+        guard: &mut Option<SiteStreamGuard<'_>>,
+    ) -> Result<bool, ProxyError> {
         if !self.running.load(Ordering::Relaxed) || self.cancel.load(Ordering::SeqCst) {
             return Err(proxy_err("site_closed", "site closed"));
         }
@@ -2026,8 +2101,9 @@ impl HttpBodySink for StreamBodySink<'_> {
             let evt = SiteHttpStreamEvent::Chunk {
                 data_base64: base64::engine::general_purpose::STANDARD.encode(slice),
             };
-            write_json_line_allow_disconnect(self.stream, &evt)
-                .map_err(|e| proxy_err("site_closed", e.to_string()))?;
+            self.line_cut = true;
+            write_http_stream_event(self.stream, &evt, self.cancel, self.running, guard)?;
+            self.line_cut = false;
             *self.bytes_sent = self.bytes_sent.saturating_add(slice.len() as u64);
         }
         Ok(!*self.truncated)
@@ -2067,7 +2143,10 @@ fn stream_http_body_inner<S: HttpBodySink>(
                 "chunk size line exceeded 4 KiB",
             )?;
             if n == 0 {
-                break;
+                return Err(proxy_err(
+                    "site_upstream_failed",
+                    "unexpected EOF in chunked body",
+                ));
             }
             let size_hex = size_line
                 .trim_end_matches(['\r', '\n'])
@@ -2129,7 +2208,7 @@ fn stream_http_body_inner<S: HttpBodySink>(
                     ));
                 }
                 remaining -= read as u64;
-                if !sink.emit(&buf[..read])? {
+                if !sink.emit(&buf[..read], guard)? {
                     return Ok(());
                 }
             }
@@ -2164,10 +2243,13 @@ fn stream_http_body_inner<S: HttpBodySink>(
                 deadline,
             )?;
             if read == 0 {
-                break;
+                return Err(proxy_err(
+                    "site_upstream_failed",
+                    "response body ended before its Content-Length",
+                ));
             }
             remaining -= read as u64;
-            if !sink.emit(&buf[..read])? {
+            if !sink.emit(&buf[..read], guard)? {
                 return Ok(());
             }
         }
@@ -2187,7 +2269,7 @@ fn stream_http_body_inner<S: HttpBodySink>(
         if read == 0 {
             break;
         }
-        if !sink.emit(&buf[..read])? {
+        if !sink.emit(&buf[..read], guard)? {
             return Ok(());
         }
     }
@@ -4086,6 +4168,40 @@ mod tests {
         .expect_err("excessive chunked trailers must be rejected");
         assert_eq!(err.0, "site_upstream_failed");
         let _ = handle.join();
+
+        // 1d. A site that hangs up in the middle of its answer must not count as a full one.
+        for cut_answer in [
+            "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\npart",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\npart\r\n",
+        ] {
+            let (port, handle) = spawn_raw_http_server(cut_answer.into());
+            let (site, _) = registry.open_owner_port("w1:p1", port).expect("open port");
+            let result = execute_site_http_with_timeouts(
+                &registry,
+                &SiteHttpParams {
+                    pane_id: "w1:p1".into(),
+                    site_id: site.id,
+                    method: "GET".into(),
+                    path: "/".into(),
+                    headers: vec![],
+                    body_base64: None,
+                    max_body_bytes: None,
+                },
+                |_| {
+                    Ok(SitePaneTarget {
+                        pane_id: "w1:p1".into(),
+                        shell_pid: None,
+                        site_token: None,
+                    })
+                },
+                &running,
+                &mut no_guard,
+                short,
+            );
+            let err = result.expect_err(cut_answer);
+            assert_eq!(err.0, "site_upstream_failed");
+            let _ = handle.join();
+        }
     }
 
     #[test]
@@ -4309,7 +4425,58 @@ mod tests {
         assert_eq!(err2.error.code, "site_limit_exceeded");
         assert_eq!(registry.lock().inflight_body_bytes, 0);
         assert_eq!(registry.lock().http_total, 0);
-        drop(listener);
+
+        // 5c. An upload that stops before its `end` frame must never reach the site.
+        let (mut client_unix3, server_unix3) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut api_stream3 = ApiStream::Local(crate::ipc::LocalStream::from(
+            interprocess::os::unix::uds_local_socket::Stream::from(server_unix3),
+        ));
+        client_unix3
+            .write_all(b"{\"op\":\"chunk\",\"data_base64\":\"aGFsZg==\"}\n")
+            .unwrap();
+        client_unix3.shutdown(std::net::Shutdown::Write).unwrap();
+        serve_site_http_stream_with_timeouts(
+            &registry,
+            &mut api_stream3,
+            "sb3".into(),
+            SiteHttpStreamParams {
+                pane_id: "w1:p1".into(),
+                site_id: site.id.clone(),
+                method: "POST".into(),
+                path: "/upload".into(),
+                headers: vec![],
+                body_base64: None,
+                stream_body: true,
+                max_body_bytes: None,
+                download: false,
+            },
+            |_| {
+                Ok(SitePaneTarget {
+                    pane_id: "w1:p1".into(),
+                    shell_pid: None,
+                    site_token: None,
+                })
+            },
+            &running,
+            &mut no_guard,
+            ProxyTimeouts {
+                header_total: Duration::from_millis(200),
+                poll_step: Duration::from_millis(20),
+                ..ProxyTimeouts::default()
+            },
+        )
+        .unwrap();
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(
+            listener.accept().map(|_| ()).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "half an upload must not be sent to the site"
+        );
+        let mut line3 = String::new();
+        BufReader::new(client_unix3).read_line(&mut line3).unwrap();
+        let err3: ErrorResponse = serde_json::from_str(&line3).unwrap();
+        assert_eq!(err3.error.code, "site_closed");
+        assert_eq!(registry.lock().http_total, 0);
     }
 
     #[cfg(unix)]
@@ -4457,6 +4624,27 @@ mod tests {
         });
         assert_eq!(snapshots, 1, "15 panes must take exactly 1 snapshot");
         assert_eq!(scanned.len(), 15);
+
+        // A server that now listens on another local address has a new site id,
+        // so its pane's list counts as changed; the same list again does not.
+        let signature_at = |addr: IpAddr| {
+            let listener = LoopbackListener {
+                pid: 2000,
+                start_time_token: 42,
+                addr,
+                port: 4000,
+                process_name: Some("srv".into()),
+                source: SiteSource::ProcessTree,
+            };
+            site_list_signature(&registry.sync_pane_discovered("w1:p1", vec![listener]).0)
+        };
+        let on_v4 = signature_at(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let on_v6 = signature_at(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST));
+        assert_ne!(on_v4, on_v6);
+        assert_eq!(
+            on_v6,
+            signature_at(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST))
+        );
 
         // Subscriber filter: only panes with active subscribers are scanned.
         let mut watch = WatchInterestState::default();
@@ -4792,6 +4980,91 @@ mod tests {
             raw_req.contains("x-custom: allowed"),
             "safe custom header should pass through: {raw_req}"
         );
+    }
+
+    /// A client that stopped reading keeps a line half written. The stream must
+    /// still notice that it was cancelled, and give its slot back.
+    #[cfg(unix)]
+    #[test]
+    fn cancelled_http_stream_releases_slot_while_client_does_not_read() {
+        use std::os::fd::AsRawFd as _;
+
+        let mut answer = b"HTTP/1.1 200 OK\r\nContent-Length: 65536\r\n\r\n".to_vec();
+        answer.resize(answer.len() + 65536, b'x');
+        let (port, upstream) = spawn_raw_http_server(answer);
+        let registry = SiteRegistry::new();
+        let (site, _) = registry.open_owner_port("w1:p1", port).expect("open port");
+
+        let (mut client, server) = std::os::unix::net::UnixStream::pair().unwrap();
+        // Far smaller than one body line.
+        let send_buffer: libc::c_int = 4608;
+        let rc = unsafe {
+            libc::setsockopt(
+                server.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUF,
+                std::ptr::from_ref(&send_buffer).cast(),
+                std::mem::size_of_val(&send_buffer) as libc::socklen_t,
+            )
+        };
+        assert_eq!(rc, 0);
+        let mut api_stream = ApiStream::Local(crate::ipc::LocalStream::from(
+            interprocess::os::unix::uds_local_socket::Stream::from(server),
+        ));
+        // Ends a write that only blocks, so that a failing test does not hang.
+        api_stream
+            .set_send_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+
+        let mut received = Vec::new();
+        let mut asked_inside_line = false;
+        client.set_nonblocking(true).unwrap();
+        // Revokes the stream as soon as it is asked while a line is half written.
+        let mut revoke_inside_line = |_: bool| {
+            let _ = client.read_to_end(&mut received);
+            asked_inside_line = received.last().is_some_and(|byte| *byte != b'\n');
+            asked_inside_line.then(|| ("guest_revoked".to_string(), "revoked".to_string()))
+        };
+        let mut guard: Option<SiteStreamGuard<'_>> = Some(&mut revoke_inside_line);
+        serve_site_http_stream_with_timeouts(
+            &registry,
+            &mut api_stream,
+            "slow1".into(),
+            SiteHttpStreamParams {
+                pane_id: "w1:p1".into(),
+                site_id: site.id,
+                method: "GET".into(),
+                path: "/large".into(),
+                headers: vec![],
+                body_base64: None,
+                stream_body: false,
+                max_body_bytes: None,
+                download: true,
+            },
+            |_| {
+                Ok(SitePaneTarget {
+                    pane_id: "w1:p1".into(),
+                    shell_pid: None,
+                    site_token: None,
+                })
+            },
+            &Arc::new(AtomicBool::new(true)),
+            &mut guard,
+            ProxyTimeouts::default(),
+        )
+        .unwrap();
+        drop(api_stream);
+
+        assert!(asked_inside_line, "a blocked write must notice the cancel");
+        assert_eq!(registry.lock().http_total, 0);
+        client.set_nonblocking(false).unwrap();
+        client.read_to_end(&mut received).unwrap();
+        let received = String::from_utf8(received).unwrap();
+        assert!(
+            !received.contains("\"error\""),
+            "no error line may follow a half-written one"
+        );
+        let _ = upstream.join();
     }
 
     #[cfg(unix)]

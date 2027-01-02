@@ -497,22 +497,29 @@ fn build_page(
             .then_with(|| a.path.cmp(&b.path))
     });
 
+    let cursor = before.and_then(parse_cursor);
+    // Where the page after the cursor begins. Looked up before files a guest
+    // cannot open are left out, so a cursor file that is gone keeps its place.
+    let mut after_cursor = None;
     let mut items: Vec<AgentFileItem> = Vec::with_capacity(deduped.len());
     for mention in deduped {
-        let (exists, size) = if let Some(root) = guest_root {
-            match guest_openable_size(root, &mention.path) {
-                Some(len) => (true, Some(len)),
-                None => continue,
-            }
+        let id = stable_file_id(conversation_id, &mention.path);
+        let listed = if let Some(root) = guest_root {
+            guest_openable_size(root, &mention.path).map(|len| (true, Some(len)))
         } else {
             match fs::metadata(&mention.path) {
-                Ok(meta) if meta.is_file() => (true, Some(meta.len())),
-                _ => (false, None),
+                Ok(meta) if meta.is_file() => Some((true, Some(meta.len()))),
+                _ => Some((false, None)),
             }
+        };
+        if cursor.is_some_and(|(_, cursor_id)| cursor_id == id) {
+            after_cursor = Some(items.len() + usize::from(listed.is_some()));
+        }
+        let Some((exists, size)) = listed else {
+            continue;
         };
 
         let (kind, mime) = classify_file(&mention.path);
-        let id = stable_file_id(conversation_id, &mention.path);
         let path_str = mention.path.to_string_lossy().into_owned();
         let title = mention
             .title
@@ -534,20 +541,16 @@ fn build_page(
     let revision = compute_revision(&items);
     let page_limit = limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT) as usize;
 
-    let start_idx = match before.and_then(parse_cursor) {
-        Some((cursor_ms, cursor_id)) => {
-            if let Some(pos) = items.iter().position(|item| item.id == cursor_id) {
-                pos + 1
-            } else {
-                items
-                    .iter()
-                    .position(|item| {
-                        item.named_unix_ms < cursor_ms
-                            || (item.named_unix_ms == cursor_ms && item.id.as_str() > cursor_id)
-                    })
-                    .unwrap_or(items.len())
-            }
-        }
+    let start_idx = match cursor {
+        Some((cursor_ms, cursor_id)) => after_cursor.unwrap_or_else(|| {
+            items
+                .iter()
+                .position(|item| {
+                    item.named_unix_ms < cursor_ms
+                        || (item.named_unix_ms == cursor_ms && item.id.as_str() > cursor_id)
+                })
+                .unwrap_or(items.len())
+        }),
         None => 0,
     };
 
@@ -1634,6 +1637,37 @@ mod tests {
         assert_eq!(guest.files[0].path, inside_file.to_string_lossy());
         assert!(guest.files[0].exists);
         assert_ne!(guest.revision, owner.revision);
+
+        // Files named in one reply share its time. When the last file of a page
+        // is deleted, the next page still goes on right behind it.
+        let many: Vec<PathBuf> = (0..8).map(|n| root.join(format!("part-{n}.txt"))).collect();
+        for path in &many {
+            write_file_bytes(path, b"part");
+        }
+        let named: Vec<String> = many.iter().map(|p| p.display().to_string()).collect();
+        fx.assistant_at(vec![text(&named.join(" "))], "stop", 2_000);
+        let guest_page = |before: Option<&str>, limit: u32| {
+            list_files_for_omp(&fx.path, None, &[], Some(&canon_root), before, Some(limit))
+                .expect("guest page")
+        };
+        let all: Vec<String> = guest_page(None, 50)
+            .files
+            .into_iter()
+            .map(|file| file.path)
+            .collect();
+        assert_eq!(all.len(), 9);
+        for shown in 1..=many.len() {
+            let cursor = guest_page(None, shown as u32).before.expect("more files");
+            let last_shown = Path::new(&all[shown - 1]);
+            fs::remove_file(last_shown).unwrap();
+            let rest: Vec<String> = guest_page(Some(&cursor), 50)
+                .files
+                .into_iter()
+                .map(|file| file.path)
+                .collect();
+            write_file_bytes(last_shown, b"part");
+            assert_eq!(rest, all[shown..], "after {}", last_shown.display());
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
