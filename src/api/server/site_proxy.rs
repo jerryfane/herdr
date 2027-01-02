@@ -2007,7 +2007,7 @@ fn write_http_stream_event(
     stream: &mut ApiStream,
     event: &SiteHttpStreamEvent,
     cancel: &AtomicBool,
-    running: &AtomicBool,
+    running: &Arc<AtomicBool>,
     guard: &mut Option<SiteStreamGuard<'_>>,
     write_stall: Duration,
 ) -> Result<(), ProxyError> {
@@ -2015,6 +2015,14 @@ fn write_http_stream_event(
         .map_err(|err| proxy_err("site_closed", format!("failed to encode json: {err}")))?;
     line.push(b'\n');
     let closed = |err: std::io::Error| proxy_err("site_closed", err.to_string());
+    // A named pipe does not say how much of an unfinished write the client took,
+    // so the rest cannot be sent again: a line goes out whole or ends the stream.
+    #[cfg(windows)]
+    if matches!(stream, ApiStream::Local(_)) {
+        return stream
+            .write_all_with_deadline(&line, Instant::now() + write_stall, Some(running))
+            .map_err(closed);
+    }
     stream.set_polling(true).map_err(closed)?;
     let mut written = 0;
     let mut last_progress = Instant::now();
@@ -2081,7 +2089,7 @@ struct StreamBodySink<'a> {
     max_bytes: Option<u64>,
     bytes_sent: &'a mut u64,
     truncated: &'a mut bool,
-    running: &'a AtomicBool,
+    running: &'a Arc<AtomicBool>,
     cancel: &'a AtomicBool,
     write_stall: Duration,
     /// Writing stopped inside a line; nothing may follow it.
@@ -5025,6 +5033,57 @@ mod tests {
             .set_send_timeout(Some(Duration::from_millis(100)))
             .unwrap();
         (client, api_stream)
+    }
+
+    /// A named pipe does not say how much of an unfinished write was taken, so
+    /// sending the rest again must not repeat a part of the line.
+    #[cfg(windows)]
+    #[test]
+    fn windows_slow_pipe_client_gets_each_byte_of_a_line_once() {
+        use interprocess::local_socket::traits::Listener as _;
+
+        let path =
+            std::env::temp_dir().join(format!("herdr-slow-pipe-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = crate::ipc::bind_local_listener(&path).unwrap();
+        let mut client = crate::ipc::connect_local_stream(&path).unwrap();
+        let mut server = ApiStream::Local(listener.accept().unwrap());
+
+        // 160 KB in which no part occurs twice.
+        let event = SiteHttpStreamEvent::Chunk {
+            data_base64: (0..20_000).map(|number| format!("{number:08}")).collect(),
+        };
+        let mut line = serde_json::to_vec(&event).unwrap();
+        line.push(b'\n');
+        let wanted = line.len();
+        let reader = std::thread::spawn(move || {
+            let mut received = Vec::new();
+            let mut piece = [0; 1024];
+            while received.len() < wanted {
+                let read = client.read(&mut piece).unwrap();
+                assert_ne!(read, 0, "the line ended early");
+                received.extend_from_slice(&piece[..read]);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            received
+        });
+
+        let written = write_http_stream_event(
+            &mut server,
+            &event,
+            &AtomicBool::new(false),
+            &Arc::new(AtomicBool::new(true)),
+            &mut None,
+            Duration::from_secs(15),
+        );
+        let received = reader.join().unwrap();
+        let first_wrong = received
+            .iter()
+            .zip(&line)
+            .position(|(got, sent)| got != sent);
+        assert_eq!(first_wrong, None, "the line repeats or misses bytes");
+        written.unwrap();
+        let _ = std::fs::remove_file(&path);
     }
 
     /// A client that stays connected but takes nothing more must not keep its
