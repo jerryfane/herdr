@@ -28,8 +28,8 @@ fn compressed_path(session: &Path, part: u32) -> PathBuf {
     part_path(session, part).with_extension("jsonl.zst")
 }
 
-/// A packed zstd frame and the size of its text.
-type Frame = (Vec<u8>, u32);
+/// A packed zstd frame, the size of its text and the text's checksum.
+type Frame = (Vec<u8>, u32, u32);
 
 /// `text` in frames of `size` bytes each.
 fn frames(text: &[u8], size: usize) -> Vec<Frame> {
@@ -37,39 +37,47 @@ fn frames(text: &[u8], size: usize) -> Vec<Frame> {
     text.chunks(size)
         .map(|text| {
             let packed = compress_to_vec(text, CompressionLevel::Fastest);
-            (packed, text.len() as u32)
+            (packed, text.len() as u32, checksum(text))
         })
         .collect()
+}
+
+fn checksum(text: &[u8]) -> u32 {
+    twox_hash::XxHash64::oneshot(0, text) as u32
 }
 
 /// The zstd seekable format: the frames, then their sizes.
 fn seekable(frames: &[Frame], checksums: bool) -> Vec<u8> {
     let mut file: Vec<u8> = frames
         .iter()
-        .flat_map(|(packed, _)| packed.clone())
+        .flat_map(|(packed, ..)| packed.clone())
         .collect();
     let sizes: Vec<(u32, u32)> = frames
         .iter()
-        .map(|(packed, text)| (packed.len() as u32, *text))
+        .map(|(packed, text, _)| (packed.len() as u32, *text))
         .collect();
-    file.extend(seek_table(&sizes, checksums));
+    let sums: Vec<u32> = frames.iter().map(|&(_, _, checksum)| checksum).collect();
+    file.extend(seek_table(&sizes, if checksums { &sums } else { &[] }));
     file
 }
 
-fn seek_table(sizes: &[(u32, u32)], checksums: bool) -> Vec<u8> {
+fn seek_table(sizes: &[(u32, u32)], checksums: &[u32]) -> Vec<u8> {
     let mut entries = Vec::new();
-    for (packed, text) in sizes {
+    for (frame, (packed, text)) in sizes.iter().enumerate() {
         entries.extend(packed.to_le_bytes());
         entries.extend(text.to_le_bytes());
-        if checksums {
-            entries.extend([7; 4]); // not compared
-        }
+        entries.extend(
+            checksums
+                .get(frame)
+                .into_iter()
+                .flat_map(|c| c.to_le_bytes()),
+        );
     }
     let mut table = 0x184D_2A5E_u32.to_le_bytes().to_vec();
     table.extend((entries.len() as u32 + 9).to_le_bytes());
     table.extend(entries);
     table.extend((sizes.len() as u32).to_le_bytes());
-    table.push(if checksums { 0x80 } else { 0 });
+    table.push(if checksums.is_empty() { 0 } else { 0x80 });
     table.extend(0x8F92_EAB1_u32.to_le_bytes());
     table
 }
@@ -484,13 +492,13 @@ fn history_ends_at_a_part_that_cannot_be_read() {
         ("compressed, cut off", &|part| cut(part, 1)),
         ("compressed, without table", &|part| {
             let frames = frames(&std::fs::read(part).unwrap(), 500);
-            let packed: Vec<u8> = frames.into_iter().flat_map(|(packed, _)| packed).collect();
+            let packed: Vec<u8> = frames.into_iter().flat_map(|(packed, ..)| packed).collect();
             std::fs::write(part.with_extension("jsonl.zst"), packed).unwrap();
             std::fs::remove_file(part).unwrap();
         }),
         ("compressed, truncated last frame", &|part| {
             recompress(part, &|frames| {
-                let (packed, _) = frames.last_mut().unwrap();
+                let (packed, ..) = frames.last_mut().unwrap();
                 packed.truncate(packed.len() - 3);
             })
         }),
@@ -598,8 +606,8 @@ fn compressed_text_reads_the_same_at_every_offset() {
     let mut packed = frames(&text, 1000);
     let count = packed.len();
     // Frames without text are allowed.
-    packed.insert(3, (Vec::new(), 0));
-    packed.push((Vec::new(), 0));
+    packed.insert(3, (Vec::new(), 0, 0));
+    packed.push((Vec::new(), 0, 0));
     for checksums in [false, true] {
         let mut file = open_bytes(&folder, &seekable(&packed, checksums)).unwrap();
         let mut whole = Vec::new();
@@ -665,12 +673,12 @@ fn a_seek_table_that_cannot_be_true_is_refused() {
     refused("more frames than fit the file", &changed(8, 0xff));
     refused("more frames than allowed", &changed(6, 0xff));
 
-    refused("frame too large", &seek_table(&[(0, 4 * MIB + 1)], false));
-    refused("packed too large", &seek_table(&[(5 * MIB, 1)], false));
-    refused("more than the file", &seek_table(&[(1, 1)], false));
-    refused("sums", &seek_table(&[(u32::MAX, u32::MAX); 3], false));
-    assert!(open_bytes(&folder, &seek_table(&[(0, 4 * MIB); 1024], false)).is_ok());
-    refused("text too large", &seek_table(&[(0, 4 * MIB); 1025], false));
+    refused("frame too large", &seek_table(&[(0, 4 * MIB + 1)], &[]));
+    refused("packed too large", &seek_table(&[(5 * MIB, 1)], &[]));
+    refused("more than the file", &seek_table(&[(1, 1)], &[]));
+    refused("sums", &seek_table(&[(u32::MAX, u32::MAX); 3], &[]));
+    assert!(open_bytes(&folder, &seek_table(&[(0, 4 * MIB); 1024], &[])).is_ok());
+    refused("text too large", &seek_table(&[(0, 4 * MIB); 1025], &[]));
     refused("bytes before the frames", &[&[0; 5], &*good].concat());
 }
 
@@ -687,11 +695,13 @@ fn repeated(exponent: u8, len: u32) -> Vec<u8> {
 #[test]
 fn a_frame_that_does_not_hold_what_the_table_says_is_refused() {
     let folder = Fixture::new("seekable-frame");
-    let read = |packed: Vec<u8>, text: u32| {
-        open_bytes(&folder, &seekable(&[(packed, text)], false))
+    let read_with = |packed: Vec<u8>, text: u32, checksum: Option<u32>| {
+        let frame = (packed, text, checksum.unwrap_or_default());
+        open_bytes(&folder, &seekable(&[frame], checksum.is_some()))
             .unwrap()
             .read_at(0, text)
     };
+    let read = |packed, text| read_with(packed, text, None);
     assert_eq!(read(repeated(7, 1000), 1000).unwrap(), [b'x'; 1000]);
     for (name, packed, text) in [
         ("more text", repeated(7, 1000), 999),
@@ -703,9 +713,16 @@ fn a_frame_that_does_not_hold_what_the_table_says_is_refused() {
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{name}");
     }
 
-    // One flipped byte gives an error or other text, and never a panic.
+    // The checksum omp's own writer gives this text.
+    let sum = Some(0x9cb7_00e1);
+    assert!(read_with(repeated(7, 1000), 1000, sum).is_ok());
+    let error = read_with(repeated(7, 1000), 1000, sum.map(|sum| sum ^ 1)).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+
+    // One flipped byte gives an error or other text, and never a panic. With a
+    // checksum it never gives other text.
     let text = &sample()[..3000];
-    let [(packed, _)] = &frames(text, 3000)[..] else {
+    let [(packed, _, sum)] = &frames(text, 3000)[..] else {
         panic!("one frame");
     };
     assert!(packed.len() < 2000, "is not compressed");
@@ -714,6 +731,9 @@ fn a_frame_that_does_not_hold_what_the_table_says_is_refused() {
         for flip in [0x01, 0x10, 0x80, 0xff] {
             let mut packed = packed.clone();
             packed[at] ^= flip;
+            if let Ok(read) = read_with(packed.clone(), text.len() as u32, Some(*sum)) {
+                assert!(read == text, "other text with byte {at} changed");
+            }
             match read(packed, text.len() as u32) {
                 Ok(read) => assert_eq!(read.len(), text.len()),
                 Err(_) => errors += 1,

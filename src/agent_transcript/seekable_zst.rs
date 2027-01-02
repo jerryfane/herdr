@@ -3,12 +3,14 @@
 //! (the seek table). Offsets are offsets in the text.
 //!
 //! The file is not trusted: every number in it is checked before it is used.
-//! What does not fit is `InvalidData`. Checksums are not compared.
+//! What does not fit is `InvalidData`, and so is a frame whose text does not
+//! have the checksum the table gives for it.
 
 use std::fs::File;
 use std::io::{self, BufRead, Read, Seek, SeekFrom};
 
 use ruzstd::decoding::FrameDecoder;
+use twox_hash::XxHash64;
 
 /// The most text one frame may hold. Writers put 1 MiB in each.
 const MAX_FRAME_TEXT: u32 = 4 * 1024 * 1024;
@@ -32,7 +34,8 @@ const SEEKABLE_MAGIC: u32 = 0x8F92_EAB1;
 const HEADER_LEN: usize = 8;
 /// Frame count, descriptor and magic number at the end of the file.
 const FOOTER_LEN: usize = 9;
-/// Descriptor bit: each entry ends with a checksum.
+/// Descriptor bit: each entry ends with a checksum, the lower half of the XXH64
+/// of the frame's text.
 const HAS_CHECKSUMS: u8 = 1 << 7;
 /// Descriptor bits that must be zero.
 const RESERVED: u8 = 0b0111_1100;
@@ -56,6 +59,8 @@ pub(super) struct SeekableFile {
     file: File,
     /// Each frame's start, then the end of the last one. Never empty.
     starts: Vec<Start>,
+    /// Each frame's checksum, or empty when the table has none.
+    checksums: Vec<u32>,
     /// The frame whose text `text` is.
     held: Option<usize>,
     text: Vec<u8>,
@@ -109,6 +114,7 @@ impl SeekableFile {
             return Err(damaged("seek table without its header"));
         }
 
+        let mut checksums = Vec::new();
         let mut starts = Vec::with_capacity(count as usize + 1);
         let mut end = Start::default();
         starts.push(end);
@@ -121,6 +127,9 @@ impl SeekableFile {
             end.packed += u64::from(packed);
             end.text += u64::from(text);
             starts.push(end);
+            if entry.len() == 12 {
+                checksums.push(u32_at(entry, 8));
+            }
         }
         if end.packed != table_at {
             return Err(damaged("frame sizes do not add up to the file"));
@@ -131,6 +140,7 @@ impl SeekableFile {
         Ok(Self {
             file,
             starts,
+            checksums,
             held: None,
             text: Vec::new(),
             packed: Vec::new(),
@@ -174,6 +184,11 @@ impl SeekableFile {
         .map_err(|error| damaged(format_args!("frame {frame}: {error}")))?;
         if unpacked != self.text.len() {
             return Err(damaged(format_args!("frame {frame} is too short")));
+        }
+        if let Some(&checksum) = self.checksums.get(frame) {
+            if XxHash64::oneshot(0, &self.text) as u32 != checksum {
+                return Err(damaged(format_args!("frame {frame} has another checksum")));
+            }
         }
         self.held = Some(frame);
         Ok(())
