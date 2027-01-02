@@ -540,8 +540,9 @@ struct ExternalRecords {
     /// Up to 64 leading bytes of the newest indexed record for rewrite checks.
     last_record_prefix: Vec<u8>,
     by_id: HashMap<Box<str>, u32>,
-    /// Claude copied `uuid` -> active branch tip when the latest copy was seen.
-    copy_anchors: HashMap<Box<str>, u32>,
+    /// Claude record index of the original of the last copied row, while that
+    /// copy is the newest row of the tree.
+    last_copied: Option<u32>,
     /// Claude `parent_uuid` -> child record indices waiting for that parent.
     waiting_children: HashMap<Box<str>, Vec<u32>>,
     /// Claude record indices whose declared parent has not appeared yet.
@@ -681,7 +682,7 @@ impl ExternalRecords {
             records: Vec::new(),
             last_record_prefix: Vec::new(),
             by_id: HashMap::new(),
-            copy_anchors: HashMap::new(),
+            last_copied: None,
             waiting_children: HashMap::new(),
             unresolved_parents: HashSet::new(),
             children: HashMap::new(),
@@ -989,14 +990,12 @@ impl ExternalRecords {
         };
         // A uuid is defined by its first row in the file. A later row with the
         // same uuid is a re-appended copy: it adds no record and does not
-        // change the original row's parent, but records the current branch tip
-        // as an anchor so later rows linked to the copy continue from here
-        // instead of jumping back over turns between the original and the copy.
-        if self.by_id.contains_key(uuid.as_ref()) {
-            if let Some(last) = self.records.len().checked_sub(1) {
-                let anchor = self.tip_from(last as u32);
-                self.copy_anchors.insert(uuid.as_ref().into(), anchor);
-            }
+        // change the original row's parent. Only the first new row after the
+        // copies, when it links to the last of them, continues the current
+        // branch instead of jumping back over the turns between the original
+        // and the copy. Every other link to a copied uuid means the original.
+        if let Some(&original) = self.by_id.get(uuid.as_ref()) {
+            self.last_copied = Some(original);
             return;
         }
         let Ok(len) = u32::try_from(body.len()) else {
@@ -1004,6 +1003,7 @@ impl ExternalRecords {
             return;
         };
         let index = self.records.len() as u32;
+        let last_copied = self.last_copied.take();
         let kind_name = head.kind.as_deref().unwrap_or_default();
         let kind = if head.is_meta == Some(true) || head.is_compact_summary == Some(true) {
             ExtKind::Hidden
@@ -1120,13 +1120,13 @@ impl ExternalRecords {
                 self.needs_branch_rebuild = true;
                 index
             }
-            Some(p) => match self
-                .copy_anchors
-                .get(p)
-                .copied()
-                .or_else(|| self.by_id.get(p).copied())
-            {
-                Some(parent_idx) => {
+            Some(p) => match self.by_id.get(p).copied() {
+                Some(original) => {
+                    let parent_idx = if last_copied == Some(original) {
+                        self.tip_from(index - 1)
+                    } else {
+                        original
+                    };
                     self.children.entry(parent_idx).or_default().push(index);
                     parent_idx
                 }
@@ -6200,7 +6200,7 @@ mod tests {
         write_lines(&path, &rows[..6]);
         let p1 = read_page(ExternalFormat::Claude, &path, Some(sid), &default_req()).unwrap();
         let mut streamed = p1.entries.clone();
-        let mut after = p1.after;
+        let mut after = p1.after.clone();
         for (i, row) in rows[6..].iter().enumerate() {
             append_raw(&path, &format!("{row}\n"));
             let next = read_page(
@@ -6219,7 +6219,6 @@ mod tests {
 
         let full = collect_all_before_pages(ExternalFormat::Claude, &path, Some(sid), MAX_TURNS);
         let paged = collect_all_before_pages(ExternalFormat::Claude, &path, Some(sid), 2);
-        let _ = fs::remove_dir_all(dir);
 
         assert_eq!(duplicate_entry_ids(&full), 0);
         assert_eq!(
@@ -6228,6 +6227,38 @@ mod tests {
         );
         assert_eq!(paged, full);
         assert_eq!(streamed, full);
+
+        // A link to a copied row that does not continue the copies is a rewind
+        // to that row: after the continuation (u4), or to a row before the last copy.
+        for (kept_rows, target, expected) in [
+            (10, "u2", vec!["alpha", "alpha!", "beta?", "rewound"]),
+            (9, "a1", vec!["alpha", "alpha!", "rewound"]),
+        ] {
+            write_lines(&path, &rows[..kept_rows]);
+            let before =
+                read_page(ExternalFormat::Claude, &path, Some(sid), &default_req()).unwrap();
+            let rewind = claude_user("r1", Some(target), sid, "rewound");
+            append_raw(&path, &format!("{rewind}\n"));
+            for cursor in [&p1.after, &before.after] {
+                let polled = read_page(
+                    ExternalFormat::Claude,
+                    &path,
+                    Some(sid),
+                    &PageRequest {
+                        after: Some(cursor.clone()),
+                        ..default_req()
+                    },
+                );
+                assert!(
+                    matches!(polled, Err(TranscriptError::CursorExpired)),
+                    "rewind to {target}: a client that holds removed turns must reload"
+                );
+            }
+            let full =
+                collect_all_before_pages(ExternalFormat::Claude, &path, Some(sid), MAX_TURNS);
+            assert_eq!(entry_texts(&full), expected, "rewind to {target}");
+        }
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
