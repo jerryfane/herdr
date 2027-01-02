@@ -121,7 +121,8 @@ impl Omp {
                 return Ok(catalog);
             }
         }
-        Err(Refusal::for_now(
+        // Not asked again: every time would start an omp that only ends.
+        Err(Refusal::for_good(
             UNAVAILABLE,
             "the agent's omp ended without an answer",
         ))

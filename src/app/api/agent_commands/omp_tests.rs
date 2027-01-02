@@ -110,7 +110,7 @@ fn an_omp_without_version_2_still_lists_everything() {
 }
 
 #[test]
-fn an_omp_that_refuses_will_always_and_one_that_broke_may_answer_later() {
+fn an_omp_that_refuses_or_ends_will_always_and_one_not_started_may_answer_later() {
     let lasts = |script: &str| omp_script(script).ask().map(drop).unwrap_err().lasts;
     assert_eq!(
         lasts(
@@ -124,7 +124,7 @@ fn an_omp_that_refuses_will_always_and_one_that_broke_may_answer_later() {
         ),
         Lasts::ForGood
     );
-    assert_eq!(lasts("exit 1"), Lasts::ForNow);
+    assert_eq!(lasts("exit 1"), Lasts::ForGood);
     let mut gone = omp_script("");
     gone.key.program = "/nonexistent/omp".into();
     assert_eq!(gone.ask().map(drop).unwrap_err().lasts, Lasts::ForNow);
