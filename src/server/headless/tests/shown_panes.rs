@@ -216,8 +216,11 @@ fn idle_pass(server: &mut HeadlessServer) {
     server.sync_sizes_of_panes_left_by_clients(Instant::now());
 }
 
+/// A pane and the rows and columns of its place.
+type Place = (PaneId, (u16, u16));
+
 /// A server whose client shows an agent and a shell, with the size of each one's place.
-fn server_with_shown_panes() -> (HeadlessServer, impl Sized, [(PaneId, (u16, u16)); 2]) {
+fn server_with_shown_panes() -> (HeadlessServer, impl Sized, [Place; 2]) {
     let mut server = test_headless_server();
     let stack = install_stack(&mut server);
     let client = connect_test_shell(&mut server, 7, 100, 30);
