@@ -36,11 +36,11 @@ const GIF87A_MAGIC: &[u8] = b"GIF87a";
 const GIF89A_MAGIC: &[u8] = b"GIF89a";
 
 /// A validated image read from disk or from the web.
-pub(crate) struct VerifiedImage<B = Vec<u8>> {
+pub(crate) struct VerifiedImage {
     pub(crate) name: String,
     pub(crate) mime: &'static str,
     pub(crate) sha256: String,
-    pub(crate) bytes: B,
+    pub(crate) bytes: Vec<u8>,
 }
 
 /// An image that a client asks for, as it stands in a reply.
@@ -505,21 +505,20 @@ pub(crate) fn read_verified_image_chunk(
 }
 
 /// Build the `agent.transcript.image` thumbnail response from a verified image.
-pub(crate) fn build_thumbnail_response<B: AsRef<[u8]>>(
-    image: VerifiedImage<B>,
+pub(crate) fn build_thumbnail_response(
+    image: &VerifiedImage,
     thumb_params: GramThumbnailParams,
 ) -> Result<ResponseResult, ErrorBody> {
-    let size = image.bytes.as_ref().len() as u64;
     let rendered = crate::gram_thumbnail::render_admitted(
         image.sha256.clone(),
         thumb_params.max_px,
-        image.bytes,
+        &image.bytes,
     )?;
     Ok(ResponseResult::TranscriptImageThumbnail {
-        name: image.name,
+        name: image.name.clone(),
         mime: image.mime.to_owned(),
-        size,
-        sha256: image.sha256,
+        size: image.bytes.len() as u64,
+        sha256: image.sha256.clone(),
         width: rendered.width,
         height: rendered.height,
         thumbnail_size: rendered.jpeg.len() as u64,
