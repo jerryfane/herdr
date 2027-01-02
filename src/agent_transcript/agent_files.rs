@@ -327,7 +327,14 @@ fn cached_omp_mentions(path: &Path) -> Result<(String, Vec<RawMention>), Transcr
         });
     }
 
-    let final_stamp = stamp.or_else(|| FileStamp::of_omp_session(path));
+    // The stamps do not tell when an unreadable archive part can be read again,
+    // so without that part the archive is read anew next time.
+    let (final_stamp, archive_key) = if delta.archive_readable {
+        let stamp = stamp.or_else(|| FileStamp::of_omp_session(path));
+        (stamp, archive_key)
+    } else {
+        (None, None)
+    };
     if let Ok(mut guard) = OMP_CACHE.lock() {
         guard.insert(
             path.to_path_buf(),
@@ -1900,6 +1907,39 @@ mod tests {
             user_reads, 0,
             "appending a user turn must read 0 assistant records, read {user_reads}"
         );
+
+        // A part that cannot be read for a moment must not leave its files out for good.
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            let part = archive_dir.join("part-0001.jsonl");
+            let allow = |mode| {
+                fs::set_permissions(&part, fs::Permissions::from_mode(mode)).unwrap();
+            };
+            arch_buf.push('\n');
+            fs::write(&part, &arch_buf).unwrap();
+            allow(0o000);
+            // Root reads any file. Take that right (CAP_DAC_OVERRIDE and
+            // CAP_DAC_READ_SEARCH) from this thread for one read.
+            let mut header = [0x2008_0522_u32, 0];
+            let mut caps = [0_u32; 6];
+            let mut call = |number, caps: &mut [u32; 6]| unsafe {
+                libc::syscall(number, header.as_mut_ptr(), caps.as_mut_ptr())
+            };
+            assert_eq!(call(libc::SYS_capget, &mut caps), 0);
+            let effective = caps[0];
+            caps[0] &= !0b110;
+            assert_eq!(call(libc::SYS_capset, &mut caps), 0);
+            let without_part = list_files_for_omp(&session_path, None, &[], None, None, None);
+            caps[0] = effective;
+            assert_eq!(call(libc::SYS_capset, &mut caps), 0);
+            assert_eq!(without_part.unwrap().files.len(), 21);
+
+            allow(0o644);
+            let again = list_files_for_omp(&session_path, None, &[], None, None, None).unwrap();
+            assert_eq!(again.files.len(), 31);
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

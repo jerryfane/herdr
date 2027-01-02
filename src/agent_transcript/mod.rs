@@ -591,6 +591,8 @@ pub(super) struct OmpAssistantDelta {
     pub(super) archive_anchor: Option<String>,
     /// Populated only when `archive_anchor` changed relative to `cached_archive_anchor`.
     pub(super) archived_replies: Option<Vec<(u64, String)>>,
+    /// False when `archived_replies` lacks a part that could not be read.
+    pub(super) archive_readable: bool,
 }
 
 /// Read an assistant reply line directly from an already-open `File` at
@@ -688,6 +690,7 @@ pub(super) fn read_omp_assistant_replies_incremental_with_hook(
                             new_live_replies: Vec::new(),
                             archive_anchor: None,
                             archived_replies: None,
+                            archive_readable: true,
                         });
                     }
                     return Err(error.into());
@@ -755,6 +758,7 @@ pub(super) fn read_omp_assistant_replies_incremental_with_hook(
         }
 
         let archive_anchor = snap.archived_from.as_ref().map(|(_, id)| id.clone());
+        let mut archive_readable = true;
         let archived_replies = if let Some((first_part, ref anchor_id)) = snap.archived_from {
             if effective_archive_anchor == Some(anchor_id.as_str()) {
                 None
@@ -808,6 +812,7 @@ pub(super) fn read_omp_assistant_replies_incremental_with_hook(
                                 None => break (step.1, step.2),
                             }
                         };
+                        archive_readable = archive.all_readable();
                         // Read archived and non-archived history records outside the `SessionIndex` lock,
                         // using the `archive_live_file` handle from the same refresh as the offsets.
                         let reader = archive::Reader::new(archive);
@@ -856,6 +861,7 @@ pub(super) fn read_omp_assistant_replies_incremental_with_hook(
             new_live_replies,
             archive_anchor,
             archived_replies,
+            archive_readable,
         });
     }
 

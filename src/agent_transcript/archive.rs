@@ -291,6 +291,11 @@ impl Archive {
         }
     }
 
+    /// Whether every part indexed so far could be read.
+    pub(super) fn all_readable(&self) -> bool {
+        self.parts.iter().all(|part| part.readable)
+    }
+
     /// The part holding the archived record `number`, and its number there.
     fn locate(&self, number: u32) -> (&Part, u32) {
         let number = number & !ARCHIVED;
