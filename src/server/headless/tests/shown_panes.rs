@@ -3,6 +3,7 @@
 use super::*;
 use crate::detect::{Agent, AgentState};
 use crate::layout::PaneId;
+use crate::server::headless::shown_panes::LEFT_PANE_HOLD;
 
 /// A tab with three panes above each other, each only a few rows high, and a second tab.
 struct Stack {
@@ -115,5 +116,168 @@ async fn an_agent_in_a_tab_no_client_shows_has_a_normal_terminal() {
     for untouched in [stack.reporting, stack.shell] {
         assert!(size(&server, untouched).0 < 24);
     }
+    shutdown_test_runtimes(&mut server);
+}
+
+/// The server loop's next pass once panes the clients left just now are held no longer.
+fn let_hold_run_out(server: &mut HeadlessServer) {
+    server.sync_sizes_of_panes_left_by_clients(Instant::now() + LEFT_PANE_HOLD);
+}
+
+/// The size the client's layout has for the pane, measured while no agent runs there.
+fn size_of_its_place(server: &mut HeadlessServer, pane_id: PaneId) -> (u16, u16) {
+    terminal_mut(server, pane_id).detected_agent = None;
+    server.render_and_stream();
+    let place = size(server, pane_id);
+    assert!(place.0 < 24, "{} rows", place.0);
+    terminal_mut(server, pane_id).detected_agent = Some(Agent::Antigravity);
+    server.render_and_stream();
+    assert_eq!(size(server, pane_id), place);
+    place
+}
+
+fn set_lease(server: &mut HeadlessServer, pane_id: PaneId, lock: bool) {
+    let pane_id = server.app.public_pane_id(0, pane_id).expect("public pane");
+    let (respond_to, response) = std::sync::mpsc::channel();
+    server.handle_api_request_with_shutdown_check(api::ApiRequestMessage {
+        request: api::schema::Request {
+            id: "lease".into(),
+            method: api::schema::Method::PaneSetPtySize(api::schema::PaneSetPtySizeParams {
+                pane_id: Some(pane_id),
+                cols: 50,
+                rows: 8,
+                cell_width_px: None,
+                cell_height_px: None,
+                lock,
+                viewer_id: Some("phone".into()),
+                ttl_ms: Some(60_000),
+                require_stream: false,
+                lease_token: None,
+            }),
+        },
+        respond_to,
+        response_write_complete: None,
+    });
+    let response = response.recv().expect("lease response");
+    assert!(!response.contains("\"error\""), "{response}");
+}
+
+#[tokio::test]
+async fn a_shown_agent_has_the_size_of_its_place_and_a_normal_one_after_the_client_left() {
+    let mut server = test_headless_server();
+    let stack = install_stack(&mut server);
+    let _client = connect_test_shell(&mut server, 7, 100, 30);
+    let place = size_of_its_place(&mut server, stack.screen_read);
+    let normal = (24, place.1.max(80));
+
+    // Switching tabs back and forth never resizes the terminal.
+    for _ in 0..3 {
+        open_tab(&mut server, 7, &stack.other_tab_id);
+        assert_eq!(size(&server, stack.screen_read), place);
+        open_tab(&mut server, 7, &stack.tab_id);
+        assert_eq!(size(&server, stack.screen_read), place);
+    }
+    let_hold_run_out(&mut server);
+    assert_eq!(size(&server, stack.screen_read), place);
+
+    open_tab(&mut server, 7, &stack.other_tab_id);
+    let_hold_run_out(&mut server);
+    assert_eq!(size(&server, stack.screen_read), normal);
+    server.render_and_stream();
+    assert_eq!(size(&server, stack.screen_read), normal);
+
+    open_tab(&mut server, 7, &stack.tab_id);
+    assert_eq!(size(&server, stack.screen_read), place);
+
+    server.handle_server_event(ServerEvent::ClientDisconnected { client_id: 7 });
+    server.render_and_stream();
+    let_hold_run_out(&mut server);
+    assert_eq!(size(&server, stack.screen_read), normal);
+    assert!(size(&server, stack.shell).0 < 24);
+    assert!(size(&server, stack.reporting).0 < 24);
+    shutdown_test_runtimes(&mut server);
+}
+
+#[tokio::test]
+async fn two_clients_of_different_sizes_do_not_flip_a_terminal_between_sizes() {
+    let mut server = test_headless_server();
+    let stack = install_stack(&mut server);
+    let _first = connect_test_shell(&mut server, 7, 100, 30);
+    let _second = connect_test_shell(&mut server, 8, 120, 40);
+    let place = size_of_its_place(&mut server, stack.screen_read);
+
+    // The first client controls the tab's size; the second one still shows the tab.
+    open_tab(&mut server, 7, &stack.other_tab_id);
+    let_hold_run_out(&mut server);
+    for _ in 0..3 {
+        server.render_and_stream();
+        assert_eq!(size(&server, stack.screen_read), place);
+    }
+
+    open_tab(&mut server, 8, &stack.other_tab_id);
+    let_hold_run_out(&mut server);
+    assert_eq!(
+        size(&server, stack.screen_read),
+        (24, place.1.max(80)),
+        "nobody shows the tab"
+    );
+
+    // It controlled the tab all along, and still gets the size of its layout back.
+    open_tab(&mut server, 7, &stack.tab_id);
+    assert_eq!(size(&server, stack.screen_read), place);
+    shutdown_test_runtimes(&mut server);
+}
+
+#[tokio::test]
+async fn a_size_lease_goes_before_the_normal_size_and_before_the_layout() {
+    // The same client without any lease.
+    let mut server = test_headless_server();
+    let stack = install_stack(&mut server);
+    let client = connect_test_shell(&mut server, 7, 100, 30);
+    let place = size_of_its_place(&mut server, stack.screen_read);
+    shutdown_test_runtimes(&mut server);
+    drop(client);
+
+    let mut server = test_headless_server();
+    let stack = install_stack(&mut server);
+    set_lease(&mut server, stack.screen_read, true);
+    server.render_and_stream();
+    assert_eq!(size(&server, stack.screen_read), (8, 50));
+    let _client = connect_test_shell(&mut server, 7, 100, 30);
+    server.render_and_stream();
+    assert_eq!(size(&server, stack.screen_read), (8, 50));
+
+    // Released while the client shows the pane: it gets its place in the layout.
+    set_lease(&mut server, stack.screen_read, false);
+    server.render_and_stream();
+    assert_eq!(size(&server, stack.screen_read), place);
+
+    // Released while nobody shows it: it gets a normal size.
+    open_tab(&mut server, 7, &stack.other_tab_id);
+    set_lease(&mut server, stack.screen_read, true);
+    let_hold_run_out(&mut server);
+    let leased = size(&server, stack.screen_read);
+    assert!(leased.0 < 24, "{} rows", leased.0);
+    set_lease(&mut server, stack.screen_read, false);
+    server.render_and_stream();
+    assert_eq!(size(&server, stack.screen_read).0, 24);
+    shutdown_test_runtimes(&mut server);
+}
+
+#[tokio::test]
+async fn an_agent_hidden_behind_a_zoomed_pane_counts_as_not_shown() {
+    let mut server = test_headless_server();
+    let stack = install_stack(&mut server);
+    let _client = connect_test_shell(&mut server, 7, 100, 30);
+    let place = size_of_its_place(&mut server, stack.screen_read);
+
+    server.app.state.workspaces[0].tabs[0].zoomed = true;
+    server.render_and_stream();
+    let_hold_run_out(&mut server);
+    assert_eq!(size(&server, stack.screen_read).0, 24);
+
+    server.app.state.workspaces[0].tabs[0].zoomed = false;
+    server.render_and_stream();
+    assert_eq!(size(&server, stack.screen_read), place);
     shutdown_test_runtimes(&mut server);
 }

@@ -670,6 +670,7 @@ impl App {
         let mut state = AppState {
             terminals: std::collections::HashMap::new(),
             direct_attach_resize_locks: std::collections::HashSet::new(),
+            shown_panes: std::collections::HashMap::new(),
             pty_width_leases: std::collections::HashMap::new(),
             pty_ask_leases: std::collections::HashMap::new(),
             pty_stream_viewers: std::collections::HashMap::new(),
