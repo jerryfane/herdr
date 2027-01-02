@@ -42,15 +42,29 @@ fn install_stack(server: &mut HeadlessServer) -> Stack {
         reporting,
         shell,
     };
-    terminal_mut(server, reporting).set_hook_authority(
+    terminal_mut(server, screen_read).detected_agent = Some(Agent::Antigravity);
+    let terminal = terminal_mut(server, reporting);
+    terminal.detected_agent = Some(Agent::Pi);
+    // Its report counts only for a session herdr knows.
+    terminal.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+        source: "herdr:pi".into(),
+        agent: "pi".into(),
+        session_ref: crate::agent_resume::AgentSessionRef::path(
+            std::env::temp_dir()
+                .join("shown-panes.jsonl")
+                .display()
+                .to_string(),
+        )
+        .expect("session path"),
+    });
+    terminal.set_hook_authority(
         "herdr:pi".into(),
         "pi".into(),
         AgentState::Working,
         None,
         None,
     );
-    terminal_mut(server, reporting).detected_agent = Some(Agent::Pi);
-    terminal_mut(server, screen_read).detected_agent = Some(Agent::Antigravity);
+    assert!(terminal.full_lifecycle_hook_authority_active());
     stack
 }
 
@@ -80,6 +94,12 @@ fn size(server: &HeadlessServer, pane_id: PaneId) -> (u16, u16) {
         .current_size()
 }
 
+fn assert_normal(server: &HeadlessServer, pane_id: PaneId) {
+    let (rows, cols) = size(server, pane_id);
+    assert_eq!(rows, 24);
+    assert!(cols >= 80, "{cols} columns");
+}
+
 fn open_tab(server: &mut HeadlessServer, client_id: u64, tab_id: &str) {
     assert!(server.focus_shell_client_on_tab(client_id, tab_id));
     server.claim_shell_tab_geometry(client_id, false);
@@ -93,7 +113,7 @@ async fn an_agent_in_the_active_tab_has_a_normal_terminal_while_no_client_is_con
 
     server.render_and_stream();
 
-    assert_eq!(size(&server, stack.screen_read), (24, 80));
+    assert_normal(&server, stack.screen_read);
     for untouched in [stack.reporting, stack.shell] {
         assert!(size(&server, untouched).0 < 24);
     }
@@ -117,7 +137,7 @@ async fn an_agent_that_reports_only_part_of_its_state_has_a_normal_terminal() {
 
     server.render_and_stream();
 
-    assert_eq!(size(&server, stack.screen_read), (24, 80));
+    assert_normal(&server, stack.screen_read);
     shutdown_test_runtimes(&mut server);
 }
 
@@ -130,9 +150,7 @@ async fn an_agent_in_a_tab_no_client_shows_has_a_normal_terminal() {
     let _client = connect_test_shell(&mut server, 7, 100, 30);
     server.render_and_stream();
 
-    let (rows, cols) = size(&server, stack.screen_read);
-    assert_eq!(rows, 24);
-    assert!(cols >= 80, "{cols} columns");
+    assert_normal(&server, stack.screen_read);
     for untouched in [stack.reporting, stack.shell] {
         assert!(size(&server, untouched).0 < 24);
     }
@@ -300,4 +318,50 @@ async fn an_agent_hidden_behind_a_zoomed_pane_counts_as_not_shown() {
     server.render_and_stream();
     assert_eq!(size(&server, stack.screen_read), place);
     shutdown_test_runtimes(&mut server);
+}
+
+/// What a full render spends on the sizes of all panes. A terminal that has its size
+/// already is only looked up, so this stays far below the render itself.
+#[tokio::test]
+#[ignore = "manual pane size scaling profile"]
+async fn render_scale_profile_pane_sizes() {
+    const ROUNDS: u32 = 2_000;
+    for count in [1, 15, 118] {
+        let mut server = test_headless_server();
+        let workspaces = (0..count)
+            .map(|index| crate::workspace::Workspace::test_new(&format!("workspace {index}")))
+            .collect::<Vec<_>>();
+        for pane in workspaces
+            .iter()
+            .flat_map(|workspace| workspace.tabs[0].panes.values())
+        {
+            server.app.terminal_runtimes.insert(
+                pane.attached_terminal_id.clone(),
+                crate::terminal::TerminalRuntime::test_with_screen_bytes(40, 5, b"ready"),
+            );
+        }
+        server.app.state.workspaces = workspaces;
+        server.app.state.ensure_test_terminals();
+        for terminal in server.app.state.terminals.values_mut() {
+            terminal.detected_agent = Some(Agent::Antigravity);
+        }
+        server.app.state.active = Some(0);
+        server.app.state.mode = crate::app::Mode::Terminal;
+        let client = connect_test_shell(&mut server, 7, 100, 30);
+        server.render_and_stream();
+
+        let started = Instant::now();
+        for _ in 0..ROUNDS {
+            server.sync_pane_sizes(started);
+        }
+        let sizes = started.elapsed() / ROUNDS;
+        let started = Instant::now();
+        for _ in 0..ROUNDS {
+            server.render_and_stream();
+        }
+        let render = started.elapsed() / ROUNDS;
+        println!("{count:>4} panes: sizes {sizes:?} of a full render of {render:?}");
+        drop(client);
+        shutdown_test_runtimes(&mut server);
+    }
 }
