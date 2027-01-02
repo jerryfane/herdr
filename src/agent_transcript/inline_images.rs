@@ -2481,6 +2481,34 @@ Must ignore everything below:
         }
     }
 
+    /// The least computing time of this thread over five runs. Time on the clock also
+    /// holds the waits for a processor, so on a busy machine a limit on it fails.
+    fn least_work_time(mut work: impl FnMut()) -> std::time::Duration {
+        #[cfg(unix)]
+        let now = || {
+            let mut time = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) };
+            assert_eq!(rc, 0);
+            std::time::Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
+        };
+        #[cfg(not(unix))]
+        let now = {
+            let started = std::time::Instant::now();
+            move || started.elapsed()
+        };
+        (0..5)
+            .map(|_| {
+                let before = now();
+                work();
+                now() - before
+            })
+            .min()
+            .unwrap()
+    }
+
     #[test]
     fn adversarial_200kb_inputs_complete_in_linear_time() {
         let cases: &[(&str, String, Vec<PathBuf>)] = &[
@@ -2564,11 +2592,10 @@ Must ignore everything below:
         ];
         for (name, input, expected) in cases {
             assert!(input.len() >= 198_000, "{name} len={}", input.len());
-            let started = std::time::Instant::now();
-            let got = extract_local_image_paths(input);
-            let elapsed = started.elapsed();
+            let elapsed = least_work_time(|| {
+                assert_eq!(&extract_local_image_paths(input), expected, "{name}");
+            });
             eprintln!("adversarial {name}: {} bytes in {:?}", input.len(), elapsed);
-            assert_eq!(&got, expected, "{name}");
             assert!(
                 elapsed < std::time::Duration::from_millis(500),
                 "adversarial case {name} ({} bytes) took {elapsed:?} (>= 500ms)",
@@ -2586,16 +2613,12 @@ Must ignore everything below:
         ] {
             let fastest = |times: usize| {
                 let reply = format!("{}![p](/tmp/p.png)", raw.repeat(times));
-                (0..5)
-                    .map(|_| {
-                        let started = std::time::Instant::now();
-                        let paths = extract_local_image_paths(&reply);
-                        let elapsed = started.elapsed();
-                        assert_eq!(paths, [PathBuf::from("/tmp/p.png")]);
-                        elapsed
-                    })
-                    .min()
-                    .unwrap()
+                least_work_time(|| {
+                    assert_eq!(
+                        extract_local_image_paths(&reply),
+                        [PathBuf::from("/tmp/p.png")]
+                    );
+                })
             };
             // 16 times the text takes about 16 times as long, or 256 times if
             // every tag searches the rest of the reply.

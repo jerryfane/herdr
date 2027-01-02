@@ -65,23 +65,6 @@ pub(crate) struct AgentFilesState {
     dirty: bool,
 }
 
-impl AgentFilesState {
-    pub(crate) fn relocate_omp_session(
-        &mut self,
-        terminal_id: &TerminalId,
-        old_path: &std::path::Path,
-        new_path: &std::path::Path,
-    ) {
-        let old_key = format!("omp:{}", old_path.to_string_lossy());
-        let new_key = format!("omp:{}", new_path.to_string_lossy());
-        if let Some(entry) = self.shown.get_mut(terminal_id) {
-            if entry.session_key == old_key {
-                entry.session_key = new_key;
-            }
-        }
-    }
-}
-
 struct WatchProbeItem {
     terminal_id: TerminalId,
     pane_id: String,
@@ -121,6 +104,8 @@ struct WatchedEntry {
     stamp: Option<FileStamp>,
     extra_hash: [u8; 32],
     last_revision: u64,
+    /// The newest named files (one default page) and whether each existed.
+    files: Vec<(PathBuf, bool)>,
 }
 
 fn run_watch_worker(rx: mpsc::Receiver<Vec<WatchProbeItem>>, event_tx: AppEventSender) {
@@ -147,16 +132,25 @@ fn run_watch_worker(rx: mpsc::Receiver<Vec<WatchProbeItem>>, event_tx: AppEventS
                 if prev.path == resolved_path
                     && prev.stamp == stamp
                     && prev.extra_hash == extra_hash
+                    && prev
+                        .files
+                        .iter()
+                        .all(|(path, existed)| path.is_file() == *existed)
                 {
                     // Unchanged conversation: zero transcript reads, zero events.
                     continue;
                 }
             }
 
-            let Ok(page) = read_files_for_kind(&item.kind, None, &item.extra, None, None, Some(1))
+            let Ok(page) = read_files_for_kind(&item.kind, None, &item.extra, None, None, None)
             else {
                 continue;
             };
+            let files = page
+                .files
+                .into_iter()
+                .map(|file| (PathBuf::from(file.path), file.exists))
+                .collect();
 
             match seen.get_mut(&item.terminal_id) {
                 Some(prev) => {
@@ -165,6 +159,7 @@ fn run_watch_worker(rx: mpsc::Receiver<Vec<WatchProbeItem>>, event_tx: AppEventS
                     prev.stamp = stamp;
                     prev.extra_hash = extra_hash;
                     prev.last_revision = page.revision;
+                    prev.files = files;
                     if rev_changed {
                         changed.push((item.pane_id, page.revision));
                     }
@@ -177,6 +172,7 @@ fn run_watch_worker(rx: mpsc::Receiver<Vec<WatchProbeItem>>, event_tx: AppEventS
                             stamp,
                             extra_hash,
                             last_revision: page.revision,
+                            files,
                         },
                     );
                 }
@@ -252,7 +248,10 @@ fn hash_extra_mentions(extra: &[ExtraFileMention]) -> [u8; 32] {
 
 fn session_key_for_kind(kind: &TranscriptKind) -> Option<String> {
     match kind {
-        TranscriptKind::Omp { path } => Some(format!("omp:{}", path.to_string_lossy())),
+        // omp's `/move` changes the folder; the file name stays and has the session id.
+        TranscriptKind::Omp { path } => {
+            Some(format!("omp:{}", path.file_name()?.to_string_lossy()))
+        }
         TranscriptKind::External {
             format,
             reported_session_id,
@@ -646,23 +645,27 @@ mod tests {
             crate::detect::AgentState::Idle,
         );
         let public_pane = app.public_pane_id(0, pane_id).unwrap();
-        let _ = app.handle_api_request(Request {
-            id: "sess-1".into(),
-            method: Method::PaneReportAgentSession(
-                crate::api::schema::PaneReportAgentSessionParams {
-                    pane_id: public_pane.clone(),
-                    source: "herdr:omp".into(),
-                    agent: "omp".into(),
-                    seq: Some(1),
-                    agent_session_id: None,
-                    agent_session_path: Some(old_path.display().to_string()),
-                    agent_session_cursor: None,
-                    agent_process_pid: None,
-                    session_start_source: Some("startup".into()),
-                    resume_argv: None,
-                },
-            ),
-        });
+        let report_session = |app: &mut App, seq: u64, path: &std::path::Path| {
+            let _ = app.handle_api_request(Request {
+                id: format!("sess-{seq}"),
+                method: Method::PaneReportAgentSession(
+                    crate::api::schema::PaneReportAgentSessionParams {
+                        pane_id: public_pane.clone(),
+                        source: "herdr:omp".into(),
+                        agent: "omp".into(),
+                        seq: Some(seq),
+                        agent_session_id: None,
+                        agent_session_path: Some(path.display().to_string()),
+                        agent_session_cursor: None,
+                        agent_process_pid: None,
+                        session_start_source: Some("startup".into()),
+                        resume_argv: None,
+                    },
+                ),
+            });
+        };
+        report_session(&mut app, 1, &old_path);
+        app.record_agent_shown_file(0, pane_id, "/tmp/r2-f1-shown.pdf", 1_735_347_601_500);
 
         let (resp_tx, resp_rx) = mpsc::channel();
         let handled = app.handle_deferred_agent_files_request(
@@ -691,6 +694,24 @@ mod tests {
                 .iter()
                 .any(|f| f["path"].as_str() == Some("/tmp/r2-f1-moved.pdf")),
             "agent.files must return files from moved omp session, got: {parsed}"
+        );
+
+        // omp reports the new place itself, maybe before the move was noticed
+        // here: files shown in a preview still belong to the same conversation.
+        report_session(&mut app, 2, &new_path);
+        let moved_kind = TranscriptKind::Omp {
+            path: new_path.clone(),
+        };
+        assert_eq!(
+            app.extra_mentions_for_terminal(&terminal_id, &moved_kind)
+                .len(),
+            1
+        );
+        app.record_agent_shown_file(0, pane_id, "/tmp/r2-f1-shown-2.pdf", 1_735_347_601_600);
+        assert_eq!(
+            app.extra_mentions_for_terminal(&terminal_id, &moved_kind)
+                .len(),
+            2
         );
 
         // Part B: Watcher must follow the moved file and emit AgentFilesChanged when a new file is appended.
@@ -722,13 +743,16 @@ mod tests {
 
         // Append a second assistant reply to the moved file.
         use std::io::Write as _;
+        let second_file = base.join("second.pdf");
+        std::fs::write(&second_file, "pdf").unwrap();
         let mut f = std::fs::OpenOptions::new()
             .append(true)
             .open(&new_path)
             .unwrap();
         writeln!(
             f,
-            r#"{{"type":"message","id":"a2","parentId":"a1","timestamp":"2026-12-28T01:00:05Z","message":{{"role":"assistant","content":[{{"type":"text","text":"Also wrote /tmp/r2-f1-second.pdf"}}],"stopReason":"stop","timestamp":1735347605000}}}}"#
+            r#"{{"type":"message","id":"a2","parentId":"a1","timestamp":"2026-12-28T01:00:05Z","message":{{"role":"assistant","content":[{{"type":"text","text":"Also wrote {}"}}],"stopReason":"stop","timestamp":1735347605000}}}}"#,
+            second_file.display()
         )
         .unwrap();
         drop(f);
@@ -741,6 +765,19 @@ mod tests {
                 break;
             }
         }
+
+        // A named file that disappears changes the list without a new reply, once.
+        std::fs::remove_file(&second_file).unwrap();
+        let mut changes_after_removal = Vec::new();
+        for _ in 0..2 {
+            batch_tx.send(make_batch()).unwrap();
+            while let Some(ev) = event_rx.recv().await {
+                if let AppEvent::AgentFilesRefreshed { changed } = ev {
+                    changes_after_removal.push(changed.len());
+                    break;
+                }
+            }
+        }
         drop(batch_tx);
         worker_handle.join().unwrap();
         let _ = std::fs::remove_dir_all(&base);
@@ -751,5 +788,6 @@ mod tests {
             "watcher must emit AgentFilesChanged for moved omp session, got: {emitted:?}"
         );
         assert_eq!(emitted[0].0, public_pane);
+        assert_eq!(changes_after_removal, [1, 0]);
     }
 }

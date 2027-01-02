@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::{BufRead as _, BufReader, Read as _, Seek as _, SeekFrom};
+use std::io::{BufRead, BufReader, Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
@@ -18,6 +18,8 @@ use serde::Deserialize;
 use crate::api::schema::{TranscriptSubagent, TranscriptSubagentStatus};
 
 pub(super) const NO_PARENT: u32 = u32::MAX;
+/// How much of a file is read at a time while it is indexed.
+pub(super) const READ_BUFFER: usize = 1 << 20;
 
 /// omp's `custom` entry naming an archive part it moved older entries to.
 const SEGMENT_TYPE: &str = "session-archive-segment";
@@ -331,7 +333,9 @@ impl AppendScanner {
             // did not race a concurrent rewrite or I/O failure.
             self.needs_reset = true;
             let before = target.record_count();
-            self.scan(&mut file, target)?;
+            file.seek(SeekFrom::Start(self.scanned))?;
+            let reader = BufReader::with_capacity(READ_BUFFER, &mut file);
+            self.scan(reader, target, u64::MAX)?;
             target.finish_scan(before);
             after_scan();
             let post_meta = file.metadata()?;
@@ -367,18 +371,28 @@ impl AppendScanner {
         Ok(file)
     }
 
+    /// Indexes the lines of `reader`, which goes on where the last scan ended.
+    /// One longer than `max_line` is an error.
     fn scan<T: AppendScanTarget>(
         &mut self,
-        file: &mut File,
+        mut reader: impl BufRead,
         target: &mut T,
+        max_line: u64,
     ) -> std::io::Result<()> {
-        file.seek(SeekFrom::Start(self.scanned))?;
-        let mut reader = BufReader::with_capacity(1 << 20, file);
         let mut line = Vec::new();
         loop {
             line.clear();
-            let read = reader.read_until(b'\n', &mut line)?;
+            let read = reader
+                .by_ref()
+                .take(max_line)
+                .read_until(b'\n', &mut line)?;
             if read == 0 || line.last() != Some(&b'\n') {
+                if read as u64 == max_line {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "line too long",
+                    ));
+                }
                 // A line still being written is picked up by the next refresh.
                 break;
             }
@@ -586,9 +600,14 @@ impl SessionIndex {
     }
 
     /// The index of one archive part of `session`, a file that is complete.
-    pub(super) fn of_part(session: &Path, mut file: File) -> std::io::Result<Self> {
+    /// A line longer than `max_line` is an error.
+    pub(super) fn of_part(
+        session: &Path,
+        reader: impl BufRead,
+        max_line: u64,
+    ) -> std::io::Result<Self> {
         let mut index = ScannedIndex::with_target(session.to_path_buf(), SessionRecords::new(true));
-        index.scanner.scan(&mut file, &mut index.inner)?;
+        index.scanner.scan(reader, &mut index.inner, max_line)?;
         index.inner.records.shrink_to_fit();
         Ok(index)
     }

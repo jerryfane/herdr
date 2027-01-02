@@ -56,6 +56,10 @@ ratatui = { version = "0.30", features = ["unstable-rendered-line-info"] }
 # Finds one marker in gigabytes of session files; `regex` already brings it.
 memchr = "2"
 regex = "1"
+# zstd for the archive parts omp compresses. Pure Rust; without `hash` it brings no other crate.
+ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
+# The checksums in those parts. Brings no other crate.
+twox-hash = { version = "2.1.5", default-features = false, features = ["xxhash64"] }
 serde = { version = "1", features = ["derive"] }
 serde_ignored = "0.1.14"
 # `float_roundtrip`: parse JSON numbers correctly rounded, so a number omp

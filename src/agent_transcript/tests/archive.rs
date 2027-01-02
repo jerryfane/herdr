@@ -9,7 +9,9 @@ use super::{
     call, request, suggest, suggestion_state, text, the_suggestion, user_origins, user_texts,
     Fixture,
 };
+use crate::agent_transcript::index::SessionIndex;
 use crate::agent_transcript::inline_images::ReplyImage;
+use crate::agent_transcript::seekable_zst::{SeekableFile, UNPACKED};
 use crate::agent_transcript::{
     archive, contains_reply_image, read_page, BrokeredPrompt, ImageScope, Page, PageRequest,
 };
@@ -20,6 +22,77 @@ fn part_path(session: &Path, part: u32) -> PathBuf {
     session
         .with_extension("")
         .join(format!("archive/part-{part:04}.jsonl"))
+}
+
+fn compressed_path(session: &Path, part: u32) -> PathBuf {
+    part_path(session, part).with_extension("jsonl.zst")
+}
+
+/// A packed zstd frame, the size of its text and the text's checksum.
+type Frame = (Vec<u8>, u32, u32);
+
+/// `text` in frames of `size` bytes each.
+fn frames(text: &[u8], size: usize) -> Vec<Frame> {
+    use ruzstd::encoding::{compress_to_vec, CompressionLevel};
+    text.chunks(size)
+        .map(|text| {
+            let packed = compress_to_vec(text, CompressionLevel::Fastest);
+            (packed, text.len() as u32, checksum(text))
+        })
+        .collect()
+}
+
+fn checksum(text: &[u8]) -> u32 {
+    twox_hash::XxHash64::oneshot(0, text) as u32
+}
+
+/// The zstd seekable format: the frames, then their sizes.
+fn seekable(frames: &[Frame], checksums: bool) -> Vec<u8> {
+    let mut file: Vec<u8> = frames
+        .iter()
+        .flat_map(|(packed, ..)| packed.clone())
+        .collect();
+    let sizes: Vec<(u32, u32)> = frames
+        .iter()
+        .map(|(packed, text, _)| (packed.len() as u32, *text))
+        .collect();
+    let sums: Vec<u32> = frames.iter().map(|&(_, _, checksum)| checksum).collect();
+    file.extend(seek_table(&sizes, if checksums { &sums } else { &[] }));
+    file
+}
+
+fn seek_table(sizes: &[(u32, u32)], checksums: &[u32]) -> Vec<u8> {
+    let mut entries = Vec::new();
+    for (frame, (packed, text)) in sizes.iter().enumerate() {
+        entries.extend(packed.to_le_bytes());
+        entries.extend(text.to_le_bytes());
+        entries.extend(
+            checksums
+                .get(frame)
+                .into_iter()
+                .flat_map(|c| c.to_le_bytes()),
+        );
+    }
+    let mut table = 0x184D_2A5E_u32.to_le_bytes().to_vec();
+    table.extend((entries.len() as u32 + 9).to_le_bytes());
+    table.extend(entries);
+    table.extend((sizes.len() as u32).to_le_bytes());
+    table.push(if checksums.is_empty() { 0 } else { 0x80 });
+    table.extend(0x8F92_EAB1_u32.to_le_bytes());
+    table
+}
+
+/// Writes part `part` in frames of `size` bytes beside the plain file.
+fn write_compressed(session: &Path, part: u32, size: usize) {
+    let text = std::fs::read(part_path(session, part)).unwrap();
+    let file = seekable(&frames(&text, size), part == 2);
+    std::fs::write(compressed_path(session, part), file).unwrap();
+}
+
+/// Replaces part `part` by its compressed form, as omp does.
+fn compress(session: &Path, part: u32, size: usize) {
+    write_compressed(session, part, size);
+    std::fs::remove_file(part_path(session, part)).unwrap();
 }
 
 /// Archives everything before `kept_from` as part `part`, as omp does: the
@@ -225,14 +298,33 @@ fn archived_twice(tag: &str) -> Conversation {
 #[test]
 fn a_session_archived_twice_pages_like_one_file() {
     let whole = conversation("archive-whole").session;
-    let archived = archived_twice("archive-twice").session;
     let all = walk(&whole, &turns(50));
     assert!(all
         .iter()
         .any(|entry| matches!(entry, TranscriptEntry::Plan { .. })));
 
+    // Each part plain, or compressed in frames of that size: shorter than an
+    // entry, holding a few, or holding them all.
+    for forms in [
+        [None, None],
+        [Some(50), Some(700)],
+        [Some(1 << 20), None],
+        [None, Some(1 << 20)],
+    ] {
+        let archived = archived_twice("archive-twice").session;
+        for (part, size) in (1..).zip(forms) {
+            if let Some(size) = size {
+                compress(&archived.path, part, size);
+            }
+        }
+        pages_like(&archived, &all);
+    }
+}
+
+/// Every way of paging through `archived` gives `all`.
+fn pages_like(archived: &Fixture, all: &[TranscriptEntry]) {
     for limit in [1, 2, 50] {
-        let pages = pages(&archived, None, &turns(limit));
+        let pages = pages(archived, None, &turns(limit));
         assert_eq!(entries(&pages), all, "limit {limit}");
         // Older entries were promised only where there were some.
         assert!(pages.iter().all(|page| !page.entries.is_empty()));
@@ -242,7 +334,7 @@ fn a_session_archived_twice_pages_like_one_file() {
             max_bytes: Some(max_bytes),
             ..turns(50)
         };
-        assert_eq!(walk(&archived, &budget), all, "max_bytes {max_bytes}");
+        assert_eq!(walk(archived, &budget), all, "max_bytes {max_bytes}");
     }
 
     // The newest page ends where the file does, and says there is more.
@@ -380,7 +472,46 @@ fn history_ends_at_a_part_that_cannot_be_read() {
             .collect::<Vec<_>>()
     };
     type Damage<'a> = (&'a str, &'a dyn Fn(&Path));
-    let damage: [Damage<'_>; 3] = [
+    // Writes the part at `plain` compressed after `change`, without the plain file.
+    let recompress = |plain: &Path, change: &dyn Fn(&mut Vec<Frame>)| {
+        let mut frames = frames(&std::fs::read(plain).unwrap(), 500);
+        change(&mut frames);
+        std::fs::write(plain.with_extension("jsonl.zst"), seekable(&frames, false)).unwrap();
+        std::fs::remove_file(plain).unwrap();
+    };
+    let cut = |plain: &Path, from_end: u64| {
+        recompress(plain, &|_| {});
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(plain.with_extension("jsonl.zst"))
+            .unwrap();
+        file.set_len(file.metadata().unwrap().len() - from_end)
+            .unwrap();
+    };
+    let damage: [Damage<'_>; 9] = [
+        ("compressed, cut off", &|part| cut(part, 1)),
+        ("compressed, without table", &|part| {
+            let frames = frames(&std::fs::read(part).unwrap(), 500);
+            let packed: Vec<u8> = frames.into_iter().flat_map(|(packed, ..)| packed).collect();
+            std::fs::write(part.with_extension("jsonl.zst"), packed).unwrap();
+            std::fs::remove_file(part).unwrap();
+        }),
+        ("compressed, truncated last frame", &|part| {
+            recompress(part, &|frames| {
+                let (packed, ..) = frames.last_mut().unwrap();
+                packed.truncate(packed.len() - 3);
+            })
+        }),
+        ("compressed, sizes of other frames", &|part| {
+            recompress(part, &|frames| frames[1].1 -= 1)
+        }),
+        ("compressed, no zstd in a frame", &|part| {
+            recompress(part, &|frames| frames[1].0.fill(0))
+        }),
+        ("compressed, empty", &|part| {
+            std::fs::write(part.with_extension("jsonl.zst"), "").unwrap();
+            std::fs::remove_file(part).unwrap();
+        }),
         ("missing", &|part| std::fs::remove_file(part).unwrap()),
         ("garbled", &|part| {
             std::fs::write(part, "{\"type\":\n\0\n").unwrap()
@@ -399,6 +530,224 @@ fn history_ends_at_a_part_that_cannot_be_read() {
         damage(&part_path(&session.path, 2));
         assert_eq!(users(&session), ["prompt four"], "{name}");
     }
+}
+
+#[test]
+fn a_part_compressed_while_paging_neither_repeats_nor_loses_turns() {
+    for size in [60, 1 << 20] {
+        let session = archived_twice("archive-compressed-later").session;
+        let all = walk(&session, &turns(1));
+        let digest = || archive::archive_parts_digest(&session.path).unwrap();
+        let plain = digest();
+        let newest = read_page(&session.path, &turns(1)).unwrap();
+        // While both are there the plain one counts, and a part counts once.
+        for part in [1, 2] {
+            let damaged = compressed_path(&session.path, part);
+            std::fs::write(damaged, "not read").unwrap();
+        }
+        assert_eq!(walk(&session, &turns(1)), all);
+        assert_eq!(digest(), plain);
+
+        for part in [2, 1] {
+            let before = digest();
+            compress(&session.path, part, size);
+            assert_ne!(digest(), before);
+            let mut seen = entries(&pages(&session, newest.before.as_deref(), &turns(1)));
+            seen.extend(newest.entries.clone());
+            assert_eq!(seen, all, "part {part}, frames of {size}");
+            assert_eq!(walk(&session, &turns(50)), all);
+        }
+        // A damaged one is read again once it is another file.
+        let good = compressed_path(&session.path, 2);
+        let bytes = std::fs::read(&good).unwrap();
+        std::fs::write(&good, &bytes[..bytes.len() - 1]).unwrap();
+        assert_eq!(user_texts(&walk(&session, &turns(1))), ["prompt four"]);
+        std::fs::write(&good, &bytes).unwrap();
+        assert_eq!(walk(&session, &turns(1)), all);
+    }
+}
+
+#[test]
+fn a_page_unpacks_a_frame_once_however_many_entries_it_holds() {
+    let session = archived_twice("archive-unpacked-once").session;
+    compress(&session.path, 1, 1 << 20);
+    compress(&session.path, 2, 1 << 20);
+    let all = walk(&session, &turns(50));
+    // The parts are indexed now, what remains is reading their entries.
+    let newest = read_page(&session.path, &turns(50)).unwrap();
+    UNPACKED.set(0);
+    let older = request(newest.before.as_deref(), None, Some(50));
+    let older = read_page(&session.path, &older).unwrap();
+    assert!(older.entries.len() > 5 && older.before.is_none());
+    assert_eq!(older.entries.len() + newest.entries.len(), all.len());
+    assert_eq!(UNPACKED.get(), 2);
+}
+
+/// Numbered lines of changing length, some 20 KB.
+fn sample() -> Vec<u8> {
+    (0..400)
+        .map(|n| format!("line {n} {}\n", "abc".repeat(n * 7 % 31)))
+        .collect::<String>()
+        .into_bytes()
+}
+
+fn open_bytes(folder: &Fixture, bytes: &[u8]) -> std::io::Result<SeekableFile> {
+    let path = folder.path.with_file_name("text.zst");
+    std::fs::write(&path, bytes).unwrap();
+    SeekableFile::open(std::fs::File::open(path).unwrap())
+}
+
+#[test]
+fn compressed_text_reads_the_same_at_every_offset() {
+    use std::io::Read;
+
+    let folder = Fixture::new("seekable-offsets");
+    let text = sample();
+    let mut packed = frames(&text, 1000);
+    let count = packed.len();
+    // Frames without text are allowed.
+    packed.insert(3, (Vec::new(), 0, 0));
+    packed.push((Vec::new(), 0, 0));
+    for checksums in [false, true] {
+        let mut file = open_bytes(&folder, &seekable(&packed, checksums)).unwrap();
+        let mut whole = Vec::new();
+        file.read_to_end(&mut whole).unwrap();
+        assert_eq!(whole, text);
+
+        // Shorter than a frame, and longer than two.
+        for len in [70, 2300] {
+            let at: Vec<usize> = (0..text.len()).step_by(len).collect();
+            let forwards: Vec<usize> = at.clone();
+            let backwards: Vec<usize> = at.into_iter().rev().collect();
+            for order in [forwards, backwards] {
+                let mut file = open_bytes(&folder, &seekable(&packed, checksums)).unwrap();
+                // Start at the side the order starts at.
+                let first = order[0];
+                UNPACKED.set(0);
+                let last_byte = if first == 0 { 0 } else { text.len() - 1 };
+                file.read_at(last_byte as u64, 1).unwrap();
+                for from in order {
+                    let to = text.len().min(from + len);
+                    let piece = file.read_at(from as u64, (to - from) as u32).unwrap();
+                    assert_eq!(piece, text[from..to], "{from}..{to}");
+                }
+                assert_eq!(UNPACKED.get(), count, "pieces of {len} from {first}");
+            }
+        }
+        assert!(file.read_at(0, 0).unwrap().is_empty());
+        for (at, len) in [(text.len() as u64, 1), (0, u32::MAX), (u64::MAX, 2)] {
+            assert!(file.read_at(at, len).is_err());
+        }
+    }
+    let mut empty = open_bytes(&folder, &seekable(&[], false)).unwrap();
+    assert_eq!(empty.read(&mut [0; 4]).unwrap(), 0);
+}
+
+#[test]
+fn a_seek_table_that_cannot_be_true_is_refused() {
+    const MIB: u32 = 1024 * 1024;
+    let folder = Fixture::new("seekable-table");
+    let refused = |name: &str, bytes: &[u8]| {
+        let error = open_bytes(&folder, bytes).err().expect(name);
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{name}");
+    };
+    let packed = frames(&sample(), 1000);
+    let good = seekable(&packed, false);
+    assert!(open_bytes(&folder, &good).is_ok());
+    for end in 0..good.len() {
+        if end % 97 == 0 || end + 40 > good.len() {
+            refused("cut off", &good[..end]);
+        }
+    }
+    let changed = |from_end: usize, byte: u8| {
+        let mut bytes = good.clone();
+        let at = bytes.len() - from_end;
+        assert_ne!(bytes[at], byte);
+        bytes[at] = byte;
+        bytes
+    };
+    refused("magic number", &changed(1, 0));
+    refused("reserved bit", &changed(5, 4));
+    refused("checksums it does not have", &changed(5, 0x80));
+    refused("one frame less", &changed(9, packed.len() as u8 - 1));
+    refused("more frames than fit the file", &changed(8, 0xff));
+    refused("more frames than allowed", &changed(6, 0xff));
+
+    refused("frame too large", &seek_table(&[(0, 4 * MIB + 1)], &[]));
+    refused("packed too large", &seek_table(&[(5 * MIB, 1)], &[]));
+    refused("more than the file", &seek_table(&[(1, 1)], &[]));
+    refused("sums", &seek_table(&[(u32::MAX, u32::MAX); 3], &[]));
+    assert!(open_bytes(&folder, &seek_table(&[(0, 4 * MIB); 1024], &[])).is_ok());
+    refused("text too large", &seek_table(&[(0, 4 * MIB); 1025], &[]));
+    refused("bytes before the frames", &[&[0; 5], &*good].concat());
+}
+
+/// A frame that declares a window of `1 << (10 + exponent)` bytes and holds one
+/// block of `len` times the same byte.
+fn repeated(exponent: u8, len: u32) -> Vec<u8> {
+    let mut frame = vec![0x28, 0xB5, 0x2F, 0xFD, 0, exponent << 3];
+    // The last block, run-length encoded.
+    frame.extend(&((len << 3) | 0b011).to_le_bytes()[..3]);
+    frame.push(b'x');
+    frame
+}
+
+#[test]
+fn a_frame_that_does_not_hold_what_the_table_says_is_refused() {
+    let folder = Fixture::new("seekable-frame");
+    let read_with = |packed: Vec<u8>, text: u32, checksum: Option<u32>| {
+        let frame = (packed, text, checksum.unwrap_or_default());
+        open_bytes(&folder, &seekable(&[frame], checksum.is_some()))
+            .unwrap()
+            .read_at(0, text)
+    };
+    let read = |packed, text| read_with(packed, text, None);
+    assert_eq!(read(repeated(7, 1000), 1000).unwrap(), [b'x'; 1000]);
+    for (name, packed, text) in [
+        ("more text", repeated(7, 1000), 999),
+        ("less text", repeated(7, 1000), 1001),
+        ("window of 16 MiB", repeated(14, 1000), 1000),
+        ("more frames", repeated(7, 1000).repeat(2), 1000),
+    ] {
+        let error = read(packed, text).expect_err(name);
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{name}");
+    }
+
+    // The checksum omp's own writer gives this text.
+    let sum = Some(0x9cb7_00e1);
+    assert!(read_with(repeated(7, 1000), 1000, sum).is_ok());
+    let error = read_with(repeated(7, 1000), 1000, sum.map(|sum| sum ^ 1)).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+
+    // One flipped byte gives an error or other text, and never a panic. With a
+    // checksum it never gives other text.
+    let text = &sample()[..3000];
+    let [(packed, _, sum)] = &frames(text, 3000)[..] else {
+        panic!("one frame");
+    };
+    assert!(packed.len() < 2000, "is not compressed");
+    let mut errors = 0;
+    for at in 0..packed.len() {
+        for flip in [0x01, 0x10, 0x80, 0xff] {
+            let mut packed = packed.clone();
+            packed[at] ^= flip;
+            if let Ok(read) = read_with(packed.clone(), text.len() as u32, Some(*sum)) {
+                assert!(read == text, "other text with byte {at} changed");
+            }
+            match read(packed, text.len() as u32) {
+                Ok(read) => assert_eq!(read.len(), text.len()),
+                Err(_) => errors += 1,
+            }
+        }
+    }
+    assert!(errors > 0);
+}
+
+#[test]
+fn a_part_with_an_endless_line_is_refused() {
+    let index = |max| SessionIndex::of_part(Path::new("s.jsonl"), &b"{}\n{\"a\":1}\n{"[..], max);
+    assert!(index(8).is_ok());
+    assert!(index(7).is_err());
 }
 
 #[cfg(unix)]
@@ -425,8 +774,16 @@ fn a_part_that_was_unreadable_for_a_moment_comes_back() {
 #[test]
 fn links_out_of_the_archive_folder_are_refused() {
     let read = |session: &Fixture| walk(session, &turns(50));
-    for linked in ["archive/part-0002.jsonl", "archive", ""] {
+    for linked in [
+        "archive/part-0002.jsonl",
+        "archive/part-0002.jsonl.zst",
+        "archive",
+        "",
+    ] {
         let session = archived_twice("archive-linked").session;
+        if linked.ends_with(".zst") {
+            compress(&session.path, 2, 500);
+        }
         let own = session.path.with_extension("");
         let path = if linked.is_empty() {
             own.clone()
@@ -459,10 +816,13 @@ fn a_guest_sees_the_same_of_archived_history_as_of_one_file() {
         session.user("prompt four");
         (session, kept)
     };
-    for clear in [false, true] {
+    for (clear, compressed) in [(false, false), (true, false), (false, true), (true, true)] {
         let (whole, _) = build("archive-guest-whole", clear);
         let (archived, kept) = build("archive-guest", clear);
         archive_before(&archived, 1, &kept, &[], &[]);
+        if compressed {
+            compress(&archived.path, 1, 300);
+        }
         let at = |n| whole.ms(n);
         let shift = u32::from(clear);
         let prompts = vec![
@@ -715,6 +1075,19 @@ fn agent_files_keeps_archived_files_pages_and_caches_unchanged_history() {
     assert_eq!(p2.files.len(), 1);
     assert_eq!(p2.files[0].path, early_png.to_string_lossy());
     assert!(p2.before.is_none());
+
+    // The same files once the part is compressed.
+    compress(&session.path, 1, 100);
+    let compressed = crate::agent_transcript::agent_files::list_files_for_omp(
+        &session.path,
+        None,
+        &[],
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(compressed.files, after_archive.files);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
