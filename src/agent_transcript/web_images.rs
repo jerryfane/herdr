@@ -1117,6 +1117,7 @@ mod tests {
             server.fetcher.timeout = TIMEOUT;
             assert!(server.fetcher.fetch(&address, false).is_ok());
         }
+
         #[test]
         fn a_few_run_at_once_and_the_same_address_only_once() {
             let running = Arc::new(AtomicUsize::new(0));
