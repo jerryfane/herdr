@@ -97,41 +97,50 @@ impl HeadlessServer {
         }
     }
 
-    /// [`Self::sync_pane_sizes`] once a pane the clients left is no longer held. Nothing
-    /// else may happen on the server at that moment.
-    pub(super) fn sync_sizes_of_panes_left_by_clients(&mut self, now: Instant) {
-        if self
-            .app
-            .state
-            .shown_panes
-            .values()
-            .any(|pane| hold_is_over(pane, now))
+    /// [`Self::sync_pane_sizes`] once a pane the clients left is no longer held, or once
+    /// the external client that owned a shown pane's size let go of it. Nothing else may
+    /// happen on the server at that moment. Returns whether a shown pane was due, so that
+    /// its clients need a new frame.
+    pub(super) fn sync_sizes_of_panes_left_by_clients(&mut self, now: Instant) -> bool {
+        let shown_pane_due = self.shown_pane_can_take_due_layout();
+        if shown_pane_due
+            || self
+                .app
+                .state
+                .shown_panes
+                .values()
+                .any(|pane| hold_is_over(pane, now))
         {
             self.sync_pane_sizes(now);
         }
+        shown_pane_due
+    }
+
+    /// Whether the layout of a pane clients show is due and no external client owns the
+    /// pane's size. Looks up only panes whose layout is due.
+    fn shown_pane_can_take_due_layout(&self) -> bool {
+        let state = &self.app.state;
+        state.shown_panes.iter().any(|(&pane_id, shown)| {
+            shown.layout_due
+                && shown.left_at.is_none()
+                && self.app.find_pane(pane_id).is_some_and(|(_, pane)| {
+                    !state.pty_geometry_externally_owned(&pane.attached_terminal_id)
+                })
+        })
     }
 
     /// Most ways into a tab already lay it out for its client. Some do not: coming back
-    /// to a tab the client still controls, or following a pane that moved.
+    /// to a tab the client still controls, following a pane that moved, or getting a
+    /// pane's size back from an external client.
     fn lay_out_panes_that_came_into_view(&mut self) {
-        if !self
-            .app
-            .state
-            .shown_panes
-            .values()
-            .any(|pane| pane.layout_due)
-        {
+        if !self.shown_pane_can_take_due_layout() {
             return;
         }
-        let mut viewers = self
-            .clients
-            .iter()
-            .filter(|(_, client)| client.is_active_shell_client() && client.writer.is_some())
-            .map(|(&client_id, _)| client_id)
-            .collect::<Vec<_>>();
-        viewers.sort_unstable();
-        for client_id in viewers {
-            let Some(target) = self.shell_target_for_client(client_id) else {
+        for (tab_id, viewers) in self.viewed_shell_tabs() {
+            let Some(target) = viewers
+                .first()
+                .and_then(|&viewer| self.shell_target_for_client(viewer))
+            else {
                 continue;
             };
             let layout_due =
@@ -143,29 +152,10 @@ impl HeadlessServer {
             if !layout_due {
                 continue;
             }
-            if let Some(controller) = self.viewing_tab_controller(client_id, target) {
+            if let Some(controller) = self.viewing_tab_controller(tab_id, &viewers) {
                 self.resize_shell_tab_geometry_to_target(controller, target);
             }
         }
-    }
-
-    /// The client whose size the tab has: the one that controls it, or `viewer` if that
-    /// one shows something else by now. The same rule as
-    /// [`Self::reapply_controlled_shell_tab_geometry`], so that two clients on one tab
-    /// never take turns.
-    fn viewing_tab_controller(&mut self, viewer: u64, target: TabSurfaceTarget) -> Option<u64> {
-        let tab_id = self.shell_tab_id_for_client(viewer)?;
-        if let Some(&controller) = self.tab_geometry_controllers.get(&tab_id) {
-            let still_views =
-                self.clients.get(&controller).is_some_and(|client| {
-                    client.is_active_shell_client() && client.writer.is_some()
-                }) && self.shell_target_for_client(controller) == Some(target);
-            if still_views {
-                return Some(controller);
-            }
-        }
-        self.tab_geometry_controllers.insert(tab_id, viewer);
-        Some(viewer)
     }
 
     fn tab_at(&self, target: TabSurfaceTarget) -> Option<&crate::workspace::Tab> {

@@ -599,7 +599,12 @@ impl HeadlessServer {
             self.app.run_hibernate_sweep(now);
             self.app.progress_hibernation_wakes(now);
             self.deliver_held_wake_input();
-            self.sync_sizes_of_panes_left_by_clients(now);
+            if self.sync_sizes_of_panes_left_by_clients(now) {
+                needs_render = true;
+                needs_full_render = true;
+                needs_graphics_render = false;
+                crate::render_prof::event("full_render_cause.pane_size_released");
+            }
 
             self.poll_pending_alt_screen_reads(now);
             if self.process_deferred_alt_screen_reads() {
@@ -2091,6 +2096,7 @@ impl HeadlessServer {
             .state
             .direct_attach_resize_locks
             .insert(real_terminal_id.clone());
+        self.app.state.mark_layout_due(&real_terminal_id);
         let _ =
             self.app
                 .start_pending_agent_resume_for_terminal(&real_terminal_id, rows, cols, true);

@@ -64,6 +64,8 @@ headless_rows = 50
 
 With one attached client, all tabs follow its size. With multiple clients, each viewed tab follows the client that most recently focused, selected, or interacted with it. When all but one client detach, all tabs immediately return to the remaining client's size. When no clients remain, existing pane PTYs retain their last size and new headless layout uses the configured fallback.
 
+An agent that no client shows gets a terminal of at least 80×24 if Herdr reads its state from the screen, even when its place in the layout is smaller. When a client shows the agent, its terminal gets the size of its place in the layout again.
+
 ## Terminal defaults
 
 Set the executable Herdr uses for newly created interactive panes:

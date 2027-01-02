@@ -895,7 +895,8 @@ pub(crate) const PTY_SHRINK_DEBOUNCE: std::time::Duration = std::time::Duration:
 pub(crate) struct ShownPane {
     /// When the last client that showed it left. `None` while one shows it.
     pub(crate) left_at: Option<std::time::Instant>,
-    /// Its tab has not been laid out for a client since the pane came into view.
+    /// Its tab has not been laid out for a client since the pane came into view, or
+    /// since an external client set its terminal's size.
     pub(crate) layout_due: bool,
 }
 
@@ -1194,6 +1195,21 @@ impl AppState {
                 .is_some_and(|ask| !ask.leases.is_empty())
     }
 
+    /// Notes that an external client starts to own a terminal's size, or sets it once.
+    /// A pane that clients show gets its layout's size back as soon as nobody owns the
+    /// size any more. Noted at the start, so that no way to let go can be missed.
+    pub(crate) fn mark_layout_due(&mut self, terminal_id: &crate::terminal::TerminalId) {
+        if self.shown_panes.is_empty() {
+            return;
+        }
+        let Some((_, pane_id)) = self.pane_location_for_terminal(terminal_id) else {
+            return;
+        };
+        if let Some(pane) = self.shown_panes.get_mut(&pane_id) {
+            pane.layout_due = true;
+        }
+    }
+
     /// Insert one internal Ask viewport lease for a terminal, recording
     /// `restore_geometry` when this is the first active Ask lease on `terminal_id`.
     pub(crate) fn insert_pty_ask_lease(
@@ -1211,6 +1227,7 @@ impl AppState {
             })
             .leases
             .insert(lease_id, lease);
+        self.mark_layout_due(terminal_id);
     }
 
     /// Remove one internal Ask viewport lease by server-owned `lease_id`,
@@ -1275,6 +1292,7 @@ impl AppState {
             .entry(terminal_id.clone())
             .or_default()
             .insert(viewer, lease);
+        self.mark_layout_due(terminal_id);
     }
 
     /// Remove one viewer's lease for a terminal, pruning the terminal's now-empty

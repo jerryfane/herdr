@@ -632,10 +632,8 @@ impl HeadlessServer {
         self.apply_shell_tab_geometry(client_id, start_pending_agent_resumes)
     }
 
-    pub(super) fn reapply_controlled_shell_tab_geometry(
-        &mut self,
-        start_pending_agent_resumes: bool,
-    ) -> bool {
+    /// The tabs that active shell clients view, each with its viewers in ascending order.
+    pub(super) fn viewed_shell_tabs(&self) -> HashMap<String, Vec<u64>> {
         let mut viewed_tabs = HashMap::<String, Vec<u64>>::new();
         for (&client_id, client) in &self.clients {
             if !client.is_active_shell_client() || client.writer.is_none() {
@@ -649,14 +647,32 @@ impl HeadlessServer {
         for viewers in viewed_tabs.values_mut() {
             viewers.sort_unstable();
         }
-        for (tab_id, viewers) in viewed_tabs {
-            let controller_is_viewing = self
-                .tab_geometry_controllers
-                .get(&tab_id)
-                .is_some_and(|controller| viewers.contains(controller));
-            if !controller_is_viewing {
-                self.tab_geometry_controllers.insert(tab_id, viewers[0]);
+        viewed_tabs
+    }
+
+    /// The client whose size the tab has: the one that controls it, or the first of its
+    /// viewers, which then takes over, if that one does not view the tab.
+    pub(super) fn viewing_tab_controller(
+        &mut self,
+        tab_id: String,
+        viewers: &[u64],
+    ) -> Option<u64> {
+        if let Some(&controller) = self.tab_geometry_controllers.get(&tab_id) {
+            if viewers.contains(&controller) {
+                return Some(controller);
             }
+        }
+        let &viewer = viewers.first()?;
+        self.tab_geometry_controllers.insert(tab_id, viewer);
+        Some(viewer)
+    }
+
+    pub(super) fn reapply_controlled_shell_tab_geometry(
+        &mut self,
+        start_pending_agent_resumes: bool,
+    ) -> bool {
+        for (tab_id, viewers) in self.viewed_shell_tabs() {
+            self.viewing_tab_controller(tab_id, &viewers);
         }
 
         if self.resize_tabs_for_only_shell_client(start_pending_agent_resumes) {
