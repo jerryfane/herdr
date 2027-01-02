@@ -2,7 +2,7 @@
 // managed by herdr; reinstalling or updating the integration overwrites this file.
 // add custom hooks/plugins beside this file instead of editing it.
 // HERDR_INTEGRATION_ID=omp
-// HERDR_INTEGRATION_VERSION=25
+// HERDR_INTEGRATION_VERSION=26
 // @ts-nocheck
 
 import net from "node:net";
@@ -157,6 +157,22 @@ function sendRequest(request: unknown, status = false): Promise<void> {
   outbox.push({ request, replaceable: false, status, settle: resolve });
   void drainOutbox();
   return promise;
+}
+
+/**
+ * The first place behind the summary of a shortened conversation: omp sends it
+ * together with the answer right behind it, and a tool call needs its results
+ * next. 0 without a summary.
+ */
+function afterSummary(messages: { role?: string }[]): number {
+  let at = messages.findLastIndex((message) => message?.role === "compactionSummary") + 1;
+  if (at > 0 && messages[at]?.role === "assistant") {
+    at += 1;
+    while (messages[at]?.role === "toolResult") {
+      at += 1;
+    }
+  }
+  return at;
 }
 
 type AgentState = "working" | "blocked" | "idle";
@@ -972,8 +988,9 @@ export default function (pi) {
   // agent, raises no `before_agent_start` and runs on omp's plain system
   // prompt. `context` is raised before every model request; what it returns is
   // sent and not saved. The text goes in front, where it stays in one place
-  // while the turn grows. omp copies the conversation for this handler, so it
-  // is there only with a hint to give.
+  // while the turn grows, but behind the summary of a shortened conversation:
+  // Anthropic refuses every request that has its summary not first. omp copies
+  // the conversation for this handler, so it is there only with a hint to give.
   if (replyHintEnabled() || agentMessagesHintEnabled()) {
     const timestamp = Date.now();
     pi.on("context", (event, ctx) => {
@@ -990,7 +1007,9 @@ export default function (pi) {
           attribution: "agent",
           timestamp,
         };
-        return { messages: [note, ...event.messages] };
+        const messages = [...event.messages];
+        messages.splice(afterSummary(messages), 0, note);
+        return { messages };
       }
     });
   }

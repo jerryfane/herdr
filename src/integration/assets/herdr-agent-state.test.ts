@@ -1392,6 +1392,21 @@ test("OMP gets the hints in front of a turn that started without before_agent_st
   // Every request of the turn starts with the same text.
   expect(request()?.messages[0]).toEqual(sent?.[0]);
 
+  // Anthropic refuses a request whose summary is not first; omp sends it
+  // together with the answer and the tool results behind it.
+  const summary = { role: "compactionSummary", summary: "Earlier" };
+  const answer = { role: "assistant", content: [] };
+  const result = { role: "toolResult", content: [] };
+  for (const kept of [[summary], [summary, answer], [summary, answer, result, result]]) {
+    for (const later of [[mail], [mail, answer, result]]) {
+      const shortened = handlers.get("context")?.(
+        { type: "context", messages: [...kept, ...later] },
+        ctx,
+      ) as { messages: unknown[] };
+      expect(shortened.messages).toEqual([...kept, sent?.[0], ...later]);
+    }
+  }
+
   // A turn of the user has them in its system prompt.
   inUse = ["base", reply, messages];
   expect(request()).toBeUndefined();
