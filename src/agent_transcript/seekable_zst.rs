@@ -15,8 +15,8 @@ const MAX_FRAME_TEXT: u32 = 4 * 1024 * 1024;
 /// The most bytes such a frame takes up: a little more than its text when that
 /// does not compress.
 const MAX_FRAME_PACKED: u32 = MAX_FRAME_TEXT + 64 * 1024;
-/// The furthest back a frame may refer, which is what the zstd format asks
-/// every decoder to support.
+/// The furthest back a frame may refer: what the zstd format recommends that
+/// decoders support and encoders stay within.
 const MAX_WINDOW: u64 = 8 * 1024 * 1024;
 /// Keeps the seek table below 1 MiB; enough for [`MAX_TEXT`] in frames of 64 KiB.
 const MAX_FRAMES: u32 = 64 * 1024;
@@ -160,13 +160,18 @@ impl SeekableFile {
         self.file.seek(SeekFrom::Start(start.packed))?;
         self.file.read_exact(&mut self.packed)?;
         self.text.resize((end.text - start.text) as usize, 0);
-        // A new decoder each time: a used one keeps its window allocated.
-        let mut decoder = FrameDecoder::new();
-        decoder.set_max_window_size(MAX_WINDOW);
-        // Stops as soon as there is more than `text` takes.
-        let unpacked = decoder
-            .decode_all(&self.packed, &mut self.text)
-            .map_err(|error| damaged(format_args!("frame {frame}: {error}")))?;
+        let (packed, text) = (&self.packed, &mut self.text);
+        // The decoder has assertions; one that fails must not end the thread
+        // that watches the files of every agent.
+        let unpacked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // A new decoder each time: a used one keeps its window allocated.
+            let mut decoder = FrameDecoder::new();
+            decoder.set_max_window_size(MAX_WINDOW);
+            // Stops as soon as there is more than `text` takes.
+            decoder.decode_all(packed, text)
+        }))
+        .map_err(|_| damaged(format_args!("frame {frame}: the decoder gave up")))?
+        .map_err(|error| damaged(format_args!("frame {frame}: {error}")))?;
         if unpacked != self.text.len() {
             return Err(damaged(format_args!("frame {frame} is too short")));
         }
