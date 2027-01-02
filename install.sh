@@ -580,10 +580,10 @@ say "Downloading $TAG for $TARGET"
 curl -q --proto '=https' --tlsv1.2 -fsSL --retry 3 --connect-timeout 10 --max-time 180 \
     --max-filesize 104857600 \
     "$URL" -o "$DOWNLOADED_BINARY" || die "could not download $ASSET_NAME; the installed binary was not changed."
-[ -s "$DOWNLOADED_BINARY" ] && [ ! -L "$DOWNLOADED_BINARY" ] || die "the downloaded Herdr binary is empty or unsafe."
+[ -s "$DOWNLOADED_BINARY" ] && [ ! -L "$DOWNLOADED_BINARY" ] || die "the downloaded herdrup binary is empty or unsafe."
 
 ACTUAL_SHA256=$(file_sha256 "$DOWNLOADED_BINARY")
-[ "$ACTUAL_SHA256" = "$SHA256" ] || die "downloaded Herdr checksum did not match; the installed binary was not changed."
+[ "$ACTUAL_SHA256" = "$SHA256" ] || die "downloaded herdrup checksum did not match; the installed binary was not changed."
 
 prepare_home_directory "$BIN_DIR_REQUESTED"
 BIN_DIR=$PREPARED_DIR
@@ -595,9 +595,9 @@ destination=$BIN_DIR/herdr
 # A failed copy or chmod leaves an existing binary untouched; a successful mv
 # atomically replaces it.
 TEMP_BINARY=$(mktemp "$BIN_DIR/.herdr-install.XXXXXX") || die "could not create an installation staging file in $BIN_DIR."
-cp "$DOWNLOADED_BINARY" "$TEMP_BINARY" || die "could not stage the new Herdr binary; the installed binary was not changed."
-chmod 0755 "$TEMP_BINARY" || die "could not make the staged Herdr binary executable; the installed binary was not changed."
-mv -f "$TEMP_BINARY" "$destination" || die "could not activate the new Herdr binary; the installed binary was not changed."
+cp "$DOWNLOADED_BINARY" "$TEMP_BINARY" || die "could not stage the new herdrup binary; the installed binary was not changed."
+chmod 0755 "$TEMP_BINARY" || die "could not make the staged herdrup binary executable; the installed binary was not changed."
+mv -f "$TEMP_BINARY" "$destination" || die "could not activate the new herdrup binary; the installed binary was not changed."
 TEMP_BINARY=
 say "Installed $destination from $TAG"
 
