@@ -211,9 +211,10 @@ fn set_lease_of(server: &mut HeadlessServer, viewer: &str, pane_id: PaneId, lock
     );
 }
 
-/// The server loop's next pass, while nothing asks for a render.
-fn idle_pass(server: &mut HeadlessServer) {
-    server.sync_sizes_of_panes_left_by_clients(Instant::now());
+/// The server loop's next pass, while nothing asks for a render. Returns whether it
+/// makes the loop send the clients a new frame.
+fn idle_pass(server: &mut HeadlessServer) -> bool {
+    server.sync_sizes_of_panes_left_by_clients(Instant::now())
 }
 
 /// A pane and the rows and columns of its place.
@@ -405,8 +406,9 @@ async fn a_shown_pane_gets_its_place_back_when_the_client_with_the_lease_is_gone
             &mut server,
             api::schema::Method::PaneStreamClose(stream.clone()),
         );
-        idle_pass(&mut server);
+        assert!(idle_pass(&mut server), "the clients need a new frame");
         assert_eq!(size(&server, pane_id), place, "its stream closed");
+        assert!(!idle_pass(&mut server), "one new frame is enough");
 
         #[cfg(unix)]
         {
@@ -420,7 +422,7 @@ async fn a_shown_pane_gets_its_place_back_when_the_client_with_the_lease_is_gone
                     lease_token: None,
                 }),
             );
-            idle_pass(&mut server);
+            assert!(idle_pass(&mut server), "the clients need a new frame");
             assert_eq!(size(&server, pane_id), place, "a gate dropped its lease");
         }
 
@@ -439,7 +441,7 @@ async fn a_shown_pane_gets_its_place_back_when_the_client_with_the_lease_is_gone
             }),
         );
         request(&mut server, api::schema::Method::PaneStreamClose(stream));
-        idle_pass(&mut server);
+        assert!(!idle_pass(&mut server), "no size changed");
         assert_ne!(size(&server, pane_id), place, "the answer still owns it");
         request(
             &mut server,
@@ -448,7 +450,7 @@ async fn a_shown_pane_gets_its_place_back_when_the_client_with_the_lease_is_gone
                 lease_id: 1,
             }),
         );
-        idle_pass(&mut server);
+        assert!(idle_pass(&mut server), "the clients need a new frame");
         assert_eq!(size(&server, pane_id), place, "the answer is done");
     }
     shutdown_test_runtimes(&mut server);
@@ -465,7 +467,7 @@ async fn a_shown_pane_keeps_the_size_of_an_owner_that_remains() {
         set_lease_of(&mut server, "phone", pane_id, true);
         set_lease_of(&mut server, "tablet", pane_id, true);
         set_lease_of(&mut server, "phone", pane_id, false);
-        idle_pass(&mut server);
+        assert!(!idle_pass(&mut server), "the tablet still owns the size");
         server.render_and_stream();
         assert_eq!(size(&server, pane_id), (8, 50), "the tablet's lease");
 
@@ -475,7 +477,7 @@ async fn a_shown_pane_keeps_the_size_of_an_owner_that_remains() {
             .direct_attach_resize_locks
             .insert(terminal_id.clone());
         set_lease_of(&mut server, "tablet", pane_id, false);
-        idle_pass(&mut server);
+        assert!(!idle_pass(&mut server), "the attached client owns the size");
         server.render_and_stream();
         assert_eq!(
             size(&server, pane_id),
@@ -488,7 +490,7 @@ async fn a_shown_pane_keeps_the_size_of_an_owner_that_remains() {
             .state
             .direct_attach_resize_locks
             .remove(&terminal_id);
-        idle_pass(&mut server);
+        assert!(idle_pass(&mut server), "the clients need a new frame");
         assert_eq!(size(&server, pane_id), place);
     }
     shutdown_test_runtimes(&mut server);
