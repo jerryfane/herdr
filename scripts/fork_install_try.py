@@ -152,6 +152,7 @@ def install(home: Home) -> None:
 def own_omp(home: Home, version: str) -> None:
     line = f"curl -fsSL {OMP_INSTALLER_URL} | sh -s -- --binary --ref {version}"
     home.must("installing omp", "/bin/sh", "-c", line, seconds=900, PI_INSTALL_DIR=str(home.bin))
+    (home.path / ".omp" / "agent" / "extensions").mkdir(parents=True)
 
 
 def update(home: Home, tag: str) -> None:
