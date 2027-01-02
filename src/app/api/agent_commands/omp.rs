@@ -6,12 +6,14 @@ use std::ffi::{OsStr, OsString};
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{mpsc, Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use super::catalog::{Catalog, OmpCommands, OmpModels};
+use super::{omp_not_seen, Refusal, UNAVAILABLE};
 
 const ASK_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long omp may take to leave once it has answered.
@@ -25,14 +27,19 @@ const MAX_KEPT: usize = 32;
 
 /// An omp to start: what an agent runs, where, and with which environment.
 pub(super) struct Omp {
+    pid: u32,
     key: Key,
+    /// The script, when the program only runs one.
+    script: Option<PathBuf>,
     env: Vec<(OsString, OsString)>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
 struct Key {
     program: PathBuf,
-    modified: Option<SystemTime>,
+    /// When the file last changed, by the clock: installers may give another
+    /// version the same modification time.
+    changed: Option<(i64, i64)>,
     args: Vec<OsString>,
     /// Hash of the environment: it holds the home, the account and the keys.
     env: u64,
@@ -52,12 +59,14 @@ impl Omp {
         let code = script.map(|script| folder.join(script));
         let env = agent_env(&start.environ);
         Some(Self {
+            pid,
             key: Key {
-                modified: std::fs::metadata(code.as_deref().unwrap_or(&start.program))
-                    .and_then(|file| file.modified())
+                changed: std::fs::metadata(code.as_deref().unwrap_or(&start.program))
+                    .map(|file| (file.ctime(), file.ctime_nsec()))
                     .ok(),
                 program: start.program,
                 args: code
+                    .clone()
                     .map(PathBuf::into_os_string)
                     .into_iter()
                     .chain(args)
@@ -65,12 +74,27 @@ impl Omp {
                 env: env_hash(&env),
                 folder,
             },
+            script: code,
             env,
         })
     }
 
+    /// Refuses when the agent's omp may be older than the file it was started
+    /// from: what the file answers then says nothing about the agent.
+    pub(super) fn runs_what_is_on_disk(&self) -> Result<(), Refusal> {
+        let program = &self.key.program;
+        match crate::platform::runs_unchanged_file(self.pid, program, self.script.as_deref()) {
+            Some(true) => Ok(()),
+            Some(false) => Err(Refusal::for_good(
+                UNAVAILABLE,
+                "the agent's omp may be another version than the one on disk",
+            )),
+            None => Err(omp_not_seen()),
+        }
+    }
+
     /// Its commands and models, at most `max_age` old.
-    pub(super) fn catalog(&self, max_age: MaxAge) -> Result<Arc<Catalog>, String> {
+    pub(super) fn catalog(&self, max_age: MaxAge) -> Result<Arc<Catalog>, Refusal> {
         static KEPT: Mutex<Vec<(Key, Arc<Slot>)>> = Mutex::new(Vec::new());
         let slot = {
             let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
@@ -91,17 +115,21 @@ impl Omp {
 
     /// Signed in nowhere, omp ends at once in this mode, unless a model is
     /// named; then it lists its commands and no models.
-    fn ask(&self) -> Result<Catalog, String> {
+    fn ask(&self) -> Result<Catalog, Refusal> {
         for model in [&[] as &[&str], &["--model", "openai/gpt-5"]] {
             if let Some(catalog) = self.ask_with(model)? {
                 return Ok(catalog);
             }
         }
-        Err("the agent's omp ended without an answer".to_owned())
+        // Not asked again: every time would start an omp that only ends.
+        Err(Refusal::for_good(
+            UNAVAILABLE,
+            "the agent's omp ended without an answer",
+        ))
     }
 
     /// `None` when omp ended without an answer.
-    fn ask_with(&self, model: &[&str]) -> Result<Option<Catalog>, String> {
+    fn ask_with(&self, model: &[&str]) -> Result<Option<Catalog>, Refusal> {
         let mut command = crate::noninteractive_process::command(&self.key.program);
         command
             .args(&self.key.args)
@@ -114,14 +142,20 @@ impl Omp {
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         crate::platform::configure_status_command(&mut command);
-        let mut child = command
-            .spawn()
-            .map_err(|err| format!("could not start the agent's omp: {err}"))?;
+        let mut child = command.spawn().map_err(|err| {
+            Refusal::for_now(
+                UNAVAILABLE,
+                format!("could not start the agent's omp: {err}"),
+            )
+        })?;
         // Ends omp and what it started, on every way out.
         let group = crate::platform::StatusCommandGuard::from_std(&child);
         let answer = match (child.stdin.take(), child.stdout.take()) {
             (Some(stdin), Some(stdout)) => talk(&mut child, stdin, stdout),
-            _ => Err("could not talk to the agent's omp".to_owned()),
+            _ => Err(Refusal::for_now(
+                UNAVAILABLE,
+                "could not talk to the agent's omp",
+            )),
         };
         match group {
             Ok(mut group) => group.terminate(),
@@ -149,15 +183,15 @@ struct Slot(Mutex<Option<Kept>>);
 
 struct Kept {
     at: Instant,
-    answer: Result<Arc<Catalog>, String>,
+    answer: Result<Arc<Catalog>, Refusal>,
 }
 
 impl Slot {
     fn get(
         &self,
         max_age: MaxAge,
-        ask: impl FnOnce() -> Result<Catalog, String>,
-    ) -> Result<Arc<Catalog>, String> {
+        ask: impl FnOnce() -> Result<Catalog, Refusal>,
+    ) -> Result<Arc<Catalog>, Refusal> {
         let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(kept) = kept.as_ref() {
             let usable = kept
@@ -188,7 +222,7 @@ fn talk(
     child: &mut std::process::Child,
     mut stdin: std::process::ChildStdin,
     stdout: std::process::ChildStdout,
-) -> Result<Option<Catalog>, String> {
+) -> Result<Option<Catalog>, Refusal> {
     let deadline = Instant::now() + ASK_TIMEOUT;
     let (answers, answered) = mpsc::channel();
     crate::thread_spawn::spawn_named("herdr-omp-answers", move || {
@@ -203,7 +237,12 @@ fn talk(
             }
         }
     })
-    .map_err(|err| format!("could not listen to the agent's omp: {err}"))?;
+    .map_err(|err| {
+        Refusal::for_now(
+            UNAVAILABLE,
+            format!("could not listen to the agent's omp: {err}"),
+        )
+    })?;
     // Version 2 sends an answer over 1 MiB in pieces, where version 1 refuses
     // it: some hundred models are more. An omp before 17.0.9 does not know the
     // request and says so, without its id, and goes on.
@@ -220,19 +259,25 @@ fn talk(
             Ok(answer) => answer,
             Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(None),
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                return Err("the agent's omp did not say what it has".to_owned());
+                return Err(Refusal::for_now(
+                    UNAVAILABLE,
+                    "the agent's omp did not say what it has",
+                ));
             }
         };
         if answer.command.as_deref() == Some("negotiate_protocol") {
             continue;
         }
         let data = answer.data.filter(|_| answer.success).ok_or_else(|| {
-            format!(
-                "the agent's omp refused: {}",
-                answer.error.as_deref().unwrap_or("no reason given")
-            )
+            let reason = answer.error.as_deref().unwrap_or("no reason given");
+            Refusal::for_good(UNAVAILABLE, format!("the agent's omp refused: {reason}"))
         })?;
-        let unreadable = |err| format!("the agent's omp gave an unknown answer: {err}");
+        let unreadable = |err| {
+            Refusal::for_good(
+                UNAVAILABLE,
+                format!("the agent's omp gave an unknown answer: {err}"),
+            )
+        };
         match answer.id.as_deref() {
             Some("commands") => {
                 commands = Some(serde_json::from_value::<OmpCommands>(data).map_err(unreadable)?);

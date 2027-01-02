@@ -1250,6 +1250,35 @@ pub(crate) fn process_start(_pid: u32) -> Option<ProcessStart> {
     None
 }
 
+/// Whether process `pid` runs the version that is on disk, of `program` or of
+/// the `script` that program was started with. `Some(false)` also when that is
+/// not certain; `None` when the process is not seen.
+#[cfg(unix)]
+pub(crate) fn runs_unchanged_file(
+    pid: u32,
+    program: &std::path::Path,
+    script: Option<&std::path::Path>,
+) -> Option<bool> {
+    match script {
+        // No system says which script a program has read, only when it started.
+        Some(script) => Some(unix_common::package_file_unchanged(
+            script,
+            process_start_time(pid)?,
+        )),
+        None => runs_unchanged_program(pid, program),
+    }
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn process_start_time(_pid: u32) -> Option<std::time::SystemTime> {
+    None
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn runs_unchanged_program(_pid: u32, _program: &std::path::Path) -> Option<bool> {
+    None
+}
+
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn process_agent_hint(_pid: u32) -> Option<crate::detect::Agent> {
     None
@@ -1372,6 +1401,51 @@ fn child_exit_classification_only_checkpoints_interruptions() {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_process_starts_when_the_clock_says() {
+        let before = std::time::SystemTime::now();
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let after = std::time::SystemTime::now();
+        let started = process_start_time(child.id());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let (started, tick) = (started.unwrap(), std::time::Duration::from_millis(50));
+        assert!(started > before - tick && started < after + tick);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_program_replaced_while_it_runs_is_not_the_one_on_disk() {
+        let dir = std::env::temp_dir().join(format!("herdr-running-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (program, next) = (dir.join("omp"), dir.join("next"));
+        std::fs::copy("/bin/sleep", &program).unwrap();
+        std::fs::copy("/bin/sleep", &next).unwrap();
+        let mut child = std::process::Command::new(&program)
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let same = runs_unchanged_file(pid, &program, None);
+        std::fs::rename(&next, &program).unwrap();
+        let replaced = runs_unchanged_file(pid, &program, None);
+        // What is asked instead is the old file, which still runs.
+        let old = process_start(pid).unwrap().program;
+        let old = runs_unchanged_file(pid, &old, None);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let gone = runs_unchanged_file(pid, &program, None);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(
+            (same, replaced, old, gone),
+            (Some(true), Some(false), Some(true), None)
+        );
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

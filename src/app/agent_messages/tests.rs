@@ -111,8 +111,12 @@ impl Fake {
             waiting.clone(),
         );
         std::thread::spawn(move || worker.run(inbox));
-        orders.send(Order::Manage(manage)).unwrap();
-        orders.send(Order::Enabled(true)).unwrap();
+        orders
+            .send(Order::Configure {
+                enabled: true,
+                manage,
+            })
+            .unwrap();
         Running {
             orders,
             statuses,
@@ -137,6 +141,15 @@ struct Running {
 }
 
 impl Running {
+    fn turn_off(&self) {
+        self.orders
+            .send(Order::Configure {
+                enabled: false,
+                manage: true,
+            })
+            .unwrap();
+    }
+
     fn list(&self, name: &str) {
         self.list_kind(name, "claude");
     }
@@ -235,7 +248,7 @@ fn turned_off_gitmoot_is_left_alone() {
     let running = fake.worker(quick());
     running.wait_for(AgentMessagesState::On);
 
-    running.orders.send(Order::Enabled(false)).unwrap();
+    running.turn_off();
     running.wait_for(AgentMessagesState::Off);
     let calls = fake.calls("");
     std::thread::sleep(Duration::from_millis(300));
@@ -285,7 +298,7 @@ fn gitmoot_gets_the_agents_and_says_who_has_a_message_waiting() {
     running.list("designer");
     fake.wait_for_calls("answered", 1);
     // The next order is taken only after the answer.
-    running.orders.send(Order::Enabled(false)).unwrap();
+    running.turn_off();
     running.wait_for(AgentMessagesState::Off);
     assert!(running.waiting.has("term_a"));
     assert!(!running.waiting.has("term_b"));
@@ -321,7 +334,7 @@ fn of_the_lists_that_come_during_a_call_only_the_newest_is_sent() {
     // Returns once the first call reads it, so that call goes on only now.
     std::fs::write(&gate, "go\n").unwrap();
     fake.wait_for_calls("answered", 2);
-    running.orders.send(Order::Enabled(false)).unwrap();
+    running.turn_off();
     running.wait_for(AgentMessagesState::Off);
 
     assert_eq!(fake.calls("mailbox sync"), 2);
@@ -463,6 +476,21 @@ fn a_gitmoot_someone_else_looks_after_is_used_but_never_changed() {
     assert_eq!(fake.calls("plugin"), 0);
 }
 
+#[test]
+fn a_list_with_an_omp_makes_no_extra_look_at_a_gitmoot_someone_else_looks_after() {
+    let fake = Fake::installed("unmanaged-lists");
+    fake.set("daemon");
+    let running = fake.worker_that(false, patient());
+    running.wait_for(AgentMessagesState::On);
+    for count in 1..=3 {
+        running.list_kind(&format!("builder{count}"), "omp");
+        fake.wait_for_calls("answered", count);
+    }
+    running.turn_off();
+    running.wait_for(AgentMessagesState::Off);
+    assert_eq!(fake.calls("daemon status"), 1);
+}
+
 struct EnvRestore(Vec<(&'static str, Option<std::ffi::OsString>)>);
 
 impl EnvRestore {
@@ -498,7 +526,7 @@ fn omp_add_on_uses_herdr_omp_config_dir() {
 
     let running = fake.worker(quick());
     fake.wait_for_calls("plugin install omp", 1);
-    running.orders.send(Order::Enabled(false)).unwrap();
+    running.turn_off();
     running.wait_for(AgentMessagesState::Off);
 
     let recorded = std::fs::read_to_string(fake.0.join("omp-dirs")).unwrap();
