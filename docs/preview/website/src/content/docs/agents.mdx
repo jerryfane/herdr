@@ -135,6 +135,31 @@ herdr agent rename reviewer --clear
 
 Targets accept a unique live agent name or the pane ID that currently hosts the agent. Terminal IDs and bare agent-kind labels are not accepted.
 
+## Messages between agents
+
+On Linux and macOS, agents on the same computer can write to each other right after the install. There is nothing to set up and no account is needed. The install brings Gitmoot along, which carries the messages. If you have your own `gitmoot` and it is new enough, Herdr uses that one and never replaces it. Messages between agents are not available on Windows yet.
+
+Ask an agent in plain words, for example "Ask bert which tests fail". The messages appear in the agents' chats.
+
+- A closed or sleeping agent gets its messages when it is back.
+- A renamed agent is reachable under its new name.
+- After 20 messages between two agents without a word from you, they pause and ask you first.
+
+To see whether it works, run:
+
+```bash
+herdr status
+```
+
+Look for the `agent_messages` line (`on`, `starting`, `off`, `gitmoot not found`, `gitmoot too old`, or `failing`). The JSON API `ping` response reports the same state in its `agent_messages` field; see [Socket API](/docs/socket-api/) for the exact values.
+
+To turn it off, add this to your config file and reload with `herdr server reload-config` (or restart Herdr):
+
+```toml
+[agent_messages]
+enabled = false
+```
+
 ## Custom status labels
 
 Integrations report lifecycle state as semantic state only. Add display customization separately with pane metadata tokens.
