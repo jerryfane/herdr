@@ -270,6 +270,13 @@ impl Archive {
             .find_map(|part| Some(ARCHIVED | (part.base + part.index.result_for(tool_call_id)?)))
     }
 
+    /// The `topic-suggestion` record of suggestion `id`.
+    pub(super) fn suggestion(&self, id: &str) -> Option<u32> {
+        self.parts
+            .iter()
+            .find_map(|part| Some(ARCHIVED | (part.base + part.index.suggestion(id)?)))
+    }
+
     /// The state records of suggestion `id`, newest first.
     pub(super) fn suggestion_states<'a>(&'a self, id: &'a str) -> impl Iterator<Item = u32> + 'a {
         self.parts.iter().rev().flat_map(move |part| {

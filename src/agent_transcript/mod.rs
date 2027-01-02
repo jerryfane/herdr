@@ -114,8 +114,9 @@ pub(crate) struct PageRequest {
     /// and topic pages.
     pub(crate) brokered_prompts: Vec<BrokeredPrompt>,
     /// With `after`: the `before` cursor of the oldest page the client holds,
-    /// or `""` when it holds the session from its start. Origin updates
-    /// cover the user entries from there instead of from the cursor's floor.
+    /// or `""` when it holds the session from its start. Origin updates and
+    /// changed topic suggestions cover the entries from there instead of from
+    /// the cursor's floor.
     pub(crate) held_from: Option<String>,
     /// Show the handovers between the agent's Inbox and its topics as
     /// `relay` entries; without it they stay `user`/`note` entries.
@@ -1685,7 +1686,8 @@ impl View<'_> {
     }
 
     /// One page of the conversation. A `before` page that ends where the file
-    /// itself starts, or further back, comes from `archive`; `Reach::Part`
+    /// itself starts, or further back, comes from `archive`, and so does a
+    /// topic suggestion an `after` page sends again from there; `Reach::Part`
     /// asks for a part it lacks.
     fn history_page(
         &self,
@@ -1780,14 +1782,16 @@ impl View<'_> {
         };
         let mut entries = Vec::new();
         if let Some(seen) = changed_since {
-            self.resend_changed(
+            if let Reach::Part(part) = self.resend_changed(
                 seen,
                 floor_at(served_floor),
-                start,
-                end,
-                request.guest,
+                start..end,
+                request,
+                archive,
                 &mut entries,
-            )?;
+            )? {
+                return Ok(Reach::Part(part));
+            }
         }
         // Everything rendered so far precedes the new range: it is re-sent.
         let resent = changed_since.map(|_| {
@@ -2827,46 +2831,104 @@ impl View<'_> {
     /// since: the steps and asks of the newest earlier model message (its
     /// results land after it), the failed end of an attempt omp has retried
     /// (`continued_end`), and the topic suggestions from `floor` on
-    /// whose state the new range (`start..end`) changes. A changed plan needs
+    /// whose state the new `range` changes. A changed plan needs
     /// nothing here: its new todo result is in the range and re-renders the
     /// plan under the turn's id.
     fn resend_changed(
         &self,
         seen: u32,
         floor: usize,
-        start: usize,
-        end: usize,
-        guest: bool,
+        range: std::ops::Range<usize>,
+        request: &PageRequest,
+        archive: Option<&Archive>,
         entries: &mut Vec<TranscriptEntry>,
-    ) -> Result<(), TranscriptError> {
+    ) -> Result<Reach<()>, TranscriptError> {
+        let start = range.start;
         if let Some(position) = (0..start)
             .rev()
             .find(|&position| self.kind(position) == Kind::Assistant)
         {
-            self.render_assistant(position, Some(seen), guest, entries)?;
+            self.render_assistant(position, Some(seen), request.guest, entries)?;
         }
         entries.extend(self.continued_end(start)?);
         let mut resent = HashSet::new();
-        for position in start..end {
+        for position in range {
             if self.kind(position) != Kind::SuggestionState {
                 continue;
             }
             let Some(line) = self.parse::<SuggestionStateLine>(self.branch[position])? else {
                 continue;
             };
+            let id = line.data.id;
+            if resent.contains(&id) {
+                continue;
+            }
             // A suggestion in the new range renders there with its newest
             // state; one before the client's floor comes with an older page.
-            let Some(suggestion) = self.index.suggestion(&line.data.id).filter(|&record| {
-                self.position_of(record)
+            if let Some(suggestion) = self.index.suggestion(&id) {
+                if self
+                    .position_of(suggestion)
                     .is_some_and(|at| (floor..start).contains(&at))
-            }) else {
-                continue;
-            };
-            if resent.insert(suggestion) {
-                entries.extend(self.suggestion_entry(suggestion)?);
+                {
+                    entries.extend(self.suggestion_entry(suggestion)?);
+                }
+            } else {
+                match self.archived_suggestion(&id, request.held_from.as_deref(), archive)? {
+                    Reach::Done(entry) => entries.extend(entry),
+                    Reach::Part(part) => return Ok(Reach::Part(part)),
+                }
             }
+            resent.insert(id);
         }
-        Ok(())
+        Ok(Reach::Done(()))
+    }
+
+    /// The entry of suggestion `id` from the archive, when the client
+    /// scrolled back to it: `held_from` names the oldest entry it holds.
+    fn archived_suggestion(
+        &self,
+        id: &str,
+        held_from: Option<&str>,
+        archive: Option<&Archive>,
+    ) -> Result<Reach<Option<TranscriptEntry>>, TranscriptError> {
+        let (Some(held_from), Some((from, part))) = (held_from, self.archived_from()) else {
+            return Ok(Reach::Done(None));
+        };
+        let oldest = if held_from.is_empty() {
+            None
+        } else {
+            let Ok(Cursor::Before { record, id }) = Cursor::decode(held_from, self.session_id())
+            else {
+                return Ok(Reach::Done(None));
+            };
+            let live = self
+                .current_record(record, &id)
+                .and_then(|record| self.position_of(record))
+                .is_some_and(|at| at >= from);
+            if live {
+                return Ok(Reach::Done(None));
+            }
+            Some(id)
+        };
+        let Some(archive) = archive else {
+            return Ok(Reach::Part(part));
+        };
+        self.with_older(archive, from, |view, next| {
+            let held = oldest
+                .and_then(|id| archive.find(&id).or_else(|| self.index.find(&id)))
+                .and_then(|record| view.position_of(record));
+            let suggestion = archive
+                .suggestion(id)
+                .and_then(|record| Some((record, view.position_of(record)?)));
+            match (suggestion, held, next) {
+                (Some((record, at)), held, _) if held.is_none_or(|held| at >= held) => {
+                    Ok(Reach::Done(view.suggestion_entry(record)?))
+                }
+                // The client holds more than is indexed yet.
+                (None, None, Some(part)) => Ok(Reach::Part(part)),
+                _ => Ok(Reach::Done(None)),
+            }
+        })
     }
 
     /// The `topic-suggestion` record `record` as its entry, in the newest
