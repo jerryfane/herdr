@@ -11,7 +11,7 @@ struct Stack {
     other_tab_id: String,
     /// Its agent's state is read from the screen.
     screen_read: PaneId,
-    /// Its agent reports its state itself.
+    /// Its agent reports its whole state itself.
     reporting: PaneId,
     shell: PaneId,
 }
@@ -43,15 +43,14 @@ fn install_stack(server: &mut HeadlessServer) -> Stack {
         shell,
     };
     terminal_mut(server, reporting).set_hook_authority(
-        "custom:reporter".into(),
-        "reporter".into(),
+        "herdr:pi".into(),
+        "pi".into(),
         AgentState::Working,
         None,
         None,
     );
-    for pane_id in [screen_read, reporting] {
-        terminal_mut(server, pane_id).detected_agent = Some(Agent::Antigravity);
-    }
+    terminal_mut(server, reporting).detected_agent = Some(Agent::Pi);
+    terminal_mut(server, screen_read).detected_agent = Some(Agent::Antigravity);
     stack
 }
 
@@ -98,6 +97,27 @@ async fn an_agent_in_the_active_tab_has_a_normal_terminal_while_no_client_is_con
     for untouched in [stack.reporting, stack.shell] {
         assert!(size(&server, untouched).0 < 24);
     }
+    shutdown_test_runtimes(&mut server);
+}
+
+/// Claude reports that it works; the questions it asks are read from the screen.
+#[tokio::test]
+async fn an_agent_that_reports_only_part_of_its_state_has_a_normal_terminal() {
+    let mut server = test_headless_server();
+    let stack = install_stack(&mut server);
+    let terminal = terminal_mut(&mut server, stack.screen_read);
+    terminal.detected_agent = Some(Agent::Claude);
+    terminal.set_hook_authority(
+        "herdr:claude".into(),
+        "claude".into(),
+        AgentState::Working,
+        None,
+        None,
+    );
+
+    server.render_and_stream();
+
+    assert_eq!(size(&server, stack.screen_read), (24, 80));
     shutdown_test_runtimes(&mut server);
 }
 

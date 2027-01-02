@@ -3409,15 +3409,13 @@ impl TerminalState {
         self.live_full_lifecycle_hook_authority()
     }
 
-    /// Whether the state of the agent in this terminal is read from its screen: an agent
-    /// was detected here and does not report its state itself.
+    /// Whether the state of the agent in this terminal is read from its screen, at least
+    /// in part: of an agent with other hooks than full lifecycle ones, the questions it
+    /// asks still are.
     pub(crate) fn agent_state_read_from_screen(&self) -> bool {
         self.detected_agent.is_some()
             && self.recent_agent_process_exit.is_none()
-            && !self
-                .hook_authority
-                .as_ref()
-                .is_some_and(|authority| self.hook_authority_is_effective(authority))
+            && !self.live_full_lifecycle_hook_authority()
     }
 
     fn visible_blocker_overrides_hook(&self) -> bool {
