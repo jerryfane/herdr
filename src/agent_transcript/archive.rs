@@ -211,6 +211,15 @@ pub(super) struct History {
 /// An entry's original parent, and the part it was archived to.
 type Link<'a> = (u32, Option<&'a str>);
 
+/// The oldest entry in `parts` that `record` is a copy of.
+fn original_in(parts: &[Part], record: &Record) -> Option<u32> {
+    parts.iter().find_map(|part| {
+        let found = part.index.find(&record.id)?;
+        let same = record.is_copy_of(part.index.record(found));
+        same.then_some(ARCHIVED | (part.base + found))
+    })
+}
+
 impl Archive {
     fn new(session: &Path) -> Self {
         Self {
@@ -279,13 +288,9 @@ impl Archive {
         }
         self.copies.clear();
         for (at, part) in self.parts.iter().enumerate().skip(1) {
-            for (id, record) in part.index.ids() {
-                let original = self.parts[..at]
-                    .iter()
-                    .find_map(|older| Some(older.base + older.index.find(id)?));
-                if let Some(original) = original {
-                    self.copies
-                        .insert(ARCHIVED | (part.base + record), ARCHIVED | original);
+            for (number, record) in (part.base..).zip(&part.index.records) {
+                if let Some(original) = original_in(&self.parts[..at], record) {
+                    self.copies.insert(ARCHIVED | number, original);
                 }
             }
         }
@@ -320,11 +325,24 @@ impl Archive {
         part.index.image_replies.binary_search(&record).is_ok()
     }
 
-    /// The oldest entry with `id`: later ones are copies of it.
-    pub(super) fn find(&self, id: &str) -> Option<u32> {
-        self.parts
-            .iter()
-            .find_map(|part| Some(ARCHIVED | (part.base + part.index.find(id)?)))
+    /// The entries with `id`, newest first, a copy as its original. There can
+    /// be different ones: see [`Record::stamp`].
+    pub(super) fn entries<'a>(&'a self, id: &'a str) -> impl Iterator<Item = u32> + 'a {
+        self.parts.iter().rev().filter_map(move |part| {
+            let number = ARCHIVED | (part.base + part.index.find(id)?);
+            Some(self.copies.get(&number).copied().unwrap_or(number))
+        })
+    }
+
+    /// The entry that had `id` in the session file when `home` was archived,
+    /// if it went to a later part.
+    fn find_later(&self, main: &SessionIndex, home: u32, id: &str) -> Option<u32> {
+        let later = self.parts.partition_point(|part| part.number <= home);
+        self.parts[later..].iter().find_map(|part| {
+            let found = part.index.find(id)?;
+            main.kept_at(home, part.index.record(found))
+                .then_some(ARCHIVED | (part.base + found))
+        })
     }
 
     pub(super) fn result_for(&self, tool_call_id: &str) -> Option<u32> {
@@ -356,12 +374,26 @@ impl Archive {
     /// parent was archived.
     pub(super) fn history(&self, main: &SessionIndex, entry: u32) -> History {
         // The entry's true parent is the one its first archiving replaced.
-        let mut links: HashMap<&str, Link<'_>> = HashMap::new();
+        let original = |number: u32| {
+            if number & ARCHIVED != 0 {
+                self.copies.get(&number).copied()
+            } else {
+                original_in(&self.parts, main.record(number))
+            }
+            .unwrap_or(number)
+        };
+        let mut links: HashMap<u32, Link<'_>> = HashMap::new();
         for segment in &main.segments {
             for (id, parent) in &segment.links {
+                let Some(kept) = self
+                    .find_later(main, segment.part, id)
+                    .or_else(|| main.find_kept(segment.part, id))
+                else {
+                    continue;
+                };
                 let link = (segment.part, parent.as_deref());
                 links
-                    .entry(&**id)
+                    .entry(original(kept))
                     .and_modify(|known| {
                         if link.0 < known.0 {
                             *known = link;
@@ -370,13 +402,9 @@ impl Archive {
                     .or_insert(link);
             }
         }
-        let Some(&first) = links.get(&*main.record(entry).id) else {
+        let Some(&first) = links.get(&original(entry)) else {
             return History::default();
         };
-        let links: HashMap<u32, Link<'_>> = links
-            .into_iter()
-            .filter_map(|(id, link)| Some((self.find(id).or_else(|| main.find(id))?, link)))
-            .collect();
 
         let known = main.records.len()
             + self
@@ -415,15 +443,17 @@ impl Archive {
     /// The original parent `link` names: it was archived to the link's part.
     fn linked(
         &self,
-        (part, parent): Link<'_>,
+        (number, parent): Link<'_>,
         main: &SessionIndex,
         next: &mut Option<u32>,
     ) -> Option<u32> {
-        let found = self.find(parent?);
-        if found.is_none() {
-            *next = self.unread(main, move |number| number == part).next();
-        }
-        found
+        let parent = parent?;
+        let Ok(at) = self.parts.binary_search_by_key(&number, |part| part.number) else {
+            *next = self.unread(main, move |unread| unread == number).next();
+            return None;
+        };
+        let part = &self.parts[at];
+        Some(ARCHIVED | (part.base + part.index.find(parent)?))
     }
 
     fn parent(&self, number: u32, main: &SessionIndex, next: &mut Option<u32>) -> Option<u32> {
@@ -443,9 +473,9 @@ impl Archive {
         }
         // omp keeps the ancestors of a side branch in the session file, so an
         // archived entry's parent can be archived later, or still be there.
-        self.find(parent).or_else(|| {
+        self.find_later(main, home, parent).or_else(|| {
             *next = self.unread(main, move |number| number > home).min();
-            in_main.filter(|_| next.is_none())
+            main.find_kept(home, parent).filter(|_| next.is_none())
         })
     }
 

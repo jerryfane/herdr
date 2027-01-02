@@ -699,11 +699,8 @@ pub(super) fn read_omp_assistant_replies_incremental_with_hook(
 
             let branch = index.branch();
             let archived_from = index
-                .segments
-                .iter()
-                .flat_map(|segment| segment.links.iter().map(|(id, _)| (id, segment.part)))
-                .filter_map(|(id, part)| {
-                    let rec = index.find(id)?;
+                .reparented()
+                .filter_map(|(rec, part)| {
                     let pos = branch.iter().position(|&r| r == rec)?;
                     Some((pos, part, rec))
                 })
@@ -1230,6 +1227,8 @@ pub(crate) fn ask_cancelled(session_path: &Path, ask_id: &str) -> std::io::Resul
 #[derive(Debug, PartialEq, Eq)]
 enum Cursor {
     Before {
+        /// The record's number in the session file. Archived records have no
+        /// lasting one: theirs is an [`archived_mark`].
         record: u32,
         id: String,
     },
@@ -1251,6 +1250,16 @@ enum Cursor {
         held: Option<HeldOrigins>,
     },
 }
+
+/// What a `before` cursor has as the number of an archived `record`: its time,
+/// as two archived entries can have the same id.
+fn archived_mark(record: &Record) -> u32 {
+    ARCHIVED | record.stamp
+}
+
+/// The same in a cursor from before there were marks, or for an entry archived
+/// since its cursor was made: the newest archived entry with the id.
+const UNMARKED: u32 = u32::MAX;
 
 impl Cursor {
     fn encode(&self, session_id: &str) -> String {
@@ -1478,10 +1487,8 @@ impl View<'_> {
         *self.archived_from.get_or_init(|| {
             let (position, part) = self
                 .index
-                .segments
-                .iter()
-                .flat_map(|segment| segment.links.iter().map(|(id, _)| (id, segment.part)))
-                .filter_map(|(id, part)| Some((self.position_of(self.index.find(id)?)?, part)))
+                .reparented()
+                .filter_map(|(record, part)| Some((self.position_of(record)?, part)))
                 .max_by_key(|&(position, part)| (position, std::cmp::Reverse(part)))?;
             archive::has_part(self.index.path(), part).then_some((position, part))
         })
@@ -1634,11 +1641,12 @@ impl View<'_> {
         }
     }
 
-    /// The entries of the page before entry `id`, which is archived or where
-    /// `from` this file's own part starts, and the page's `before` cursor.
+    /// The entries of the page before the entry with this id and
+    /// [`View::mark`], which is archived or where `from` this file's own part
+    /// starts, and the page's `before` cursor.
     fn archived_entries(
         &self,
-        id: &str,
+        entry: (&str, u32),
         from: usize,
         archive: &Archive,
         request: &PageRequest,
@@ -1646,9 +1654,7 @@ impl View<'_> {
         brokered_prompts: &[BrokeredPrompt],
     ) -> Result<Reach<BeforeWindow>, TranscriptError> {
         self.with_older(archive, from, |view, next| {
-            // A copy the file kept is not on this branch, its original is.
-            let record = archive.find(id).or_else(|| self.index.find(id));
-            let Some(end) = record.and_then(|record| view.position_of(record)) else {
+            let Some(end) = view.marked_position(entry) else {
                 return next.map(Reach::Part).ok_or(TranscriptError::CursorExpired);
             };
             let start = view.page_start(end, limit);
@@ -1681,10 +1687,10 @@ impl View<'_> {
                 }
             };
             let before = (start > 0 || next.is_some()).then(|| {
-                // Found by its id: archived records have no lasting number.
+                let record = view.record(view.branch[start]);
                 Cursor::Before {
-                    record: u32::MAX,
-                    id: view.record(view.branch[start]).id.to_string(),
+                    record: archived_mark(record),
+                    id: record.id.to_string(),
                 }
                 .encode(self.session_id())
             });
@@ -1716,10 +1722,12 @@ impl View<'_> {
                         return Err(TranscriptError::CursorExpired);
                     };
                     let end = match self.current_record(record, &id) {
-                        Some(record) => Some(
-                            self.position_of(record)
-                                .ok_or(TranscriptError::CursorExpired)?,
-                        ),
+                        Some(current) => match self.position_of(current) {
+                            // What has the id beside an archived entry.
+                            None if record & ARCHIVED != 0 => None,
+                            None => return Err(TranscriptError::CursorExpired),
+                            end => end,
+                        },
                         None => None,
                     };
                     let end = match (end, self.archived_from()) {
@@ -1731,7 +1739,7 @@ impl View<'_> {
                                 return Ok(Reach::Part(part));
                             };
                             match self.archived_entries(
-                                &id,
+                                (&id, self.mark(record, &id)),
                                 from,
                                 archive,
                                 request,
@@ -2256,7 +2264,30 @@ impl View<'_> {
     fn current_record(&self, record: u32, id: &str) -> Option<u32> {
         self.valid_record(record, id).or_else(|| {
             let archived = !self.index.segments.is_empty();
-            archived.then(|| self.index.find(id)).flatten()
+            let found = archived.then(|| self.index.find(id)).flatten()?;
+            let marked = record & ARCHIVED != 0 && record != UNMARKED;
+            (!marked || record == archived_mark(self.record(found))).then_some(found)
+        })
+    }
+
+    /// The [`archived_mark`] of the entry a `before` cursor names.
+    fn mark(&self, record: u32, id: &str) -> u32 {
+        match self.valid_record(record, id) {
+            Some(record) => archived_mark(self.record(record)),
+            None if record & ARCHIVED != 0 => record,
+            None => UNMARKED,
+        }
+    }
+
+    /// Where the branch of a view with archived records has the entry with
+    /// this id and [`View::mark`]: the newest one that fits.
+    fn marked_position(&self, (id, mark): (&str, u32)) -> Option<usize> {
+        let archive = self.older.as_ref()?.reader.archive;
+        // A copy the file kept is not on this branch, its original is.
+        let mut found = self.index.find(id).into_iter().chain(archive.entries(id));
+        found.find_map(|record| {
+            let fits = mark == UNMARKED || mark == archived_mark(self.record(record));
+            fits.then(|| self.position_of(record)).flatten()
         })
     }
 
@@ -2915,15 +2946,14 @@ impl View<'_> {
             if live {
                 return Ok(Reach::Done(None));
             }
-            Some(id)
+            let mark = self.mark(record, &id);
+            Some((id, mark))
         };
         let Some(archive) = archive else {
             return Ok(Reach::Part(part));
         };
         self.with_older(archive, from, |view, next| {
-            let held = oldest
-                .and_then(|id| archive.find(&id).or_else(|| self.index.find(&id)))
-                .and_then(|record| view.position_of(record));
+            let held = oldest.and_then(|(id, mark)| view.marked_position((&id, mark)));
             let suggestion = archive
                 .suggestion(id)
                 .and_then(|record| Some((record, view.position_of(record)?)));
